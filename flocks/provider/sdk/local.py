@@ -39,6 +39,7 @@ class LocalProvider(BaseProvider):
         """Get or create local model client (OpenAI compatible)"""
         if self._client is None:
             try:
+                import openai
                 from openai import AsyncOpenAI
                 
                 base_url = self._base_url
@@ -50,9 +51,21 @@ class LocalProvider(BaseProvider):
                 if self._config and self._config.api_key:
                     api_key = self._config.api_key
                 
+                # A long prompt can keep a local server busy longer than the
+                # SDK's 600 s read timeout before its first token; let the
+                # session runner's per-stream deadline apply instead.
+                client_kwargs = {}
+                default_http_client = getattr(openai, "DefaultAsyncHttpxClient", None)
+                if default_http_client is not None:
+                    from flocks.provider.stream_deadline import apply_stream_read_timeout
+
+                    client_kwargs["http_client"] = default_http_client(
+                        event_hooks={"request": [apply_stream_read_timeout]},
+                    )
                 self._client = AsyncOpenAI(
                     api_key=api_key,
                     base_url=base_url,
+                    **client_kwargs,
                 )
                 log.info("local.client.created", {"base_url": base_url})
                 

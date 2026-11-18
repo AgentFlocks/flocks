@@ -631,6 +631,9 @@
   "projectPathUnavailable": "Project directory unavailable",
   "projectDirectoryFallbackTitle": "Project folder unavailable",
   "projectDirectoryFallbackDescription": "The original folder is unavailable. This session will continue in {{path}}.",
+  "contextOverflowRetryTitle": "Context exceeded the model's limit; adjusted and retrying",
+  "contextOverflowRetryDescription": "The model reports a context window of {{window}} tokens. If the model settings list a larger window, change it to {{window}}.",
+  "contextOverflowRetryDescriptionUnknown": "The model said this request is longer than its context window. Compacting the history and retrying.",
   "defaultProjectName": "Default",
   "noProjectSessions": "No conversations",
   "projectDialog": {

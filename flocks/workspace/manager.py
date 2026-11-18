@@ -2,7 +2,9 @@
 Workspace Manager
 
 Manages ~/.flocks/workspace/ — the user-facing file storage for:
-- outputs/     : agent-generated task artifacts (organized by session_id)
+- outputs/     : agent-generated deliverables (organized by date)
+- process/     : intermediate files of agent work (by date and session_id),
+                 kept apart so outputs/ holds only deliverables
 - knowledge/   : user-curated knowledge base (future: vector indexing)
 
 Memory files stay in ~/.flocks/data/memory/ (agent-managed, not migrated).
@@ -34,6 +36,9 @@ TEXT_EXTENSIONS = {
 
 # Conventional subdirectories (created on init, not enforced)
 CONVENTION_DIRS = ["outputs", "knowledge", "users", "shared"]
+# Intermediate files of agent work, beside each scope's outputs/.
+PROCESS_DIR = "process"
+_SESSION_DIR_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_-]")
 _WINDOWS_RESERVED_NAMES = {
     "CON",
     "PRN",
@@ -199,6 +204,34 @@ class WorkspaceManager:
         self.ensure_dirs()
         base.mkdir(parents=True, exist_ok=True)
         return base
+
+    def session_process_dir(
+        self,
+        session_id: str,
+        *,
+        username: Optional[str] = None,
+        user_id: Optional[str] = None,
+        today: Optional[dt.date] = None,
+    ) -> Path:
+        """Return where a session keeps its intermediate files.
+
+        ``<scope>/process/<today>/<session_id>``, where ``<scope>`` is the
+        same workspace or account root as the session's ``outputs/``.  Working
+        notes, drafts, raw query results and helper scripts go here so the
+        dated outputs directory keeps only deliverables.  Not created here:
+        writing a file creates it, so sessions that write none leave nothing.
+        """
+        name = _SESSION_DIR_UNSAFE_RE.sub("_", session_id or "")[:128] or "session"
+        if username or user_id:
+            scope_root = self.get_user_workspace_dir(username, user_id=user_id)
+        else:
+            scope_root = self.get_workspace_dir()
+        day = (today or dt.date.today()).isoformat()
+        target = scope_root / PROCESS_DIR / day / name
+        scoped = self.isolates_accounts or scope_root != self.get_workspace_dir()
+        if scoped and not target.resolve().is_relative_to(scope_root.resolve()):
+            raise PermissionError("Process directory escapes its workspace scope")
+        return target
 
     def ensure_dirs(self) -> None:
         """Create workspace root and conventional subdirectories if absent.

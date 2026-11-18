@@ -482,7 +482,11 @@ def _normalize_model(item: Any, protocol: str, already_added: set[str]) -> dict 
     limits = {
         "context_window": item.get("inputTokenLimit")
         if protocol == "google"
-        else item.get("context_window") or item.get("context_length") or item.get("max_context_length"),
+        else item.get("context_window")
+        or item.get("context_length")
+        or item.get("max_context_length")
+        # vLLM and SGLang list the served window as max_model_len.
+        or item.get("max_model_len"),
         "max_output_tokens": item.get("outputTokenLimit")
         if protocol == "google"
         else item.get("max_output_tokens") or item.get("max_output"),

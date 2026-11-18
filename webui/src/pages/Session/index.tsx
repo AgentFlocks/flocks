@@ -1076,6 +1076,23 @@ export default function SessionPage() {
       );
       return;
     }
+    if (
+      event.type === 'session.notice'
+      && event.properties?.kind === 'context-overflow-retry'
+      && eventSessionId === selectedSessionId
+    ) {
+      // The model refused the request as longer than its window; the history
+      // is being compacted and the request sent again.  A warning, like the
+      // folder fallback above: the run goes on, but a setting may need fixing.
+      const contextWindow = event.properties?.details?.contextWindow;
+      toast.warning(
+        t('contextOverflowRetryTitle'),
+        typeof contextWindow === 'number'
+          ? t('contextOverflowRetryDescription', { window: contextWindow })
+          : t('contextOverflowRetryDescriptionUnknown'),
+      );
+      return;
+    }
     if (event.type === 'session.updated' && event.properties?.id) {
       if (event.properties?.title) {
         // Instant local title update so the sidebar reflects the change immediately.

@@ -141,6 +141,8 @@ Every `delegate_task` call creates an independent child session. Use `send_to_se
 ## 7. Output Placement
 
 - User-requested reports, drafts, and generated artifacts go to the workspace outputs directory from `<env>`.
+- Intermediate files of the work (working notes, scratch drafts, raw query results, helper scripts) go to the process directory named in Runtime Metadata when there is one, never into the outputs directory.
+- When the task is done, name the deliverable files in the reply.
 - Source changes that belong to the project go to the source code directory from `<env>`.
 </Workflow>
 

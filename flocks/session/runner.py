@@ -64,7 +64,7 @@ from flocks.session.llm_hook_utils import (
 )
 from flocks.session.response_rewriter import SessionResponseRewriter
 from flocks.session.streaming.model_activity import ModelActivity
-from flocks.session.streaming.stream_processor import StreamProcessor
+from flocks.session.streaming.stream_processor import StreamProcessor, TextToolCallError
 from flocks.session.streaming.stream_events import (
     StartEvent,
     TextStartEvent,
@@ -86,9 +86,15 @@ from flocks.agent.agent import AgentInfo
 from flocks.agent.toolset import agent_declares_tool
 from flocks.provider.llm_budget import llm_slot
 from flocks.provider import output_limits
+from flocks.provider.context_limits import (
+    looks_like_context_overflow,
+    parse_context_limit,
+    record_context_limit,
+)
 from flocks.provider.credential import UNSENDABLE_HEADER_MESSAGE, is_unsendable_header_error
 from flocks.provider.provider import Provider, ChatMessage
 from flocks.provider.reasoning_replay import prepare_reasoning_for_replay
+from flocks.provider.stream_deadline import reset_stream_read_timeout, set_stream_read_timeout
 from flocks.provider.token_usage import (
     needs_request_check,
     resolve_usage,
@@ -208,6 +214,7 @@ async def _iter_with_chunk_timeout(
     aiter,
     first_chunk_timeout_s: float,
     ongoing_chunk_timeout_s: float,
+    read_timeout_s: Optional[float] = None,
 ):
     """Yield chunks from an async generator with adaptive timeouts.
 
@@ -215,13 +222,21 @@ async def _iter_with_chunk_timeout(
     (guards against a completely unresponsive model).  After the first chunk
     arrives, *ongoing_chunk_timeout_s* is used for subsequent chunks so that
     models with long pauses mid-stream are not prematurely killed.
+    *read_timeout_s* is the HTTP read timeout requests made while a chunk is
+    awaited may use (flocks.provider.stream_deadline); it is not in effect
+    while the caller handles a chunk, so a tool run in between keeps the
+    client's own timeouts.
     """
     received_first = False
     try:
         while True:
             timeout = ongoing_chunk_timeout_s if received_first else first_chunk_timeout_s
             try:
-                chunk = await asyncio.wait_for(aiter.__anext__(), timeout=timeout)
+                read_timeout_token = set_stream_read_timeout(read_timeout_s)
+                try:
+                    chunk = await asyncio.wait_for(aiter.__anext__(), timeout=timeout)
+                finally:
+                    reset_stream_read_timeout(read_timeout_token)
                 received_first = True
                 yield chunk
             except StopAsyncIteration:
@@ -332,12 +347,67 @@ class StepResult:
     # A streamed tool call was cut off mid-arguments; its part is stored as a
     # tool error so the next step can react instead of replaying this one.
     tool_args_truncated: bool = False
+    # The provider refused the request as too long for the model before
+    # anything was streamed or run, and the attempt's empty assistant message
+    # is gone.  The loop compacts and runs the step again instead of ending
+    # the turn; ``context_window`` is the window the error named, if any.
+    context_overflow_recovery: bool = False
+    context_window: Optional[int] = None
+    # Sizes of the refused request (SessionRunner._sent_request): its
+    # estimated tokens, output limit, thinking budget and the window it was
+    # sized for.  The loop retries only when the next one is smaller.
+    refused_request: Optional[Dict[str, Optional[int]]] = None
+    # The step's reply wrote a tool call as text (DSML) that could not be
+    # parsed, so nothing ran.  A synthetic user message asking the model to
+    # resend it is already stored; the loop runs the next step.
+    text_tool_call_recovery: bool = False
     # Internal execution outcome: a sleep call alone does not prove a successful wait.
     _successful_sleep: bool = field(default=False, repr=False, compare=False)
 
 
 # Root-session categories whose model requests queue behind interactive work.
 BACKGROUND_SESSION_CATEGORIES = frozenset({"task"})
+
+# Part metadata of the one system-written user message that still decides the
+# execution mode: the switch to Build the user approved in plan_exit
+# (SessionRunner._decides_execution_mode).
+MODE_SWITCH_PART_MARKERS = ("planImplementation",)
+
+
+def context_overflow_message(
+    context_window: Optional[int],
+    provider_message: Optional[str] = None,
+) -> str:
+    """What a user sees when a request stays too long for the model.
+
+    Shown once automatic compaction could not make it fit: says what to do,
+    and keeps the start of the provider's own words for diagnosis.
+    """
+    if context_window:
+        text = (
+            f"请求超出了模型的上下文上限（{context_window} tokens），压缩历史后仍放不下。"
+            "请缩短这次的输入或分几次发送；如果模型设置里的上下文窗口比 "
+            f"{context_window} 大，请改成 {context_window}，或换用上下文更大的模型。"
+        )
+    else:
+        text = (
+            "请求超出了模型的上下文上限，压缩历史后仍放不下。请缩短这次的输入或"
+            "分几次发送，在模型设置里确认上下文窗口，或换用上下文更大的模型。"
+        )
+    if provider_message:
+        text += f"\n模型返回：{provider_message[:300]}"
+    return text
+
+# Fitting the output limit to the window
+# (SessionRunner._fit_output_limit_to_context): room kept beside the prompt
+# estimate, and the smallest limit worth sending.
+OUTPUT_FIT_MARGIN_RATIO = 0.05
+OUTPUT_FIT_MIN_MARGIN_TOKENS = 512
+OUTPUT_FIT_MIN_TOKENS = 256
+ANTHROPIC_MIN_THINKING_BUDGET_TOKENS = 1024
+# Extra HTTP read time beyond a stream's own deadlines, so the runner's timeout
+# fires first (flocks.provider.stream_deadline).
+STREAM_READ_TIMEOUT_SLACK_S = 30.0
 
 # Applied the moment a 429 surfaces, before the slot is handed on; the retry
 # branch replaces it with the jittered delay once that is known.
@@ -362,6 +432,103 @@ class RunnerCallbacks:
     on_error: Optional[Callable[[str], Awaitable[None]]] = None
     # SSE event publishing callback (for TUI/WebUI real-time updates)
     event_publish_callback: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None
+
+
+def _is_limit(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def next_output_limits(
+    context_window: int,
+    request_tokens: int,
+    configured: List[int],
+    *,
+    thinking_budget: Optional[int] = None,
+    caps: Optional[List[int]] = None,
+) -> Tuple[List[int], Optional[int]]:
+    """Limits and thinking budget a request starting from ``configured`` gets.
+
+    What SessionRunner does before sending: _fit_output_limit_to_context
+    (one room for all places, from the largest) and then _cap_output_limits
+    (``caps``, after a refusal).  Places in SessionRunner._output_limits
+    order; 0 is a place without a limit.
+    """
+    limits = list(configured)
+    budget = thinking_budget
+    present = [limit for limit in limits if limit > 0]
+    if present and request_tokens:
+        room = fitted_output_limit(
+            context_window,
+            request_tokens,
+            max(present),
+            thinking_budget=thinking_budget,
+        )
+        if room is not None:
+            limits = [min(limit, room) if limit > 0 else limit for limit in limits]
+            if isinstance(budget, int) and budget >= room:
+                budget = room // 2
+    if caps:
+        limits, budget = capped_output_limits(limits, caps, budget)
+    return limits, budget
+
+
+def capped_output_limits(
+    limits: List[int],
+    caps: List[int],
+    thinking_budget: Optional[int],
+) -> Tuple[List[int], Optional[int]]:
+    """``limits`` held to ``caps`` place by place, and the thinking budget.
+
+    Extended thinking goes with the top-level ``max_tokens`` (place 1; the
+    Anthropic adapter sends only that one): its budget must stay at its 1024
+    minimum and below it.  When the capped ``max_tokens`` leaves no room for
+    that, it keeps its limit rather than make an invalid request; the other
+    places are capped all the same.
+    """
+    capped = [
+        cap if cap > 0 and limit > cap else limit
+        for limit, cap in zip(limits, caps)
+    ]
+    budget = thinking_budget
+    max_tokens = capped[1] if len(capped) > 1 else 0
+    if isinstance(budget, int) and max_tokens > 0 and budget >= max_tokens:
+        if max_tokens <= ANTHROPIC_MIN_THINKING_BUDGET_TOKENS:
+            capped[1] = limits[1]
+        else:
+            budget = max(ANTHROPIC_MIN_THINKING_BUDGET_TOKENS, max_tokens // 2)
+    return capped, budget
+
+
+def fitted_output_limit(
+    context_window: int,
+    request_tokens: int,
+    sent: int,
+    *,
+    thinking_budget: Optional[int] = None,
+) -> Optional[int]:
+    """Output limit a request of ``request_tokens`` gets in ``context_window``.
+
+    ``sent`` when prompt plus output fit already; the room left when that is
+    still a useful answer (OUTPUT_FIT_MIN_TOKENS, and room for extended
+    thinking's minimum budget when ``thinking_budget`` does not fit beside
+    it); None when there is no such room (the request goes as it is).
+    """
+    margin = max(
+        OUTPUT_FIT_MIN_MARGIN_TOKENS,
+        int(context_window * OUTPUT_FIT_MARGIN_RATIO),
+    )
+    room = context_window - request_tokens - margin
+    if room >= sent:
+        return sent
+    if room < OUTPUT_FIT_MIN_TOKENS:
+        return None
+    if (
+        isinstance(thinking_budget, int)
+        and thinking_budget >= room
+        and room // 2 < ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+    ):
+        return None
+    return room
 
 
 class SessionRunner:
@@ -396,6 +563,9 @@ class SessionRunner:
         failover_available: bool = False,
         turn_additional_context: Optional[str] = None,
         session_start_pending: bool = False,
+        context_overflow_recovery: bool = False,
+        text_tool_call_recovery: bool = False,
+        output_limit_caps: Optional[List[int]] = None,
     ):
         self.session = session
         from flocks.session.core.defaults import fallback_provider_id, fallback_model_id
@@ -415,6 +585,18 @@ class SessionRunner:
         self._turn_additional_context = turn_additional_context
         self._session_start_pending = session_start_pending
         self._session_start_fired = False
+        # Whether a "prompt too long" rejection may be handed back to the
+        # loop for compaction (see StepResult.context_overflow_recovery);
+        # only the session loop, which can compact, turns it on.
+        self._context_overflow_recovery = context_overflow_recovery
+        # Whether a text tool call that could not be parsed may be answered
+        # with a request to resend it (StepResult.text_tool_call_recovery).
+        self._text_tool_call_recovery = text_tool_call_recovery
+        # Provider.context_limit_basis as the current request was sent.
+        self._context_limit_basis: Optional[tuple] = None
+        # A retry after a "prompt too long" refusal sends no more output than
+        # the refused request (one cap per place, _output_limits order).
+        self._output_limit_caps = list(output_limit_caps) if output_limit_caps else None
         self._attempt_state = LlmAttemptState()
         # Content-free diagnostics; timestamps are Unix seconds, not proof of
         # useful progress. Parallel calls of the same tool retain their count.
@@ -712,7 +894,9 @@ class SessionRunner:
         agent: AgentInfo,
         messages: List[MessageInfo],
     ) -> Tuple[List[Any], Dict[str, Any]]:
-        execution_mode = self._execution_mode_from_messages(messages)
+        # The step's mode once _process_step resolved it (continuations defer
+        # to the user's newest message), else the latest user message's.
+        execution_mode = getattr(self, "_turn_execution_mode", None) or self._execution_mode_from_messages(messages)
         strict_declared_tools = (
             agent.name != "rex"
             or getattr(agent, "prompt_profile", "standard") == "isolated"
@@ -766,6 +950,60 @@ class SessionRunner:
             tool_info.name for tool_info in tool_infos
         )
         return tool_infos, metadata
+
+    async def _decides_execution_mode(self, message: MessageInfo) -> bool:
+        """Whether this user message decides the execution mode.
+
+        One the user wrote does (text not marked synthetic, or only
+        attachments), and so does the switch to Build the user approved in
+        plan_exit.  The messages the system adds to carry work on (resend
+        requests, compaction and goal follow-ups, sub-agent and background
+        task reports) do not: they copy whatever the latest user message said
+        when they were written, which may be an older turn's mode.
+        """
+        try:
+            parts = await Message.parts(message.id, self.session.id)
+        except Exception:
+            return True  # cannot tell: the message's own mode, as before
+        for part in parts:
+            metadata = getattr(part, "metadata", None)
+            if isinstance(metadata, dict) and any(
+                metadata.get(marker) for marker in MODE_SWITCH_PART_MARKERS
+            ):
+                return True
+        # The system marks the text of a message it writes (and of a "no
+        # reply" one) synthetic; files attached to such a message do not make
+        # it the user's turn.
+        if any(
+            getattr(part, "type", None) == "text" and getattr(part, "synthetic", False)
+            for part in parts
+        ):
+            return False
+        return any(getattr(part, "type", None) in ("text", "file") for part in parts)
+
+    async def _step_execution_mode(
+        self,
+        last_user: MessageInfo,
+        messages: Optional[List[MessageInfo]],
+    ) -> SessionExecutionMode:
+        """The execution mode a step runs in.
+
+        The newest user message that decides it (_decides_execution_mode).
+        A message the system appended after the user queued a new one (a
+        DSML resend, a compaction or goal follow-up, a sub-agent's report)
+        copied the older turn's mode; the user's newer message wins, so a Plan
+        request is never run in an older turn's Build mode.  Without any such
+        message the step keeps ``last_user``'s own mode.
+        """
+        mode = runtime_execution_mode(getattr(last_user, "executionMode", None))
+        if await self._decides_execution_mode(last_user):
+            return mode
+        for message in reversed(messages or []):
+            if self._message_role_value(message) != "user" or message.id == last_user.id:
+                continue
+            if await self._decides_execution_mode(message):
+                return runtime_execution_mode(getattr(message, "executionMode", None))
+        return mode
 
     @staticmethod
     def _execution_mode_from_messages(
@@ -870,16 +1108,40 @@ class SessionRunner:
             placeholder = f"[Context compacted: `{tool_name}` output omitted to save space.]"
         return placeholder, preview
 
-    def _get_persisted_tool_placeholder(self, part: Any, fallback_tool_name: str) -> Optional[str]:
+    def _get_persisted_tool_placeholder(
+        self,
+        part: Any,
+        fallback_tool_name: str,
+        *,
+        max_tokens: Optional[int] = None,
+    ) -> Optional[str]:
         state = getattr(part, "state", None)
         metadata = getattr(state, "metadata", None) or {}
+        # A full copy the tool saved stays reachable after its output is
+        # dropped from the context, unless its path alone passes the share
+        # of the window a tool result may take.
+        output_path = metadata.get("output_path")
+        saved = (
+            f" Full output saved to: {output_path}"
+            if isinstance(output_path, str) and output_path
+            else ""
+        )
         placeholder = metadata.get("context_compact_placeholder")
         if placeholder:
-            return str(placeholder)
-        time_info = getattr(state, "time", None) or {}
-        if isinstance(time_info, dict) and time_info.get("compacted"):
-            return f"[Context compacted: `{fallback_tool_name}` output omitted to save space.]"
-        return None
+            placeholder = str(placeholder)
+            if output_path and output_path in placeholder:
+                saved = ""
+        else:
+            time_info = getattr(state, "time", None) or {}
+            if not (isinstance(time_info, dict) and time_info.get("compacted")):
+                return None
+            placeholder = f"[Context compacted: `{fallback_tool_name}` output omitted to save space.]"
+        if saved and max_tokens:
+            from flocks.utils.token_estimate import estimate_tokens
+
+            if estimate_tokens(placeholder + saved) > max_tokens:
+                saved = ""  # the whole text has to fit the result's share
+        return placeholder + saved
 
     async def _persist_tool_compaction(self, refs: List[Dict[str, Any]]) -> int:
         dirty_refs = [ref for ref in refs if ref.get("dirty")]
@@ -1562,10 +1824,7 @@ class SessionRunner:
         lowered = message.lower()
         error_name = str(error.get("name") or "")
 
-        if status_code == 413 or any(pattern in lowered for pattern in (
-            "context length", "context_length", "context window", "prompt is too long",
-            "request entity too large", "payload too large",
-        )):
+        if looks_like_context_overflow(message, status_code):
             return FailoverDecision(False, "context_overflow")
         if error_name in {"CancelledError", "MessageAbortedError", "AbortedError"}:
             return FailoverDecision(False, "cancelled")
@@ -1680,9 +1939,7 @@ class SessionRunner:
     ) -> StepResult:
         """Process a single step in the loop with retry logic."""
         self._attempt_state = LlmAttemptState()
-        turn_execution_mode = runtime_execution_mode(
-            getattr(last_user, "executionMode", None)
-        )
+        turn_execution_mode = await self._step_execution_mode(last_user, messages)
         self._turn_execution_mode = turn_execution_mode
         from flocks.project.instance import Instance
 
@@ -2202,6 +2459,15 @@ class SessionRunner:
                 return result
 
             except Exception as e:
+                if isinstance(e, TextToolCallError) and self._text_tool_call_recovery:
+                    recovery = await self._text_tool_call_recovery_result(
+                        e,
+                        assistant_msg=assistant_msg,
+                        last_user=last_user,
+                        agent=agent,
+                    )
+                    if recovery is not None:
+                        return recovery
                 error_attempt += 1
                 error_log_context = self._error_log_context(e)
                 # Convert exception to error dict for retry check
@@ -2210,6 +2476,30 @@ class SessionRunner:
                 # Check if retryable
                 retry_message = SessionRetry.retryable(error_dict)
                 failover_decision = self.classify_failover_error(error_dict)
+                if failover_decision.reason == "context_overflow":
+                    overflow_window = self._learn_context_window(error_dict)
+                    if (
+                        self._context_overflow_recovery
+                        # A refused raised output limit retries below with
+                        # the configured one; that needs no compaction.
+                        and error_dict.get("name") != "OutputLimitRejectedError"
+                        and not self._attempt_state.received_chunk
+                        and not self._attempt_state.tool_execution_started
+                    ):
+                        recovery = await self._context_overflow_recovery_result(
+                            assistant_msg,
+                            overflow_window,
+                            error_log_context,
+                        )
+                        if recovery is not None:
+                            return recovery
+                    error_dict["data"].setdefault(
+                        "displayMessage",
+                        context_overflow_message(
+                            overflow_window,
+                            str(error_dict["data"].get("message") or ""),
+                        ),
+                    )
                 retry_limit = MAX_ERROR_RETRIES
                 will_retry = retry_message is not None and error_attempt <= retry_limit
                 retry_blocked_by_tool_execution = (
@@ -2580,6 +2870,9 @@ class SessionRunner:
             tool_revision=current_tool_revision,
             device_revision=current_device_revision,
             minimal_prompt=False,
+            # A sandboxed session can only write inside its sandbox workspace,
+            # so a host process directory would be refused.
+            process_dir=None if sandbox_context else self._session_process_dir(),
         )
 
         return await self._add_turn_prompt_tail(
@@ -3304,6 +3597,312 @@ class SessionRunner:
 
         return error_dict
     
+    def _cap_output_limits(self, provider_options: Dict[str, Any]) -> None:
+        """Hold a retry's output limits to the refused request's (if any).
+
+        capped_output_limits decides, including the thinking budget; the loop
+        predicts a retry with the same function.
+        """
+        caps = self._output_limit_caps
+        if not caps:
+            return
+        limits = self._output_limits(provider_options)
+        budget = self._thinking_budget(provider_options)
+        capped, new_budget = capped_output_limits(limits, caps, budget)
+        if capped == limits and new_budget == budget:
+            return
+        extra_body = provider_options.get("extra_body")
+        if isinstance(extra_body, dict):
+            extra_body = provider_options["extra_body"] = dict(extra_body)  # a hook may reuse the original
+        places = [
+            (container, key)
+            for container in (provider_options, extra_body)
+            for key in ("max_completion_tokens", "max_tokens")
+        ]
+        for (container, key), before, after in zip(places, limits, capped):
+            if after != before and isinstance(container, dict):
+                container[key] = after
+        if new_budget != budget:
+            provider_options["thinking"] = {
+                **provider_options["thinking"],
+                "budget_tokens": new_budget,
+            }
+
+    @staticmethod
+    def _output_limits(provider_options: Dict[str, Any]) -> List[int]:
+        """The output limit in every place it travels in, in a fixed order."""
+        extra_body = provider_options.get("extra_body")
+        return [
+            container[key] if isinstance(container, dict) and _is_limit(container.get(key)) else 0
+            for container in (provider_options, extra_body)
+            for key in ("max_completion_tokens", "max_tokens")
+        ]
+
+    @staticmethod
+    def _thinking_budget(provider_options: Dict[str, Any]) -> Optional[int]:
+        thinking = provider_options.get("thinking")
+        budget = thinking.get("budget_tokens") if isinstance(thinking, dict) else None
+        return budget if isinstance(budget, int) and not isinstance(budget, bool) else None
+
+    def _fit_output_limit_to_context(
+        self,
+        provider_options: Dict[str, Any],
+        request_tokens: Optional[int],
+    ) -> None:
+        """Lower the output limit so prompt plus output fit the model's window.
+
+        Servers such as vLLM refuse a request whose prompt plus output limit
+        passes the window, even when the prompt alone fits.  The prompt may
+        grow to the overflow threshold before compaction, so near it a
+        configured limit can no longer fit.  The estimate can be below the
+        provider's own count, hence the margin.  Every place a limit can
+        travel in is lowered: both OpenAI spellings at the top level, and in
+        ``extra_body``, which the SDK merges over them.  Below
+        OUTPUT_FIT_MIN_TOKENS there is no useful answer left; the request is
+        sent as it is, the provider refuses it and the loop compacts
+        (StepResult.context_overflow_recovery).
+        """
+        extra_body = provider_options.get("extra_body")
+        if isinstance(extra_body, dict):
+            # A hook may hand the same dict to every request: lower a copy.
+            extra_body = dict(extra_body)
+            provider_options["extra_body"] = extra_body
+        places: List[Tuple[Dict[str, Any], str]] = [
+            (container, key)
+            for container in (provider_options, extra_body)
+            if isinstance(container, dict)
+            for key in ("max_completion_tokens", "max_tokens")
+            if isinstance(container.get(key), int)
+            and not isinstance(container.get(key), bool)
+            and container[key] > 0
+        ]
+        if not places or not request_tokens:
+            return
+        sent = max(container[key] for container, key in places)
+        try:
+            context_window, _max_output, _max_input = Provider.resolve_model_info(
+                self.provider_id,
+                self.model_id,
+            )
+        except Exception:
+            return
+        if not context_window or context_window <= 0:
+            return
+        thinking = provider_options.get("thinking")
+        budget = thinking.get("budget_tokens") if isinstance(thinking, dict) else None
+        room = fitted_output_limit(
+            context_window,
+            request_tokens,
+            sent,
+            thinking_budget=budget if isinstance(budget, int) else None,
+        )
+        if room == sent:
+            return
+        if room is None:
+            # No useful answer fits (or not extended thinking's minimum
+            # budget): leave it to the provider and the compaction that
+            # follows its refusal.
+            log.info("runner.output_limit.no_room", {
+                "session_id": self.session.id,
+                "provider_id": self.provider_id,
+                "model_id": self.model_id,
+                "context_window": context_window,
+                "request_tokens_estimate": request_tokens,
+                "max_tokens": sent,
+            })
+            return
+        if isinstance(budget, int) and budget >= room:
+            provider_options["thinking"] = {**thinking, "budget_tokens": room // 2}
+        for container, key in places:
+            container[key] = min(container[key], room)
+        log.info("runner.output_limit.fitted_to_context", {
+            "session_id": self.session.id,
+            "provider_id": self.provider_id,
+            "model_id": self.model_id,
+            "context_window": context_window,
+            "request_tokens_estimate": request_tokens,
+            "max_tokens": sent,
+            "fitted_max_tokens": room,
+        })
+
+    @staticmethod
+    def _text_tool_call_retry_prompt(error: TextToolCallError) -> str:
+        if error.kind == "reasoning":
+            what = (
+                "Your previous reply put a tool call inside its reasoning, so it was "
+                "NOT executed and nothing changed."
+            )
+        else:
+            what = (
+                "Your previous reply wrote a tool call as text markup (DSML) that was "
+                "incomplete or invalid, so it was NOT executed and nothing changed."
+            )
+        cut_off = ""
+        if error.finish_reason in ("length", "max_tokens"):
+            limit = f" ({error.output_limit} tokens)" if error.output_limit else ""
+            cut_off = (
+                f" The reply was cut off by the output limit{limit} before the call "
+                "was complete."
+            )
+        return (
+            f"{what}{cut_off} Send the call again through the native tool-calling "
+            "interface, as complete calls. If its content is long, split it into "
+            "several smaller calls (for example, write a long file in parts). Do not "
+            "repeat steps that already completed."
+        )
+
+    async def _text_tool_call_recovery_result(
+        self,
+        error: TextToolCallError,
+        *,
+        assistant_msg: MessageInfo,
+        last_user: MessageInfo,
+        agent: AgentInfo,
+    ) -> Optional[StepResult]:
+        """Answer an unparseable text tool call with a request to resend it.
+
+        The processor stored the reply with the markup kept as inert text and
+        ran none of it.  End the reply normally and add a synthetic user
+        message telling the model what went wrong, so the loop's next step
+        resends the call instead of the turn ending on an error.  None (the
+        caller reports the error as before) when either write fails.
+        """
+        finish = "tool-calls" if self._attempt_state.tool_execution_started else "stop"
+        # The loop reads agent, model and execution mode from the latest user
+        # message: carry the turn's over, or a Plan turn would resend its
+        # write as a Build one (as compaction's continuation does).
+        turn_mode = getattr(self, "_turn_execution_mode", None)
+        turn_fields: Dict[str, Any] = {
+            "executionMode": (
+                turn_mode.value if turn_mode is not None
+                else getattr(last_user, "executionMode", None)
+            ),
+            "variant": getattr(last_user, "variant", None),
+        }
+        turn_fields = {key: value for key, value in turn_fields.items() if value}
+        tokens_update = self._build_tokens_update(error.usage) if error.usage else None
+        try:
+            await Message.update(
+                self.session.id,
+                assistant_msg.id,
+                finish=finish,
+                **({"tokens": tokens_update} if tokens_update else {}),
+            )
+            await Message.create(
+                session_id=self.session.id,
+                role=MessageRole.USER,
+                content=self._text_tool_call_retry_prompt(error),
+                agent=getattr(last_user, "agent", None) or agent.name,
+                model=getattr(last_user, "model", None) or {
+                    "providerID": self.provider_id,
+                    "modelID": self.model_id,
+                },
+                provider=getattr(last_user, "provider", None) or self.provider_id,
+                **turn_fields,
+                synthetic=True,
+                part_metadata={
+                    "textToolCallRetry": True,
+                    "reason": error.kind,
+                    "finishReason": error.finish_reason,
+                },
+            )
+        except Exception as exc:
+            log.warn("runner.step.text_tool_call_retry_failed", {
+                "session_id": self.session.id,
+                "message_id": assistant_msg.id,
+                "error": str(exc),
+            })
+            return None
+        # Same accounting as a finished step: the usage record, and a
+        # --max-budget run without reported usage stops at the next request.
+        await self._record_usage_if_available(error.usage, message_id=assistant_msg.id)
+        log.warn("runner.step.text_tool_call_retry", {
+            "session_id": self.session.id,
+            "message_id": assistant_msg.id,
+            "provider_id": self.provider_id,
+            "model_id": self.model_id,
+            "kind": error.kind,
+            "finish_reason": error.finish_reason,
+            "max_tokens": error.output_limit,
+        })
+        return StepResult(action="continue", text_tool_call_recovery=True)
+
+    def _session_process_dir(self) -> Optional[str]:
+        """Directory for this session's intermediate files, or None."""
+        try:
+            from flocks.workspace.manager import WorkspaceManager
+
+            username = str(getattr(self.session, "owner_username", "") or "").strip() or None
+            return str(WorkspaceManager.get_instance().session_process_dir(
+                self.session.id,
+                username=username,
+                user_id=getattr(self.session, "owner_user_id", None),
+            ))
+        except Exception as exc:
+            log.debug("runner.process_dir.unavailable", {
+                "session_id": self.session.id,
+                "error": str(exc),
+            })
+            return None
+
+    def _learn_context_window(self, error_dict: Dict[str, Any]) -> Optional[int]:
+        """Record the window a "prompt too long" error names for this model."""
+        data = error_dict.get("data") or {}
+        window = parse_context_limit(
+            str(data.get("message") or error_dict.get("message") or "")
+        )
+        if window:
+            # Under what the refused request ran with, captured as it was
+            # sent: the model may have been reconfigured since.
+            basis = self._context_limit_basis
+            if basis is None:
+                basis = Provider.context_limit_basis(self.provider_id, self.model_id)
+            record_context_limit(self.provider_id, self.model_id, window, basis=basis)
+        return window
+
+    async def _context_overflow_recovery_result(
+        self,
+        assistant_msg: MessageInfo,
+        context_window: Optional[int],
+        error_log_context: Dict[str, Any],
+    ) -> Optional[StepResult]:
+        """Hand a "prompt too long" rejection back to the loop for compaction.
+
+        Nothing was streamed or run, so the attempt's assistant message is
+        still empty: delete it, or the step after compaction would leave a
+        dead card in the history.  None (the caller reports the error as
+        before) when it cannot be deleted.
+        """
+        try:
+            deleted = await Message.delete(self.session.id, assistant_msg.id)
+        except Exception as exc:
+            log.warn("runner.step.context_overflow_cleanup_failed", {
+                **error_log_context,
+                "message_id": assistant_msg.id,
+                "error": str(exc),
+            })
+            deleted = False
+        if not deleted:
+            return None
+        if self.callbacks.event_publish_callback:
+            try:
+                await self.callbacks.event_publish_callback("message.removed", {
+                    "sessionID": self.session.id,
+                    "messageID": assistant_msg.id,
+                })
+            except Exception as exc:
+                log.debug("runner.step.context_overflow_publish_failed", {"error": str(exc)})
+        log.warn("runner.step.context_overflow_recoverable", {
+            **error_log_context,
+            "context_window": context_window,
+        })
+        return StepResult(
+            action="stop",
+            context_overflow_recovery=True,
+            context_window=context_window,
+            refused_request=getattr(self, "_sent_request", None),
+        )
+
     def _get_context_window_tokens(self) -> int:
         """Resolve the context window size for the current model."""
         try:
@@ -3320,6 +3919,7 @@ class SessionRunner:
         parts: List[Any],
         *,
         is_latest_user_turn: bool,
+        context_window: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         role = msg.role if isinstance(msg.role, str) else getattr(msg.role, "value", None)
         has_file_part = any(getattr(part, "type", None) == "file" for part in parts)
@@ -3335,6 +3935,9 @@ class SessionRunner:
             Message.get_parts_cache_version(self.session.id, msg.id),
             latest_user_marker,
             self._provider_capability_key(),
+            # Tool outputs are cut to a share of the window: a window learned
+            # from a provider rejection must reach messages converted before.
+            context_window,
         )
 
     @staticmethod
@@ -3428,7 +4031,17 @@ class SessionRunner:
     def _build_tool_output_text(self, part: Any, tool_name: str, ctx_window_tokens: int) -> Tuple[str, bool, bool]:
         state = getattr(part, "state", None)
         metadata = dict(getattr(state, "metadata", None) or {}) if state is not None else {}
-        persisted_placeholder = self._get_persisted_tool_placeholder(part, tool_name)
+        from flocks.tool.truncation import MAX_TOOL_RESULT_CONTEXT_SHARE
+
+        persisted_placeholder = self._get_persisted_tool_placeholder(
+            part,
+            tool_name,
+            max_tokens=(
+                int(ctx_window_tokens * MAX_TOOL_RESULT_CONTEXT_SHARE)
+                if ctx_window_tokens
+                else None
+            ),
+        )
         if persisted_placeholder:
             return persisted_placeholder, False, True
 
@@ -3447,13 +4060,28 @@ class SessionRunner:
                 except (TypeError, ValueError):
                     tool_output_str = str(tool_output)
 
-        from flocks.tool.truncation import truncate_tool_result_dynamic, HARD_MAX_TOOL_RESULT_CHARS
+        from flocks.tool.truncation import (
+            HARD_MAX_TOOL_RESULT_CHARS,
+            fit_tool_result_to_window,
+            truncate_tool_result_dynamic,
+        )
         already_truncated = (
-            metadata.get("truncated")
+            # run_workflow reports its cut as output_truncated.
+            (metadata.get("truncated") or metadata.get("output_truncated"))
             and len(tool_output_str) <= HARD_MAX_TOOL_RESULT_CHARS * 2
         )
         if already_truncated:
-            return tool_output_str, False, False
+            # The tool already cut its output (about 100 KB) and saved the
+            # rest.  A small window still needs the copy it is sent cut to its
+            # share, keeping the pointer to the saved file.
+            fitted = fit_tool_result_to_window(
+                tool_output_str,
+                ctx_window_tokens,
+                output_path=metadata.get("output_path"),
+            )
+            if fitted is None or fitted == tool_output_str:
+                return tool_output_str, False, False
+            return fitted, True, False
 
         tool_output_str, was_dyn_truncated = truncate_tool_result_dynamic(
             tool_output_str,
@@ -3566,6 +4194,8 @@ class SessionRunner:
         await self._restore_session_uploads()
         chat_messages: List[ChatMessage] = []
         ctx_window_tokens = self._get_context_window_tokens()
+        # The window this history is cut for (StepResult.refused_request).
+        self._conversion_window = ctx_window_tokens
         tool_result_refs: List[Dict[str, Any]] = []
         turn_index = 0
         queued_user_message_ids: set[str] = set(getattr(self, "_queued_user_message_ids", set()) or set())
@@ -3601,6 +4231,7 @@ class SessionRunner:
                     msg,
                     parts,
                     is_latest_user_turn=(msg.id == last_user_msg_id),
+                    context_window=ctx_window_tokens,
                 )
             )
 
@@ -4427,15 +5058,39 @@ class SessionRunner:
                 generation_ctx = None
         first_chunk_logged = False
         accounted_usage = {}
-        request_tokens_estimate: Optional[int] = None
         aborted_during_stream = False
-        stream_timeouts = resolve_llm_stream_timeouts(provider, self.model_id)
+        # Size of what is about to be sent: the output limit has to leave it
+        # room in the window, and a slow server needs longer to read a long
+        # prompt before its first token.
+        request_tokens_estimate: Optional[int] = self._estimate_request_tokens(
+            messages, provider_tools,
+        )
+        configured_limits = self._output_limits(provider_options)
+        configured_budget = self._thinking_budget(provider_options)
+        self._fit_output_limit_to_context(provider_options, request_tokens_estimate)
+        self._cap_output_limits(provider_options)
+        self._sent_request = {
+            "request_tokens": request_tokens_estimate,
+            # Every place a limit travels in, as configured and as sent: the
+            # next request starts from the configured ones again.
+            "configured_output_limits": configured_limits,
+            "output_limits": self._output_limits(provider_options),
+            "thinking_budget": configured_budget,
+            "context_window": getattr(self, "_conversion_window", None)
+            or self._get_context_window_tokens(),
+        }
+        stream_timeouts = resolve_llm_stream_timeouts(
+            provider,
+            self.model_id,
+            request_tokens=request_tokens_estimate,
+        )
         log.debug("runner.llm.stream_timeouts", {
             "provider_id": self.provider_id,
             "model_id": self.model_id,
             "first_chunk_timeout_s": stream_timeouts.first_chunk_s,
             "ongoing_chunk_timeout_s": stream_timeouts.ongoing_chunk_s,
             "local_endpoint": stream_timeouts.is_local,
+            "request_tokens_estimate": request_tokens_estimate,
         })
         llm_priority = await self._resolve_llm_priority()
         # One slot of this loop's LLM budget for the whole response (no-op on
@@ -4488,8 +5143,19 @@ class SessionRunner:
         # Whatever a caller may be handling around this call: the finally
         # below sees it in sys.exception() when nothing propagates from here.
         caller_exception = sys.exception()
+        self._context_limit_basis = None
         try:
             await model_activity.start()
+            # The request goes out from this provider instance with its
+            # current endpoint and the model's current limits, as the stream
+            # starts below (nothing awaited in between): a window it is refused
+            # with belongs to those, even if the provider is replaced or the
+            # model reconfigured while it waited for a slot or while it runs.
+            self._context_limit_basis = Provider.context_limit_basis(
+                self.provider_id,
+                self.model_id,
+                provider=provider,
+            )
             async for chunk in _iter_with_chunk_timeout(
                 provider.chat_stream(
                     model_id=self.model_id,
@@ -4504,6 +5170,13 @@ class SessionRunner:
                 ),
                 first_chunk_timeout_s=stream_timeouts.first_chunk_s,
                 ongoing_chunk_timeout_s=stream_timeouts.ongoing_chunk_s,
+                # Let the HTTP request wait as long as the stream deadlines
+                # do, plus a little, so the runner's timeout (with its clearer
+                # message) fires first instead of the client's fixed one.
+                read_timeout_s=(
+                    max(stream_timeouts.first_chunk_s, stream_timeouts.ongoing_chunk_s)
+                    + STREAM_READ_TIMEOUT_SLACK_S
+                ),
             ):
                 chunk_counts["total"] += 1
                 self.execution_activity.update(state="streaming_model", last_activity_at=time.time())
@@ -4711,6 +5384,11 @@ class SessionRunner:
             # refines the duration with the jittered delay; the limiter keeps
             # the longer of the two.
             self._report_rate_limit_cooldown_for_exception(exc)
+            if isinstance(exc, TextToolCallError):
+                # A call written into the reasoning ends the stream early; the
+                # recovery still accounts what was reported so far.
+                exc.output_limit = provider_options.get("max_tokens")
+                exc.usage = stream_usage
             self._release_budget_slot("stream_error")
             await model_activity.stop()
             self._release_llm_slot("stream_error")
@@ -4881,6 +5559,18 @@ class SessionRunner:
                 # arguments, text-end running tool calls written in the text):
                 # the text is not stored yet here either.
                 await self._keep_interrupted_parts(processor, assistant_msg)
+            if isinstance(exc, TextToolCallError):
+                exc.finish_reason = stream_finish_reason
+                exc.output_limit = sent_output_limit
+                exc.usage = stream_usage
+                if stream_finish_reason in ("length", "max_tokens") and next_output_limit:
+                    # Cut off by the output limit, like a native call cut
+                    # mid-arguments: the resend gets more room.
+                    output_limits.raise_max_tokens(
+                        self.provider_id,
+                        self.model_id,
+                        next_output_limit,
+                    )
             await processor.drain_parallel_tool_calls(execute_deferred=False)
             if response_rewriter is not None and not response_rewriter_closed:
                 await response_rewriter.close()

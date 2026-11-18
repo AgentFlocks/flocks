@@ -632,6 +632,9 @@
   "projectPathUnavailable": "项目目录不可用",
   "projectDirectoryFallbackTitle": "项目文件夹不可用",
   "projectDirectoryFallbackDescription": "原文件夹不可用，本次会话将改用 {{path}} 继续运行。",
+  "contextOverflowRetryTitle": "上下文超出模型上限，已自动调整后重试",
+  "contextOverflowRetryDescription": "模型返回的上下文上限是 {{window}} tokens。如果模型设置里的上下文窗口比这个数大，建议改成 {{window}}。",
+  "contextOverflowRetryDescriptionUnknown": "模型提示本次请求超出上下文上限，正在压缩历史后重试。",
   "defaultProjectName": "默认",
   "noProjectSessions": "暂无会话",
   "projectDialog": {
