@@ -75,6 +75,24 @@ def _install_route_stubs(
     )
 
 
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"base_url": "https://fw.example:8443/api"}, "https://fw.example:8443/api"),
+        ({"base_url": "10.24.0.12:8443", "port": "9999"}, "https://10.24.0.12:8443"),
+        ({"baseUrl": "https://10.24.0.12"}, "https://10.24.0.12"),
+        ({"host": "fd00::12", "port": "8443"}, "https://[fd00::12]:8443"),
+        ({"host": "10.24.0.12", "port": "8443"}, "https://10.24.0.12:8443"),
+        ({"host": "http://10.24.0.12", "port": "80"}, "http://10.24.0.12:80"),
+        ({}, ""),
+    ],
+)
+def test_device_test_url(fields, expected):
+    from flocks.tool.device.intake import device_test_url
+
+    assert device_test_url(fields) == expected
+
+
 class TestDeviceTestEndpoint:
     @pytest.mark.asyncio
     async def test_legacy_base_url_without_scheme_defaults_to_https(self, client, monkeypatch):

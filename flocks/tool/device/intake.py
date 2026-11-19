@@ -15,7 +15,6 @@ from typing import Optional
 import httpx
 
 from flocks.storage.storage import Storage
-from flocks.tool.device import network
 from flocks.tool.device.models import (
     DEFAULT_GROUP_ID,
     MULTI_GROUP_ENABLED,
@@ -296,19 +295,7 @@ async def test_device(
 
     verify_ssl = bool(body.verify_ssl) if body is not None and body.verify_ssl is not None else bool(row["verify_ssl"])
 
-    access = network.current()
-    if access is None:
-        result = await _probe(base_url, verify_ssl=verify_ssl)
-    else:
-        result = await access.probe(network.DeviceProbe(
-            device_id=row["id"],
-            connector=row["storage_key"],
-            enabled=bool(row["enabled"]),
-            saved_url=device_test_url(db_fields),
-            requested_url=base_url,
-            verify_ssl=verify_ssl,
-            has_draft=bool(body and body.model_fields_set),
-        ))
+    result = await _probe(base_url, verify_ssl=verify_ssl)
     await record_test_result(
         device_id,
         success=result.success,
