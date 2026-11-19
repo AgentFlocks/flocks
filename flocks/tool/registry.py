@@ -937,7 +937,16 @@ class Tool:
                     else:
                         if input_patched:
                             await ctx.notify_input_patched(coerced_kwargs)
-                        result = await self.handler(ctx, **coerced_kwargs)
+                        handler = self.handler
+                        if self.info.source == "device":
+                            from flocks.tool.device.network import current
+
+                            device_access = current()
+                            if device_access is not None:
+                                handler = device_access.read_handler(
+                                    self.info.provider or "", self.info.name, coerced_kwargs
+                                ) or handler
+                        result = await handler(ctx, **coerced_kwargs)
                         terminal_status = "success" if result.success else "error"
             except asyncio.CancelledError as exc:
                 terminal_status = "cancelled"

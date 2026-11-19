@@ -100,6 +100,14 @@ def register_project_deletion_guard(name: str, guard: Any) -> None:
     register(name, guard)
 
 
+def register_device_network_access(access: Any) -> None:
+    """Install the policy for registered-device probes and fixed read operations."""
+    from flocks.tool.device.network import register
+
+    ensure_callable_methods(access, ("probe", "read_handler"), label="device network access")
+    register(access)
+
+
 def register_hub_root(name: str, root: Path) -> None:
     """Add an extension hub root whose entries join (and override) the catalog."""
     from flocks.hub.catalog import clear_catalog_caches
@@ -600,6 +608,7 @@ __all__ = [
     "normalize_fail_policy",
     "normalize_timeout",
     "register_audit_sink",
+    "register_device_network_access",
     "register_project_deletion_guard",
     "register_auth_backend",
     "register_branding_provider",
