@@ -2001,6 +2001,9 @@ class Config:
         from flocks.config.runtime import runtime_config
         if runtime_config.get() is not None:
             raise RuntimeError("Configuration writes are disabled during a runtime override")
+        from flocks.utils.file_modes import clear_read_only
+
+        clear_read_only(config_file)
         config_file.write_text(new_text, encoding="utf-8")
         
         # Clear cache

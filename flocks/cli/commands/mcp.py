@@ -350,6 +350,9 @@ async def _add_server(
     
     # Save config
     config_path.parent.mkdir(parents=True, exist_ok=True)
+    from flocks.utils.file_modes import clear_read_only
+
+    clear_read_only(config_path)
     with open(config_path, "w", encoding="utf-8") as f:
         json.dump(existing_config, f, indent=2, ensure_ascii=False)
     
