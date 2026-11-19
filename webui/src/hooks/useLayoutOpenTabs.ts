@@ -6,9 +6,14 @@ import {
   type OpenTabRecord,
 } from '@/utils/layoutTabs';
 
-/** Open-tab records for the main layout, kept in sync with localStorage. */
-export function useLayoutOpenTabs(): [OpenTabRecord[], (records: OpenTabRecord[]) => void] {
-  const [records, setRecords] = useState<OpenTabRecord[]>(readOpenTabs);
+/**
+ * Open-tab records for the main layout, kept in sync with localStorage.
+ * `onLoad` adjusts the records earlier page loads stored, once, on mount.
+ */
+export function useLayoutOpenTabs(
+  onLoad: (records: OpenTabRecord[]) => OpenTabRecord[] = (records) => records,
+): [OpenTabRecord[], (records: OpenTabRecord[]) => void] {
+  const [records, setRecords] = useState<OpenTabRecord[]>(() => onLoad(readOpenTabs()));
 
   useEffect(() => {
     const handleChange = () => setRecords(readOpenTabs());

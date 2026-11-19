@@ -50,7 +50,18 @@ vi.mock('@/hooks/useSceneSuiteUpdates', () => ({ useSceneSuiteUpdates }));
 vi.mock('@/hooks/useWebUIContractPages', () => ({ useWebUIContractPages }));
 vi.mock('@/hooks/useTasks', () => ({ useTaskDashboard }));
 vi.mock('@/hooks/useTokenPolicyNotice', () => ({ useTokenPolicyNotice: () => tokenPolicy }));
-vi.mock('@/hooks/useLayoutOpenTabs', () => ({ useLayoutOpenTabs: () => { const [v, s] = React.useState<any[]>([]); return [v, s]; } }));
+// Open-tab records stay in memory unless a test opts into the real, stored ones.
+const openTabsHook = vi.hoisted(() => ({ real: false }));
+vi.mock('@/hooks/useLayoutOpenTabs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useLayoutOpenTabs')>();
+  return {
+    useLayoutOpenTabs: (...args: Parameters<typeof actual.useLayoutOpenTabs>) => {
+      const stored = actual.useLayoutOpenTabs(...args);
+      const inMemory = React.useState<any[]>([]);
+      return openTabsHook.real ? stored : inMemory;
+    },
+  };
+});
 vi.mock('@/hooks/useWorkspacePageOrders', () => ({ useWorkspacePageOrders: () => ({ apply: (_id: string, items: any[]) => items, applyNav: (_id: string, items: any[]) => items }) }));
 // The history panel is heavy (sessions, SSE); it has its own test.
 vi.mock('./SessionHistoryPanel', () => ({ default: () => <div data-testid="history-panel" /> }));
@@ -132,6 +143,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   updateModalProps.length = 0;
   localStorage.clear();
+  openTabsHook.real = false;
   Object.assign(productNameContextValue, { productName: 'Flocks', configuredDisplayName: null, logoUrl: '/favicon.svg' });
   useAuth.mockReturnValue({ user: { id: 'u1', username: 'admin', role: 'admin' }, logout: vi.fn() });
   onboardingAPI.getStatus.mockResolvedValue({ data: { completed: true } });
@@ -343,11 +355,12 @@ describe('Layout chrome', () => {
     expect(within(sidebar).queryByRole('link', { name: '任务列表' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
     await waitFor(() => expect(activeProbe().textContent).toBe('/'));
+    // A new page load opens the audit module at its own page, not the task list it was left on.
     view.unmount();
     renderAt('/');
     fireEvent.click(screen.getByRole('button', { name: '代码漏洞审计工作区' }));
-    await waitFor(() => expect(activeProbe().textContent).toBe(path));
-    expect(screen.getByRole('link', { name: '任务列表' })).toHaveAttribute('aria-current', 'page');
+    await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/code_audit_ui'));
+    expect(screen.getByRole('link', { name: '任务列表' })).not.toHaveAttribute('aria-current');
   });
 
   it.each([{ enabled: false }, { locked: true }])('keeps unavailable code-audit pages out of SOC: %s', async (state) => {
@@ -546,6 +559,123 @@ describe('Layout chrome', () => {
     fireEvent.click(projects());
     await waitFor(() => expect(activeProbe().textContent).toBe(list));
     expect(projects()).toHaveAttribute('aria-current', 'page');
+  });
+
+  function codeAuditWorkspace() {
+    const page = (id: string, title: string) => ({
+      id, title, route: `/contracts/webui/${id}`, icon: 'ShieldCheck', order: 10, enabled: true,
+      placement: 'home.after', buildHash: 'r', buildStatus: 'ready', workspaceId: 'code_audit_ui',
+    });
+    return sceneWorkspace('code_audit_ui', '代码漏洞审计工作区', {
+      defaultPageId: 'audit-home',
+      pages: [page('audit-home', '代码审计首页')],
+      sections: [
+        { id: 'home', label: '首页', flat: true, pageIds: ['audit-home'], defaultPageId: 'audit-home' },
+        { id: 'audits', label: '任务列表', flat: true, pageIds: ['audit-home'], defaultPageId: 'audit-home', query: { view: 'audits' } },
+      ],
+    });
+  }
+
+  it('opens the code audit module at its own page after a reload, and where it was left within a load', async () => {
+    const audit = codeAuditWorkspace();
+    const soc = sceneWorkspace('soc_ui', 'SOC 工作区');
+    useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces: [soc, audit] });
+    const project = `${audit.route}/audit-home?view=project&project_id=p1&scan_id=s1`;
+    const socPage = `${soc.route}/soc_ui-overview?severity=high`;
+
+    // Left on a project in an earlier load: the audit module starts over, SOC keeps its page.
+    localStorage.setItem('flocks_layout_workspace_paths', JSON.stringify({ 'scene:soc_ui': socPage, 'scene:code_audit_ui': project }));
+    const first = renderAt('/');
+    fireEvent.click(screen.getByRole('button', { name: '代码漏洞审计工作区' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe(audit.route));
+    fireEvent.click(screen.getByRole('button', { name: 'SOC 工作区' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe(socPage));
+    first.unmount();
+
+    // Within one load, switching away and back still returns to the project.
+    const second = renderAt(project);
+    await waitFor(() => expect(activeProbe().textContent).toBe(project));
+    fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/'));
+    fireEvent.click(screen.getByRole('button', { name: '代码漏洞审计工作区' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe(project));
+    second.unmount();
+
+    // The next load starts over again.
+    renderAt('/');
+    fireEvent.click(screen.getByRole('button', { name: '代码漏洞审计工作区' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe(audit.route));
+  });
+
+  it('starts the code audit entries at their own pages after a reload, and where they were left within a load', async () => {
+    openTabsHook.real = true;
+    const audit = codeAuditWorkspace();
+    useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces: [audit] });
+    const list = `${audit.route}/audit-home`;
+    const tasks = `${list}?view=audits`;
+    const project = `${list}?view=project&project_id=p1&scan_id=s1`;
+    const task = `${tasks}&scan_id=s2&mode=report`;
+    const projects = () => screen.getByRole('link', { name: 'codeAuditProjects' });
+    const taskList = () => screen.getByRole('link', { name: '任务列表' });
+
+    // Entries left on a project and a task in an earlier load open their own lists.
+    localStorage.setItem('flocks_layout_open_tabs', JSON.stringify([{ href: '/', path: '/' }, { href: list, path: project }, { href: tasks, path: task }]));
+    const first = renderAt('/');
+    fireEvent.click(screen.getByRole('button', { name: '代码漏洞审计工作区' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe(audit.route));
+    expect(projects()).toHaveAttribute('href', list);
+    expect(taskList()).toHaveAttribute('href', tasks);
+    fireEvent.click(taskList());
+    await waitFor(() => expect(activeProbe().textContent).toBe(tasks));
+    first.unmount();
+
+    // Within one load, the task list entry reopens the task it was left on.
+    const second = renderAt(task);
+    await waitFor(() => expect(activeProbe().textContent).toBe(task));
+    fireEvent.click(projects());
+    await waitFor(() => expect(activeProbe().textContent).toBe(list));
+    expect(taskList()).toHaveAttribute('href', task);
+    fireEvent.click(taskList());
+    await waitFor(() => expect(activeProbe().textContent).toBe(task));
+    second.unmount();
+
+    // The next load starts the entry over again.
+    renderAt('/');
+    fireEvent.click(screen.getByRole('button', { name: '代码漏洞审计工作区' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe(audit.route));
+    expect(taskList()).toHaveAttribute('href', tasks);
+  });
+
+  it('keeps a code audit entry at its own page after a reload when the browser cannot store tabs', async () => {
+    openTabsHook.real = true;
+    const audit = codeAuditWorkspace();
+    useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces: [audit] });
+    const list = `${audit.route}/audit-home`;
+    const tasks = `${list}?view=audits`;
+    const task = `${tasks}&scan_id=s2&mode=report`;
+    // Readable, but full: the earlier load's task stays stored and every new write fails.
+    localStorage.setItem('flocks_layout_open_tabs', JSON.stringify([{ href: '/', path: '/' }, { href: tasks, path: task }]));
+    // jsdom's Storage keeps its methods on the prototype; the setup's fallback mock is a plain object.
+    const methods = Object.prototype.hasOwnProperty.call(window.localStorage, 'setItem') ? window.localStorage : Storage.prototype;
+    const setItem = methods.setItem;
+    const full = vi.spyOn(methods, 'setItem').mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === 'flocks_layout_open_tabs') throw new DOMException('quota', 'QuotaExceededError');
+      setItem.call(this, key, value);
+    });
+    try {
+      renderAt('/');
+      fireEvent.click(screen.getByRole('button', { name: '代码漏洞审计工作区' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe(audit.route));
+      // Opening the project list adds a tab record, which the browser refuses to store.
+      fireEvent.click(screen.getByRole('link', { name: 'codeAuditProjects' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe(list));
+      expect(full).toHaveBeenCalledWith('flocks_layout_open_tabs', expect.any(String));
+      expect(screen.getByRole('link', { name: '任务列表' })).toHaveAttribute('href', tasks);
+      fireEvent.click(screen.getByRole('link', { name: '任务列表' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe(tasks));
+    } finally {
+      full.mockRestore();
+    }
   });
 
   it('takes the entry on screen back to its own page from a page inside it', async () => {

@@ -3,6 +3,7 @@ import {
   AGENT_WORKSPACE,
   AGENT_WORKSHOP,
   isOpenSceneWorkspace,
+  openTabsOnLoad,
   readCurrentWorkspace,
   readWorkspacePaths,
   resolveNavRoute,
@@ -11,6 +12,7 @@ import {
   sceneNavWorkspace,
   sceneWorkspaceIdOf,
   workspaceIdFromPath,
+  workspacePathsOnLoad,
 } from './navPartitions';
 import type { WebUIContractWorkspaceListItem } from '@/api/webuiContractPages';
 
@@ -147,6 +149,34 @@ describe('navPartitions', () => {
     const paths = { [sceneNavWorkspace('soc_ui')]: path };
     saveWorkspacePaths(paths);
     expect(readWorkspacePaths()).toEqual({ [sceneNavWorkspace('code_audit_ui')]: path });
+  });
+
+  it('starts the code audit workspace over on a page load and keeps the other modules where they were left', () => {
+    const audit = '/contracts/webui/workspaces/code_audit_ui';
+    const others = {
+      [AGENT_WORKSPACE]: '/sessions/s1',
+      [AGENT_WORKSHOP]: '/workflows/w1',
+      [sceneNavWorkspace('soc_ui')]: '/contracts/webui/workspaces/soc_ui/soc-alerts?severity=high',
+    };
+    const project = `${audit}/code-security-workspace?view=project&project_id=p1&scan_id=s1`;
+    expect(workspacePathsOnLoad({ ...others, [sceneNavWorkspace('code_audit_ui')]: project })).toEqual(others);
+    // The SOC memory older versions kept for audit pages goes too.
+    saveWorkspacePaths({ [sceneNavWorkspace('soc_ui')]: `${audit}/code-security-workspace?view=audits` });
+    expect(workspacePathsOnLoad(readWorkspacePaths())).toEqual({});
+    expect(workspacePathsOnLoad({})).toEqual({});
+  });
+
+  it('starts the code audit entries at their own pages on a page load', () => {
+    const list = '/contracts/webui/workspaces/code_audit_ui/code-security-workspace';
+    const tasks = `${list}?view=audits`;
+    const records = [
+      { href: '/workflows', path: '/workflows/w1' },
+      { href: '/contracts/webui/workspaces/soc_ui/soc-alerts', path: '/contracts/webui/workspaces/soc_ui/soc-alerts?severity=high' },
+      { href: list, path: `${list}?view=project&project_id=p1&scan_id=s1` },
+      { href: tasks, path: `${tasks}&scan_id=s2&mode=report` },
+    ];
+    expect(openTabsOnLoad(records)).toEqual([records[0], records[1], { href: list, path: list }, { href: tasks, path: tasks }]);
+    expect(openTabsOnLoad([])).toEqual([]);
   });
 
   it('drops the old SOC scene-catalog memory after moving scene management to the header', () => {
