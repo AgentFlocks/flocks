@@ -95,6 +95,7 @@ import {
   SOC_WORKSPACE_ID,
   SCENE_SUITES_PATH,
   isOpenSceneWorkspace,
+  openTabsOnLoad,
   readCurrentWorkspace,
   readWorkspacePaths,
   resolveNavRoute,
@@ -103,6 +104,7 @@ import {
   sceneNavWorkspace,
   sceneWorkspaceIdOf,
   workspaceIdFromPath,
+  workspacePathsOnLoad,
   type NavWorkspaceId,
   type NavWorkspacePaths,
 } from '@/utils/navPartitions';
@@ -296,7 +298,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const { hasUnseenSuites } = useSceneSuiteUpdates({ viewingScenes, userId: user?.id });
   const workspacePageOrders = useWorkspacePageOrders();
   const { counts: taskCounts } = useTaskDashboard();
-  const [openTabRecords, setOpenTabRecords] = useLayoutOpenTabs();
+  const [openTabRecords, setOpenTabRecords] = useLayoutOpenTabs(openTabsOnLoad);
   const openTabRecordsRef = useRef(openTabRecords);
   useEffect(() => {
     openTabRecordsRef.current = openTabRecords;
@@ -659,8 +661,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
 
   // Last path visited inside each workspace, so switching back lands there.
   // Extension pages listed in the workshop's menu belong to the workshop.
+  // What earlier loads stored is read once; code audit starts over (workspacePathsOnLoad).
   const workshopPaths = useMemo(() => extensionNavItems.workshop.map((item) => item.href), [extensionNavItems]);
-  const workspacePathsRef = useRef<NavWorkspacePaths>(readWorkspacePaths(workshopPaths));
+  const [workspacePathsOnMount] = useState(() => workspacePathsOnLoad(readWorkspacePaths(workshopPaths)));
+  const workspacePathsRef = useRef<NavWorkspacePaths>(workspacePathsOnMount);
   // Validate remembered paths against the workspace's current placement.
   const pathNavigation = useCallback((path: string | undefined): NavWorkspaceId | null => {
     if (!path) return null;

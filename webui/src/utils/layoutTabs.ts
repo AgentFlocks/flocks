@@ -45,7 +45,10 @@ export function saveOpenTabs(records: OpenTabRecord[]): void {
       localStorage.setItem(LAYOUT_OPEN_TABS_KEY, JSON.stringify(records));
     }
   } catch {
-    // Local storage can be unavailable in restricted browser contexts.
+    // Local storage can be unavailable in restricted browser contexts, or full.
+    // Nothing changed in storage then: announcing it would make listeners read
+    // the old records back over the caller's (useLayoutOpenTabs keeps its own).
+    return;
   }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(LAYOUT_OPEN_TABS_CHANGED_EVENT));

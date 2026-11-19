@@ -1,5 +1,6 @@
 import registry from '@ext/registry';
 import type { WebUIContractWorkspaceListItem } from '@/api/webuiContractPages';
+import type { OpenTabRecord } from '@/utils/layoutTabs';
 
 /**
  * The top navigation separates the workbench, enabled scene suites and Agent
@@ -149,6 +150,30 @@ export function saveWorkspacePaths(paths: NavWorkspacePaths): void {
   } catch {
     // Private mode or a full quota: workspace memory is a convenience only.
   }
+}
+
+/**
+ * The code audit workspace is left on a project or a task, which is stale by
+ * the next page load: a load opens it at its own pages (the project list, the
+ * task list). Within one load, switching away and back still returns to where
+ * it was left, as every module does.
+ */
+function startsOverOnLoad(path: string): boolean {
+  return workspaceIdFromPath(path.split('?')[0]) === CODE_AUDIT_WORKSPACE_ID;
+}
+
+/** Remembered module pages as a page load starts from them (see startsOverOnLoad). */
+export function workspacePathsOnLoad(paths: NavWorkspacePaths): NavWorkspacePaths {
+  const result: NavWorkspacePaths = {};
+  for (const [workspace, path] of Object.entries(paths)) {
+    if (!startsOverOnLoad(path)) result[workspace] = path;
+  }
+  return result;
+}
+
+/** Stored open-tab records as a page load starts from them (see startsOverOnLoad). */
+export function openTabsOnLoad(records: OpenTabRecord[]): OpenTabRecord[] {
+  return records.map((record) => (startsOverOnLoad(record.href) ? { ...record, path: record.href } : record));
 }
 
 /** The workspace the sidebar showed last, kept across system views and reloads. */

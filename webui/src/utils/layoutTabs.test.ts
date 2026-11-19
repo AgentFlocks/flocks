@@ -79,4 +79,28 @@ describe('layoutTabs', () => {
       window.removeEventListener(LAYOUT_OPEN_TABS_CHANGED_EVENT, listener);
     }
   });
+
+  it('announces no change it could not store, so listeners keep their records', () => {
+    const stored = [{ href: '/workflows', path: '/workflows/w1' }];
+    localStorage.setItem('flocks_layout_open_tabs', JSON.stringify(stored));
+    const listener = vi.fn();
+    window.addEventListener(LAYOUT_OPEN_TABS_CHANGED_EVENT, listener);
+    const quota = () => { throw new DOMException('quota', 'QuotaExceededError'); };
+    // jsdom's Storage keeps its methods on the prototype; the setup's fallback mock is a plain object.
+    const methods = Object.prototype.hasOwnProperty.call(window.localStorage, 'setItem') ? window.localStorage : Storage.prototype;
+    const setItem = vi.spyOn(methods, 'setItem').mockImplementation(quota);
+    const removeItem = vi.spyOn(methods, 'removeItem').mockImplementation(quota);
+    try {
+      expect(() => saveOpenTabs([{ href: '/workflows', path: '/workflows' }])).not.toThrow();
+      expect(() => saveOpenTabs([])).not.toThrow();
+      expect(setItem).toHaveBeenCalledTimes(1);
+      expect(removeItem).toHaveBeenCalledTimes(1);
+      expect(listener).not.toHaveBeenCalled();
+      expect(readOpenTabs()).toEqual(stored);
+    } finally {
+      setItem.mockRestore();
+      removeItem.mockRestore();
+      window.removeEventListener(LAYOUT_OPEN_TABS_CHANGED_EVENT, listener);
+    }
+  });
 });
