@@ -25,6 +25,7 @@ from flocks.provider.provider import (
     StreamChunk,
 )
 from flocks.provider.interleaved import is_kimi_k27_code_model, is_kimi_k3_model
+from flocks.provider.stream_deadline import apply_stream_read_timeout
 from flocks.provider.token_usage import normalize_usage
 from flocks.utils.log import Log
 
@@ -151,7 +152,12 @@ def create_openai_http_client(
         verify=verify,
         timeout=timeout,
         headers={"Accept-Encoding": "identity"},
-        event_hooks={"response": [response_size_limit_hook(max_response_bytes)]},
+        event_hooks={
+            # A model stream may wait longer than the default read timeout
+            # for its first token (flocks.provider.stream_deadline).
+            "request": [apply_stream_read_timeout],
+            "response": [response_size_limit_hook(max_response_bytes)],
+        },
     )
 
 

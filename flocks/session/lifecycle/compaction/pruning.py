@@ -401,6 +401,13 @@ async def _repair_tool_pairing(
         })
 
 
+def _saved_output_path(state: Any) -> Optional[str]:
+    """Where the tool saved its full output when it cut it (``output_path``)."""
+    metadata = getattr(state, "metadata", None)
+    path = metadata.get("output_path") if isinstance(metadata, dict) else None
+    return path if isinstance(path, str) and path else None
+
+
 async def truncate_oversized_tool_outputs(
     session_id: str,
     context_window_tokens: int,
@@ -416,16 +423,16 @@ async def truncate_oversized_tool_outputs(
     """
     from flocks.session.message import Message
     from flocks.tool.truncation import (
-        calculate_max_tool_result_chars,
+        fit_tool_result_to_window,
         truncate_tool_result_text_safe,
     )
+    from flocks.utils.token_estimate import estimate_tokens
 
     # T3: JSON-safe truncation is the default — tool results that happen
     # to be JSON survive as valid JSON; non-JSON inputs fall back to
     # character-level truncation inside ``truncate_tool_result_text_safe``.
     _truncate = truncate_tool_result_text_safe
 
-    max_chars = calculate_max_tool_result_chars(context_window_tokens)
     messages = await Message.list(session_id)
     truncated_count = 0
     affected_msg_ids: set[str] = set()
@@ -467,9 +474,17 @@ async def truncate_oversized_tool_outputs(
                     output = str(output)
                 state.output = output
 
-            if len(output) > max_chars:
+            # Counted in tokens, so Chinese output is held to the same share
+            # of the window as English; a saved full copy stays reachable.
+            fitted = fit_tool_result_to_window(
+                output,
+                context_window_tokens,
+                truncate=_truncate,
+                output_path=_saved_output_path(state),
+            )
+            if fitted is not None and fitted != output:
                 await preserve_outputs()
-                state.output = _truncate(output, max_chars)
+                state.output = fitted
                 # The runner sends the cached prompt-facing copy, not
                 # ``state.output``; refresh it or the cut never reaches the model.
                 Message._prepare_tool_output_cache(part)
@@ -478,37 +493,47 @@ async def truncate_oversized_tool_outputs(
 
             all_tool_parts.append((msg.id, part))
 
-    # Pass 2: total budget enforcement
+    # Pass 2: total budget enforcement, in estimated tokens (three quarters
+    # of the window) so Chinese output is not let through at four times it.
     COMPACT_PLACEHOLDER = "[compacted: tool output removed to free context]"
-    total_budget = max(4_096, int(context_window_tokens * 4 * 0.75))
+    total_budget = max(1_024, int(context_window_tokens * 0.75))
 
-    total_tool_chars = 0
-    for _, part in all_tool_parts:
+    def _output_tokens(part: Any) -> int:
         out = getattr(part.state, 'output', '') or ''
-        total_tool_chars += len(out) if isinstance(out, str) else len(str(out))
+        return estimate_tokens(out if isinstance(out, str) else str(out))
 
-    if total_tool_chars > total_budget:
+    output_tokens = [(mid, part, _output_tokens(part)) for mid, part in all_tool_parts]
+    total_tool_tokens = sum(tokens for _, _, tokens in output_tokens)
+
+    if total_tool_tokens > total_budget:
         await preserve_outputs()
-        chars_to_free = total_tool_chars - total_budget
+        tokens_to_free = total_tool_tokens - total_budget
         freed = 0
-        for mid, part in all_tool_parts:
-            if freed >= chars_to_free:
+        for mid, part, out_tokens in output_tokens:
+            if freed >= tokens_to_free:
                 break
-            out = getattr(part.state, 'output', '') or ''
-            out_len = len(out) if isinstance(out, str) else len(str(out))
-            if out_len <= len(COMPACT_PLACEHOLDER):
+            saved_path = _saved_output_path(part.state)
+            placeholder = (
+                f"{COMPACT_PLACEHOLDER} Full output saved to: {saved_path}"
+                if saved_path
+                else COMPACT_PLACEHOLDER
+            )
+            # Counted by what the placeholder actually saves; one already in
+            # place (or an output no longer than it) frees nothing.
+            saving = out_tokens - estimate_tokens(placeholder)
+            if saving <= 0 or part.state.output == placeholder:
                 continue
-            part.state.output = COMPACT_PLACEHOLDER
+            part.state.output = placeholder
             Message._prepare_tool_output_cache(part)
-            freed += out_len - len(COMPACT_PLACEHOLDER)
+            freed += saving
             truncated_count += 1
             affected_msg_ids.add(mid)
 
         log.info("compaction.total_budget_enforced", {
             "session_id": session_id,
-            "total_tool_chars": total_tool_chars,
-            "budget": total_budget,
-            "freed": freed,
+            "total_tool_tokens": total_tool_tokens,
+            "budget_tokens": total_budget,
+            "freed_tokens": freed,
         })
 
     if truncated_count:
@@ -527,7 +552,6 @@ async def truncate_oversized_tool_outputs(
         log.info("compaction.oversized_truncated", {
             "session_id": session_id,
             "count": truncated_count,
-            "max_chars": max_chars,
             "context_window": context_window_tokens,
         })
 

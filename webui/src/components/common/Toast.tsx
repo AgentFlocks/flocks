@@ -161,7 +161,10 @@ function ToastContainer({
   return (
     <div className="fixed right-4 top-[4.25rem] z-[100] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 pointer-events-none" aria-live="polite">
       {toasts.map((toast) => (
-        <div key={toast.id} className="pointer-events-auto">
+        // The tints of bg-*-50 are translucent in dark mode (styles/index.css),
+        // which suits inline panels; a toast floats over content, so give it
+        // an opaque base there.
+        <div key={toast.id} className="pointer-events-auto rounded-lg dark:bg-zinc-900">
           <Toast toast={toast} onRemove={() => removeToast(toast.id)} />
         </div>
       ))}

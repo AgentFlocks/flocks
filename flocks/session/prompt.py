@@ -12,7 +12,6 @@ from pydantic import BaseModel, Field
 import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from datetime import datetime
@@ -25,6 +24,7 @@ from flocks.memory.injection import (
     render_memory_snapshot,
 )
 from flocks.utils.log import Log
+from flocks.utils.token_estimate import estimate_tokens
 
 
 log = Log.create(service="session.prompt")
@@ -40,9 +40,6 @@ OUTPUT_TOKEN_MAX = int(os.getenv("FLOCKS_OUTPUT_TOKEN_MAX", "32000"))
 # spend about one token per such character, versus roughly four characters per
 # token for ASCII text, so counting them as chars/4 under-reported Chinese
 # sessions ~4x.
-_CJK_CHAR_RE = re.compile(
-    r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
-)
 
 SystemPromptCache = Dict[str, Any]
 AsyncPromptFactory = Callable[[], Awaitable[Optional[str]]]
@@ -174,6 +171,8 @@ class TurnPromptContext:
     tool_revision: Optional[int] = None
     device_revision: Optional[int] = None
     minimal_prompt: Optional[bool] = None
+    # Where the session's intermediate files go (WorkspaceManager.session_process_dir).
+    process_dir: Optional[str] = None
 
 
 class SystemPrompt:
@@ -315,6 +314,7 @@ class SystemPrompt:
         session_id: Optional[str] = None,
         model_id: Optional[str] = None,
         provider_id: Optional[str] = None,
+        process_dir: Optional[str] = None,
     ) -> List[str]:
         """Build dynamic runtime metadata that should stay near the prompt tail."""
         del directory, vcs  # Reserved for future runtime metadata.
@@ -325,11 +325,19 @@ class SystemPrompt:
             "## Runtime Metadata",
             f"Today's date: {now.strftime('%A %b %d, %Y')}",
             (
-                "Agent outputs: use a filename-only path unless the user specifies a path; "
-                "the write tool routes it to this Session's dated Workspace outputs directory."
+                "Agent outputs (the deliverables the user asked for): use a filename-only path "
+                "unless the user specifies a path; the write tool routes it to this Session's "
+                "dated Workspace outputs directory."
             ),
-            f"Platform hint: {platform.system().lower()}",
         ]
+        if process_dir:
+            lines.append(
+                "Process files (working notes, drafts, intermediate data, raw query results, "
+                f"helper scripts): write them under {process_dir}/ with that absolute path, "
+                "never as filename-only outputs, so the outputs directory holds only "
+                "deliverables. When the task is done, name the deliverable files in your reply."
+            )
+        lines.append(f"Platform hint: {platform.system().lower()}")
         if session_id:
             lines.append(f"Session ID: {session_id}")
         if model_id:
@@ -479,13 +487,7 @@ class SessionPrompt:
         as provider-side counts.  The fixed 85 % × context_window overflow
         threshold tolerates the remaining slack without a safety margin.
         """
-        if not text:
-            return 0
-        if text.isascii():
-            return len(text) // 4
-        # ``sub`` counts in C; iterating matches cost ~2x on long CJK text.
-        cjk_chars = len(text) - len(_CJK_CHAR_RE.sub("", text))
-        return cjk_chars + (len(text) - cjk_chars) // 4
+        return estimate_tokens(text)
     
     @classmethod
     def count_message_tokens(cls, messages: List[Any]) -> int:
@@ -1581,6 +1583,7 @@ Do not repeat an identical tool call in the same response."""
                 "runtime_day": runtime_day,
                 "model_id": model_id,
                 "provider_id": provider_id,
+                "process_dir": turn_context.process_dir,
             },
             builder=lambda: cls._join_prompt_parts(
                 SystemPrompt.runtime_metadata(
@@ -1589,6 +1592,7 @@ Do not repeat an identical tool call in the same response."""
                     session_id=session_id,
                     model_id=model_id,
                     provider_id=provider_id,
+                    process_dir=turn_context.process_dir,
                 ),
             ),
         ))

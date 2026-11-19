@@ -1037,6 +1037,38 @@ describe('SessionPage session actions menu', () => {
     }
   });
 
+  it('warns when the model refused a request as longer than its context window', async () => {
+    renderSessionPage('/sessions/session-1');
+    await waitFor(() => expect(sessionChatSSERef.current).toBeDefined());
+
+    emitChatEvent({
+      type: 'session.notice',
+      properties: {
+        sessionID: 'session-1', kind: 'context-overflow-retry', level: 'info', details: { contextWindow: 81920 },
+      },
+    });
+    expect(toast.warning).toHaveBeenCalledWith('contextOverflowRetryTitle', 'contextOverflowRetryDescription');
+
+    emitChatEvent({
+      type: 'session.notice',
+      properties: { sessionID: 'session-1', kind: 'context-overflow-retry', level: 'info', details: {} },
+    });
+    expect(toast.warning).toHaveBeenLastCalledWith(
+      'contextOverflowRetryTitle', 'contextOverflowRetryDescriptionUnknown',
+    );
+
+    // Another session's notice, or a notice without this kind, shows nothing.
+    emitChatEvent({
+      type: 'session.notice',
+      properties: { sessionID: 'other-session', kind: 'context-overflow-retry', details: { contextWindow: 81920 } },
+    });
+    emitChatEvent({
+      type: 'session.notice',
+      properties: { sessionID: 'session-1', kind: 'text-tool-call-retry', details: {} },
+    });
+    expect(toast.warning).toHaveBeenCalledTimes(2);
+  });
+
   it.each(['skill_load', 'load_skill'] as const)('refreshes skill-only %s lifecycle events and clears retry errors', async (tool) => {
     renderSessionPage('/sessions?session=session-1');
     fireEvent.click(await screen.findByRole('button', { name: 'context.title' }));

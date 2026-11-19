@@ -77,6 +77,26 @@ def parallel_tool_call_owner() -> Optional[object]:
 # Note: Using message part types from message.py instead of custom class
 
 
+class TextToolCallError(ValueError):
+    """A tool call written as text (DSML) that was not run.
+
+    ``kind`` is ``"malformed"`` for an incomplete or unparseable call in the
+    reply text and ``"reasoning"`` for a call written into the reasoning.
+    The text is already stored as inert evidence when this is raised.  The
+    runner may answer it with a request to resend the call (see
+    ``SessionRunner._text_tool_call_recovery_result``); ``finish_reason``,
+    ``output_limit`` and ``usage`` are filled in by the runner.
+    """
+
+    def __init__(self, message: str, *, kind: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.finish_reason: Optional[str] = None
+        self.output_limit: Optional[int] = None
+        # Provider usage of the response, when it arrived before the error.
+        self.usage: Optional[Dict[str, Any]] = None
+
+
 def _resolve_tool_error(result: ToolResult) -> str:
     """Prefer an explicit tool error, then fall back to captured output."""
     if result.error:
@@ -481,9 +501,10 @@ class StreamProcessor:
             # Remove from active tracking
             del self.reasoning_parts[event.id]
             if reasoning_call_attempt:
-                raise ValueError(
+                raise TextToolCallError(
                     "模型将 DSML 工具调用写入了 reasoning，调用未执行。"
-                    "请重试并要求模型通过原生工具调用通道发送；本轮不能视为任务完成。"
+                    "请重试并要求模型通过原生工具调用通道发送；本轮不能视为任务完成。",
+                    kind="reasoning",
                 )
     
     async def _handle_tool_input_start(self, event: ToolInputStartEvent) -> None:
@@ -1845,9 +1866,10 @@ class StreamProcessor:
             
             self.current_text_part = None
             if malformed_dsml:
-                raise ValueError(
+                raise TextToolCallError(
                     "模型返回了不完整或无效的 DSML 工具调用，本段调用未执行。"
-                    "请重试并要求模型使用原生工具调用；残余文本已保留。"
+                    "请重试并要求模型使用原生工具调用；残余文本已保留。",
+                    kind="malformed",
                 )
 
     async def persist_interrupted_parts(self) -> None:

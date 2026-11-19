@@ -626,6 +626,7 @@ async def _stream_output(
     kept_bytes = 0
     total_bytes = 0
     spill_path: Optional[str] = None
+    spill_copy = None  # flocks.tool.truncation.ScratchCopy
     spill_file = None
     timed_out = False
     aborted = False
@@ -655,18 +656,30 @@ async def _stream_output(
         )
 
     def open_spill() -> None:
-        nonlocal spill_path, spill_file
+        nonlocal spill_copy, spill_file
         if spill_file is not None:
             return
         try:
-            from flocks.tool.truncation import _ensure_output_dir
+            from flocks.tool.truncation import (
+                _ensure_output_dir,
+                _maybe_cleanup,
+                create_scratch_file,
+            )
 
-            spill_path = str(_ensure_output_dir() / f"bash_{int(time.time() * 1000)}")
-            spill_file = open(spill_path, "wb")  # noqa: SIM115 - closed explicitly below
+            spill_dir = _ensure_output_dir()
+            # Spills share the directory and the four-hour expiry with the
+            # generic copies; a bash-only session must expire its own too.
+            _maybe_cleanup(spill_dir)
+            spill_copy = create_scratch_file(spill_dir, "bash", binary=True)
+            spill_file = spill_copy.handle
             spill_file.write(current_output().encode("utf-8", errors="replace"))
         except Exception as exc:  # pragma: no cover - disk problems
             log.warn("bash.output_spill_failed", {"error": str(exc)})
-            spill_path = None
+            if spill_copy is not None:
+                from flocks.tool.truncation import discard_scratch_file
+
+                discard_scratch_file(spill_copy)
+            spill_copy = None
             spill_file = None
 
     async def read_stream(stream: asyncio.StreamReader) -> None:
@@ -686,59 +699,79 @@ async def _stream_output(
                     open_spill()
                     if spill_file is not None:
                         spill_file.write(rest)
-            elif spill_file is not None:
-                spill_file.write(chunk)
+            else:
+                # A read that ended exactly at the limit opened no spill yet.
+                open_spill()
+                if spill_file is not None:
+                    spill_file.write(chunk)
 
     async def wait_for_abort() -> None:
         while not ctx.aborted:
             await asyncio.sleep(0.1)
 
-    stream_tasks = [
-        asyncio.create_task(read_stream(proc.stdout)),
-        asyncio.create_task(read_stream(proc.stderr)),
-    ]
-    wait_task = asyncio.create_task(proc.wait())
-    completion_task = asyncio.gather(wait_task, *stream_tasks)
-    abort_task = asyncio.create_task(wait_for_abort())
-
     try:
-        done, _pending = await asyncio.wait(
-            [completion_task, abort_task],
-            timeout=timeout_sec,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not done:
+        stream_tasks = [
+            asyncio.create_task(read_stream(proc.stdout)),
+            asyncio.create_task(read_stream(proc.stderr)),
+        ]
+        wait_task = asyncio.create_task(proc.wait())
+        completion_task = asyncio.gather(wait_task, *stream_tasks)
+        abort_task = asyncio.create_task(wait_for_abort())
+
+        try:
+            done, _pending = await asyncio.wait(
+                [completion_task, abort_task],
+                timeout=timeout_sec,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                timed_out = True
+            elif abort_task in done and ctx.aborted:
+                aborted = True
+            else:
+                completion_task.result()
+        except asyncio.TimeoutError:
             timed_out = True
-        elif abort_task in done and ctx.aborted:
+        finally:
+            if timed_out or aborted:
+                await kill_process_tree(proc)
+            for task in (completion_task, abort_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(completion_task, abort_task, return_exceptions=True)
+
+        # Check for abort
+        if ctx.aborted and not timed_out:
             aborted = True
-        else:
-            completion_task.result()
-    except asyncio.TimeoutError:
-        timed_out = True
-    finally:
-        if timed_out or aborted:
-            await kill_process_tree(proc)
-        for task in (completion_task, abort_task):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(completion_task, abort_task, return_exceptions=True)
 
-    # Check for abort
-    if ctx.aborted and not timed_out:
-        aborted = True
+        # Wait for process to finish
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            pass
+    except BaseException:
+        # Cancelled or failed before the spilled copy was complete: drop it
+        # (it is still in Flocks' own staging area, never published).
+        if spill_copy is not None:
+            from flocks.tool.truncation import discard_scratch_file
 
-    # Wait for process to finish
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=1.0)
-    except asyncio.TimeoutError:
-        pass
+            discard_scratch_file(spill_copy)
+            spill_copy = None
+            spill_file = None
+        raise
 
     exit_code = proc.returncode
-    if spill_file is not None:
+    if spill_copy is not None:
         try:
-            spill_file.close()
-        except Exception:
-            pass
+            from flocks.tool.truncation import finish_scratch_file
+
+            # Published into the workspace and recorded only once complete.
+            spill_path = str(finish_scratch_file(spill_copy))
+        except Exception as exc:
+            log.warn("bash.output_spill_record_failed", {"error": str(exc)})
+            spill_path = None
+        spill_copy = None
+        spill_file = None
     output = current_output()
     output_truncated = total_bytes > kept_bytes
     update_output_metadata(force=True)
