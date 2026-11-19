@@ -6,6 +6,7 @@ state sync, and connectivity probing for device integrations.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import time
 import uuid
@@ -14,6 +15,7 @@ from typing import Optional
 import httpx
 
 from flocks.storage.storage import Storage
+from flocks.tool.device import network
 from flocks.tool.device.models import (
     DEFAULT_GROUP_ID,
     MULTI_GROUP_ENABLED,
@@ -283,20 +285,8 @@ async def test_device(
 
     db_fields: dict = json.loads(row["fields"] or "{}")
     resolved = _resolve_test_fields(db_fields, body)
-    persisted_base_url = (resolved.get("base_url") or "").strip()
-
     override_base_url = (body.base_url.strip() if body and body.base_url else "")
-    base_url = override_base_url or persisted_base_url
-
-    if not base_url:
-        host = (resolved.get("host") or "").strip()
-        port = (resolved.get("port") or "").strip()
-        if host:
-            has_scheme = "://" in host
-            if has_scheme:
-                base_url = f"{host}:{port}" if port else host
-            else:
-                base_url = f"https://{host}:{port}" if port else f"https://{host}"
+    base_url = override_base_url or device_test_url(resolved)
 
     if not base_url:
         return DeviceTestResult(
@@ -306,7 +296,19 @@ async def test_device(
 
     verify_ssl = bool(body.verify_ssl) if body is not None and body.verify_ssl is not None else bool(row["verify_ssl"])
 
-    result = await _probe(base_url, verify_ssl=verify_ssl)
+    access = network.current()
+    if access is None:
+        result = await _probe(base_url, verify_ssl=verify_ssl)
+    else:
+        result = await access.probe(network.DeviceProbe(
+            device_id=row["id"],
+            connector=row["storage_key"],
+            enabled=bool(row["enabled"]),
+            saved_url=device_test_url(db_fields),
+            requested_url=base_url,
+            verify_ssl=verify_ssl,
+            has_draft=bool(body and body.model_fields_set),
+        ))
     await record_test_result(
         device_id,
         success=result.success,
@@ -314,6 +316,26 @@ async def test_device(
         latency_ms=result.latency_ms,
     )
     return result
+
+
+def device_test_url(fields: dict[str, str]) -> str:
+    """The address used for a device test, from base_url or host and port."""
+    base_url = (fields.get("base_url") or "").strip() or (fields.get("baseUrl") or "").strip()
+    host = base_url or (fields.get("host") or "").strip()
+    if not host:
+        return ""
+    if "://" not in host:
+        if ":" in host and not host.startswith("["):
+            # A bare IPv6 literal needs brackets in an HTTP URL. A host:port
+            # value already carries its port and must stay as supplied.
+            try:
+                if ipaddress.ip_address(host).version == 6:
+                    host = f"[{host}]"
+            except ValueError:
+                pass
+        host = f"https://{host}"
+    port = "" if base_url else (fields.get("port") or "").strip()
+    return f"{host}:{port}" if port else host
 
 
 def _resolve_test_fields(

@@ -77,6 +77,19 @@ def _install_route_stubs(
 
 class TestDeviceTestEndpoint:
     @pytest.mark.asyncio
+    async def test_legacy_base_url_without_scheme_defaults_to_https(self, client, monkeypatch):
+        captured = {}
+        _install_route_stubs(
+            monkeypatch,
+            row=_fake_row(fields={"baseUrl": "10.24.0.12:8443", "port": "9999"}),
+            probe_result=DeviceTestResult(success=True, message="ok"),
+            captured=captured,
+        )
+        response = await client.post("/api/devices/dev-test/test", json={})
+        assert response.status_code == 200
+        assert captured["probed_base_url"] == "https://10.24.0.12:8443"
+
+    @pytest.mark.asyncio
     async def test_falls_back_to_host_and_port_when_base_url_missing(
         self, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
     ):
