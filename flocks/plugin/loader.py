@@ -27,6 +27,7 @@ import importlib
 import importlib.metadata
 import importlib.util
 import inspect
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -64,6 +65,84 @@ class PluginLoadResult:
     @property
     def has_critical_entrypoint_failure(self) -> bool:
         return bool(self.critical_entrypoint_failures)
+
+
+_MAX_LOGGED_CAUSES = 8
+
+
+def _text(exc: BaseException) -> str:
+    try:
+        return str(exc)
+    except Exception:  # noqa: BLE001 - a broken __str__ must not break failure handling
+        return "<unprintable>"
+
+
+def _describe_cause(exc: BaseException) -> str:
+    """What a log may say of an exception underneath the one a plugin raised.
+
+    Its type, and for an error from the operating system its code, the text
+    that code stands for and the paths; for a module that would not import, the
+    module.  No message goes in, ``strerror`` included (whoever raises an
+    OSError may put any text there): it can repeat the values that failed -- a
+    validation error quotes its input, a credential included.
+    """
+    name = type(exc).__name__
+    try:
+        if isinstance(exc, OSError):
+            # Codes are numbers and paths are paths; anything else put there is text again.
+            winerror = getattr(exc, "winerror", None)
+            winerror = winerror if isinstance(winerror, int) else None
+            number = exc.errno if isinstance(exc.errno, int) else None
+            if number is not None or winerror is not None:
+                code = f"WinError {winerror}" if winerror is not None else f"Errno {number}"
+                text = f"{name}: [{code}]"
+                if number is not None:
+                    text += f" {os.strerror(number)}"
+                paths = (exc.filename, exc.filename2)
+                if isinstance(paths[0], (str, bytes, os.PathLike)):
+                    text += f": {os.fspath(paths[0])!r}"
+                    if isinstance(paths[1], (str, bytes, os.PathLike)):
+                        text += f" -> {os.fspath(paths[1])!r}"
+                return text
+        if isinstance(exc, ImportError) and exc.name:
+            return f"{name}: module {exc.name!r}"
+    except Exception:  # noqa: BLE001 - see _text
+        pass
+    return name
+
+
+def failure_log_fields(exc: BaseException) -> Dict[str, Any]:
+    """Log fields for a plugin that failed: its error and what raised it underneath.
+
+    A plugin wraps the exception that stopped it (``raise
+    CriticalPluginEntrypointFailure("critical plugin entrypoint failure") from
+    exc``), so its error alone says that it failed, never why.  ``cause`` walks
+    the chain -- ``__cause__``, else ``__context__`` unless suppressed -- as
+    :func:`_describe_cause` allows, and ``raised_at`` is where the last
+    exception in it was raised (from the frame, without reading the source).
+    """
+    fields: Dict[str, Any] = {"error": _text(exc), "error_type": type(exc).__name__}
+    causes: List[str] = []
+    seen = {id(exc)}
+    current: BaseException = exc
+    while len(causes) < _MAX_LOGGED_CAUSES:
+        underneath = current.__cause__
+        if underneath is None and not current.__suppress_context__:
+            underneath = current.__context__
+        if underneath is None or id(underneath) in seen:
+            break
+        seen.add(id(underneath))
+        causes.append(_describe_cause(underneath))
+        current = underneath
+    if causes:
+        fields["cause"] = " Caused by: ".join(causes)
+    tb = current.__traceback__
+    if tb is not None:
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        code = tb.tb_frame.f_code
+        fields["raised_at"] = f"{code.co_filename}:{tb.tb_lineno} in {code.co_name}"
+    return fields
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +344,7 @@ class PluginLoader:
     @classmethod
     def _record_load_error(cls, source: object, error: object) -> None:
         if isinstance(error, BaseException):
-            error = f"{type(error).__name__}: {error}"
+            error = f"{type(error).__name__}: {_text(error)}"
         cls._last_load_errors.append(f"{source}: {error}")
 
     @classmethod
@@ -610,12 +689,12 @@ class PluginLoader:
                         record_critical_failure(
                             ep.name,
                             "plugin.entrypoint.critical_load_failed",
-                            {"name": ep.name, "group": group, "error": str(exc)},
+                            {"name": ep.name, "group": group, **failure_log_fields(exc)},
                         )
                     else:
                         log.warning(
                             "plugin.entrypoint.load_failed",
-                            {"name": ep.name, "error": str(exc)},
+                            {"name": ep.name, **failure_log_fields(exc)},
                         )
                     cls._record_load_error(f"entry point {ep.name}", exc)
                     continue
@@ -644,12 +723,12 @@ class PluginLoader:
                         record_critical_failure(
                             ep.name,
                             "plugin.entrypoint.critical_invoke_failed",
-                            {"name": ep.name, "group": group, "error": str(exc)},
+                            {"name": ep.name, "group": group, **failure_log_fields(exc)},
                         )
                     else:
                         log.warning(
                             "plugin.entrypoint.invoke_failed",
-                            {"name": ep.name, "error": str(exc)},
+                            {"name": ep.name, **failure_log_fields(exc)},
                         )
                     cls._record_load_error(f"entry point {ep.name}", exc)
         return result

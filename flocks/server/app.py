@@ -1609,7 +1609,7 @@ def _load_installed_package_plugins() -> None:
             log.info("plugins.installed.loaded")
     except Exception as e:
         from flocks.plugin import PluginLoader
-        from flocks.plugin.loader import CriticalPluginEntrypointFailure
+        from flocks.plugin.loader import CriticalPluginEntrypointFailure, failure_log_fields
 
         if not PluginLoader.interruption_is_critical(e):
             # No installed package opted into fail-closed startup and nothing
@@ -1617,11 +1617,11 @@ def _load_installed_package_plugins() -> None:
             # wait for. An unreadable plugin directory keeps its previous
             # meaning: skip it and keep serving. The loader has already kept
             # the failure signal of the last completed pass.
-            log.warning("plugins.installed.load_failed", {"error": str(e)})
+            log.warning("plugins.installed.load_failed", failure_log_fields(e))
         else:
             app.state.critical_plugin_entrypoint_failure = True
             app.state.critical_plugin_entrypoint_failures = ("plugin_loader",)
-            log.error("plugins.installed.load_failed", {"error": str(e)})
+            log.error("plugins.installed.load_failed", failure_log_fields(e))
             raise CriticalPluginEntrypointFailure(
                 "plugin loading did not complete; refusing to serve without verified extensions"
             ) from e
