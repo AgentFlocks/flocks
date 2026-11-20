@@ -22,6 +22,9 @@ class AuthUser(BaseModel):
     role: str = Field(..., description="admin or member")
     status: str = Field("active", description="active or disabled")
     must_reset_password: bool = False
+    #: Why the password must be changed before anything else (an account
+    #: backend's word: temporary, first_login, expired; None when it gives none).
+    password_change_reason: Optional[str] = None
     tenant_ids: tuple[str, ...] = Field(default_factory=tuple)
     asset_groups: tuple[str, ...] = Field(default_factory=tuple)
 

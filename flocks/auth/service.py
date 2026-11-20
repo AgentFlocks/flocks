@@ -88,6 +88,8 @@ class LocalUser(BaseModel):
     created_at: str
     updated_at: str
     last_login_at: Optional[str] = None
+    #: Why the password must be changed first (an account backend's word; None: none given).
+    password_change_reason: Optional[str] = None
 
     def to_auth_user(self) -> AuthUser:
         return AuthUser(
@@ -96,6 +98,7 @@ class LocalUser(BaseModel):
             role=self.role,
             status=self.status,
             must_reset_password=self.must_reset_password,
+            password_change_reason=self.password_change_reason,
             tenant_ids=self.tenant_ids,
             asset_groups=self.asset_groups,
         )

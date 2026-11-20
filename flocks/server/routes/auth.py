@@ -282,18 +282,27 @@ class MeResponse(BaseModel):
     role: str
     status: str
     must_reset_password: bool
+    #: Why the password must be changed first: temporary, first_login, expired
+    #: (an account backend's word; None when it gives none).
+    password_change_reason: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
     last_login_at: str | None = None
 
 
-def _to_me_response(user) -> MeResponse:
+def _to_me_response(user, signed_in=None) -> MeResponse:
+    """The account; with ``signed_in`` (who the request's session signs in),
+    what that session must do first as well: a password policy may ask a
+    session to change the password where the account itself does not."""
+    must_reset = bool(user.must_reset_password or getattr(signed_in, "must_reset_password", False))
+    reason = getattr(signed_in, "password_change_reason", None) or getattr(user, "password_change_reason", None)
     return MeResponse(
         id=user.id,
         username=user.username,
         role=user.role,
         status=user.status,
-        must_reset_password=user.must_reset_password,
+        must_reset_password=must_reset,
+        password_change_reason=reason if must_reset else None,
         created_at=getattr(user, "created_at", None),
         updated_at=getattr(user, "updated_at", None),
         last_login_at=getattr(user, "last_login_at", None),
@@ -560,7 +569,7 @@ async def logout(response: Response, request: Request) -> dict:
 async def me(request: Request) -> MeResponse:
     user = require_user(request)
     full_user = await AuthService.get_user_by_id(user.id)
-    return _to_me_response(full_user or user)
+    return _to_me_response(full_user or user, signed_in=user)
 
 
 @router.post("/console-login/finish", response_model=ConsoleLoginFinishResponse, summary="完成 console 云账号登录 exchange")
@@ -636,6 +645,36 @@ async def console_login_logout(request: Request) -> dict:
     require_admin(request)
     await ConsoleLoginService.logout_console_session()
     return {"success": True}
+
+
+class PasswordRulesResponse(BaseModel):
+    """What a new password must be. Without an account backend that says
+    more, the runtime's own rule: eight characters at least."""
+
+    #: Within what a new password can be (ChangePasswordRequest takes 8 to 128):
+    #: a backend's answer outside that falls back to the runtime's own rule.
+    min_length: int = Field(8, ge=8, le=128)
+    require_lower: bool = False
+    require_digit: bool = False
+    require_upper: bool = False
+    require_special: bool = False
+
+
+@router.get("/password-rules", response_model=PasswordRulesResponse, summary="新密码的要求")
+async def password_rules(request: Request) -> PasswordRulesResponse:
+    """For the forced-change page and the password forms (a session that must
+    change its password may ask too)."""
+    require_user(request)
+    get_backend = getattr(AuthService, "get_backend", None)
+    backend = get_backend() if callable(get_backend) else AuthService
+    rules = getattr(backend, "password_rules", None)
+    if not callable(rules):
+        return PasswordRulesResponse()
+    try:
+        return PasswordRulesResponse(**(await rules()))
+    except Exception as exc:  # noqa: BLE001 - the backend still checks every password it is given
+        log.warn("auth.password_rules.failed", {"error": str(exc)})
+        return PasswordRulesResponse()
 
 
 @router.post("/change-password", summary="修改当前用户密码")

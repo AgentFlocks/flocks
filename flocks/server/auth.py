@@ -243,9 +243,11 @@ def auth_middleware_exempt(path: str, method: Optional[str] = None) -> bool:
 _PASSWORD_RESET_ALLOWED = frozenset({
     "/api/auth/me",
     "/api/auth/change-password",
+    "/api/auth/password-rules",
     "/api/auth/logout",
     "/auth/me",
     "/auth/change-password",
+    "/auth/password-rules",
     "/auth/logout",
 })
 
