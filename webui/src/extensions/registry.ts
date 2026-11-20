@@ -1,4 +1,5 @@
 import type { LocalUser } from '@/api/auth';
+import type { LoginOptions } from '@/contexts/authState';
 import type { ReleaseUpdateSource } from '@/utils/releaseUpdate';
 import type { ComponentType } from 'react';
 import { Crown, KeyRound, type LucideIcon } from 'lucide-react';
@@ -165,7 +166,12 @@ export interface ExtensionI18nResources {
  * tab while `available()` resolves true (asked once when the page opens; a
  * rejection counts as false). `login` signs in and resolves to the account,
  * its session cookie set by the server; a rejection carries the message to
- * show (`response.data.detail`), as the local sign-in's does.
+ * show, as the local sign-in's does. A 409 whose message is
+ * `{ code: 'session_limit', message, sessions_to_end }` makes the page ask the
+ * person whether to end the account's oldest sessions (`sessions_to_end` of
+ * them), and sign in again with `options.replaceOldestSession` and
+ * `options.sessionsToEnd` (that number) when they agree; a method sends both
+ * on, and a backend that would now have to end more answers 409 again.
  */
 export interface ExtensionLoginMethod {
   id: string;
@@ -179,7 +185,7 @@ export interface ExtensionLoginMethod {
   /** A line under the form, such as where to get an account. */
   hintKey?: string;
   available: () => Promise<boolean>;
-  login: (username: string, password: string) => Promise<LocalUser>;
+  login: (username: string, password: string, options?: LoginOptions) => Promise<LocalUser>;
 }
 
 export interface WebUIExtensionRegistry {

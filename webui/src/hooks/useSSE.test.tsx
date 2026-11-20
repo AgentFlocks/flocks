@@ -326,4 +326,21 @@ describe('useSSE', () => {
     expect(onReconnect).toHaveBeenCalledTimes(1);
     hook.unmount();
   });
+
+  it('asks the page to check who is signed in when the server ends the stream with its session', () => {
+    const checks = vi.fn();
+    window.addEventListener('flocks:session-check', checks);
+    const hook = renderHook(() => useSSE({ url: '/api/event', onEvent: vi.fn() }));
+    act(() => {
+      eventSources[0].onopen?.(new Event('open'));
+      eventSources[0].onmessage?.(new MessageEvent('message', { data: JSON.stringify({ type: 'server.heartbeat', properties: {} }) }));
+    });
+    expect(checks).not.toHaveBeenCalled();
+    act(() => {
+      eventSources[0].onmessage?.(new MessageEvent('message', { data: JSON.stringify({ type: 'server.session_ended', properties: {} }) }));
+    });
+    expect(checks).toHaveBeenCalledTimes(1);
+    window.removeEventListener('flocks:session-check', checks);
+    hook.unmount();
+  });
 });

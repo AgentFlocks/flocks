@@ -4,6 +4,8 @@ import type { i18n as I18n } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import registry, { type ExtensionLoginMethod } from '@ext/registry';
 import { useAuth } from '@/contexts/AuthContext';
+import type { LoginOptions } from '@/contexts/authState';
+import { requestConfirm } from '@/components/common/ConfirmDialog';
 import PasswordInput from '@/components/common/PasswordInput';
 import AuthLayout from '@/components/layout/AuthLayout';
 import { useProductName } from '@/contexts/ProductNameContext';
@@ -15,6 +17,19 @@ const LOCAL = 'local';
 export const PROBE_TIMEOUT_MS = 3000;
 
 const tabKey = (method: ExtensionLoginMethod) => `ext:${method.id}`;
+
+/**
+ * How many of its oldest sessions the account would end, when a sign-in was
+ * refused at its session limit; 0 when it was refused for anything else.
+ */
+function atSessionLimit(err: any): number {
+  if (err?.response?.status !== 409) return 0;
+  const data = err?.response?.data;
+  const refusal = data?.message?.code === 'session_limit' ? data.message : data?.detail?.code === 'session_limit' ? data.detail : null;
+  if (!refusal) return 0;
+  const count = Number(refusal.sessions_to_end);
+  return Number.isInteger(count) && count > 1 ? count : 1;
+}
 
 /** The registered methods, each id once (the first registration wins), then in their order. */
 function registeredMethods(): ExtensionLoginMethod[] {
@@ -136,10 +151,23 @@ export default function LoginPage() {
   const tabs = methods.length > 0 ? [LOCAL, ...methods.map(tabKey)] : [];
   const label = (key: string, ns?: string) => t(key, { ns: ns ?? 'auth' });
 
-  // A method found again by a retry keeps the one in use if it is still there.
+  // A method found again by a retry keeps the one in use if it is still there
+  // (not while a sign-in is under way: its answer belongs to the method it was sent with).
   useEffect(() => {
-    if (methodKey !== LOCAL && !methods.some((item) => tabKey(item) === methodKey)) setMethodKey(LOCAL);
-  }, [methods, methodKey]);
+    if (!submitting && methodKey !== LOCAL && !methods.some((item) => tabKey(item) === methodKey)) setMethodKey(LOCAL);
+  }, [methods, methodKey, submitting]);
+
+  // A late answer (a session limit asked about after the page went) does nothing,
+  // and a question still open when the page goes is withdrawn.
+  const mounted = useRef(true);
+  const asking = useRef<AbortController | null>(null);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      asking.current?.abort();
+    };
+  }, []);
 
   const selectMethod = (key: string) => {
     // Not while a sign-in is under way: its answer belongs to the method it was sent with.
@@ -162,7 +190,8 @@ export default function LoginPage() {
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    // Not while the sign-in options are being checked again: the form could change under the request.
+    if (submitting || checking) return;
     const missing = {
       username: username.trim() ? undefined : t('login.usernameRequired'),
       password: password ? undefined : t('login.passwordRequired'),
@@ -171,21 +200,59 @@ export default function LoginPage() {
     setError(null);
     if (missing.username || missing.password) return;
     setSubmitting(true);
+    // What was sent, kept as sent: the form is locked while it is under way,
+    // and a second try (at a session limit) repeats this sign-in, not the form.
+    const sent = { method, username: method ? username.trim() : username, password };
+    // Options go along only when there are any: the second try at a session limit.
+    const signIn = (options?: LoginOptions) => (sent.method
+      ? loginWith(() => (options
+        ? sent.method!.login(sent.username, sent.password, options)
+        : sent.method!.login(sent.username, sent.password)))
+      : options ? login(sent.username, sent.password, options) : login(sent.username, sent.password));
     try {
-      if (method) {
-        await loginWith(() => method.login(username.trim(), password));
-      } else {
-        await login(username, password);
+      // At the account's session limit the person decides whether its oldest
+      // sessions end, as many as the server named; it names a new number (and
+      // is asked again) when more would have to end by the time they agree.
+      let options: LoginOptions | undefined;
+      for (;;) {
+        try {
+          await signIn(options);
+          break;
+        } catch (err) {
+          const sessionsToEnd = atSessionLimit(err);
+          if (!sessionsToEnd || !mounted.current) throw err;
+          asking.current = new AbortController();
+          const replace = await requestConfirm({
+            title: t('login.sessionLimitTitle'),
+            description: t(sessionsToEnd > 1 ? 'login.sessionLimitDescriptionMany' : 'login.sessionLimitDescription', {
+              username: sent.username.trim(),
+              method: sent.method ? label(sent.method.labelKey, sent.method.ns) : t('login.methodLocal'),
+              count: sessionsToEnd,
+            }),
+            confirmText: t(sessionsToEnd > 1 ? 'login.sessionLimitConfirmMany' : 'login.sessionLimitConfirm', { count: sessionsToEnd }),
+            cancelText: t('login.sessionLimitCancel'),
+            variant: 'warning',
+          }, asking.current.signal);
+          asking.current = null;
+          if (!mounted.current) return;
+          if (!replace) {
+            setError(t('login.sessionLimitCancelled'));
+            return;
+          }
+          options = { replaceOldestSession: true, sessionsToEnd };
+        }
       }
     } catch (err: any) {
+      if (!mounted.current) return;
+      const detail = err?.response?.data?.message ?? err?.response?.data?.detail;
       setError(
-        err?.response?.data?.message ||
-          err?.response?.data?.detail ||
-          err?.message ||
-          t('login.failed'),
+        (typeof detail === 'string' && detail)
+          || (typeof detail?.message === 'string' && detail.message)
+          || err?.message
+          || t('login.failed'),
       );
     } finally {
-      setSubmitting(false);
+      if (mounted.current) setSubmitting(false);
     }
   };
 
@@ -266,6 +333,7 @@ export default function LoginPage() {
               className="w-full border border-gray-300 rounded-lg px-3 py-2 outline-none focus:border-blue-500 dark:border-[#4a5563] dark:bg-[#252c35] dark:text-[#d7dee8] dark:placeholder:text-[#9aa7b4] dark:focus:border-[#539bf5]"
               placeholder={usernamePlaceholder}
               autoComplete="username"
+              readOnly={submitting}
               required
               aria-invalid={fieldErrors.username ? true : undefined}
               aria-describedby={fieldErrors.username ? 'login-username-error' : undefined}
@@ -283,6 +351,7 @@ export default function LoginPage() {
               onChange={(e) => { setPassword(e.target.value); setFieldErrors((prev) => ({ ...prev, password: undefined })); }}
               placeholder={t('fields.passwordPlaceholder')}
               autoComplete="current-password"
+              readOnly={submitting}
               required
               aria-invalid={fieldErrors.password ? true : undefined}
               aria-describedby={fieldErrors.password ? 'login-password-error' : undefined}
@@ -296,9 +365,10 @@ export default function LoginPage() {
               {error}
             </div>
           )}
+          {/* Not while the sign-in options are being checked again: the form could change under the request. */}
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || checking}
             className="w-full bg-slate-900 text-white rounded-lg py-2.5 font-medium hover:bg-slate-800 disabled:opacity-60 dark:bg-[#46515e] dark:hover:bg-[#5a6573]"
           >
             {submitting ? t('actions.loggingIn') : t('actions.login')}

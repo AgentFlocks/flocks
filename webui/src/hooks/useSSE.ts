@@ -195,6 +195,14 @@ function connectShared(connection: SharedSSEConnection) {
       subscriber.onEventRef.current(data);
     }, 'onEvent');
 
+    if (data.type === 'server.session_ended') {
+      // The server ended the stream with the session behind it (signed out,
+      // replaced, timed out, or the account changed): the page asks who is
+      // signed in now. The stream reconnects as usual; for nobody it is
+      // refused, and the page has signed out by then.
+      window.dispatchEvent(new Event('flocks:session-check'));
+    }
+
     if (
       data.type === 'server.events_dropped'
       && connection.eventSource === eventSource

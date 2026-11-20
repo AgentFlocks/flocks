@@ -65,18 +65,36 @@ export const authApi = {
     return response.data;
   },
 
-  login: async (payload: { username: string; password: string }): Promise<LocalUser> => {
+  /**
+   * `replace_oldest_session`: the person agreed to end the account's oldest sessions (it was at its
+   * limit), `sessions_to_end` of them (the number the refusal named).
+   */
+  login: async (payload: {
+    username: string;
+    password: string;
+    replace_oldest_session?: boolean;
+    sessions_to_end?: number;
+  }): Promise<LocalUser> => {
     const response = await client.post('/api/auth/login', payload);
     return response.data;
   },
 
-  me: async (): Promise<LocalUser> => {
-    const response = await client.get('/api/auth/me');
+  /** `quiet`: a 401 is the caller's to handle (no flocks:auth-expired); `signal` withdraws the question. */
+  me: async (options?: { quiet?: boolean; signal?: AbortSignal }): Promise<LocalUser> => {
+    const response = await client.get('/api/auth/me', {
+      ...(options?.quiet ? { quietAuth: true } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
     return response.data;
   },
 
   logout: async (): Promise<void> => {
     await client.post('/api/auth/logout');
+  },
+
+  /** The person did something on the page: what an idle timeout counts from. */
+  recordActivity: async (): Promise<void> => {
+    await client.post('/api/auth/activity');
   },
 
   changePassword: async (payload: { current_password: string; new_password: string }): Promise<void> => {
