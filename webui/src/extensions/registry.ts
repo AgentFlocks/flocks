@@ -1,3 +1,4 @@
+import type { LocalUser } from '@/api/auth';
 import type { ReleaseUpdateSource } from '@/utils/releaseUpdate';
 import type { ComponentType } from 'react';
 import { Crown, KeyRound, type LucideIcon } from 'lucide-react';
@@ -159,11 +160,35 @@ export interface ExtensionI18nResources {
   [language: string]: { [namespace: string]: ExtensionI18nResource };
 }
 
+/**
+ * A way of signing in beside the local account. The login page offers it as a
+ * tab while `available()` resolves true (asked once when the page opens; a
+ * rejection counts as false). `login` signs in and resolves to the account,
+ * its session cookie set by the server; a rejection carries the message to
+ * show (`response.data.detail`), as the local sign-in's does.
+ */
+export interface ExtensionLoginMethod {
+  id: string;
+  /** Tab label, in namespace `ns` (default `auth`). */
+  labelKey: string;
+  ns?: string;
+  order?: number;
+  /** The account field's label and placeholder; the local ones when unset. */
+  usernameLabelKey?: string;
+  usernamePlaceholderKey?: string;
+  /** A line under the form, such as where to get an account. */
+  hintKey?: string;
+  available: () => Promise<boolean>;
+  login: (username: string, password: string) => Promise<LocalUser>;
+}
+
 export interface WebUIExtensionRegistry {
   routes: ExtensionRoute[];
   navItems: ExtensionNavItem[];
   settingsSections: ExtensionSettingsSection[];
   slots: ExtensionSlotComponent[];
+  /** Ways of signing in beside the local account (login page tabs). */
+  loginMethods?: ExtensionLoginMethod[];
   /**
    * Extra locale resources. A namespace the application bundles up-front
    * (`common`, `nav`, `home`, `auth`, `webuiContractPage`) should be given as a
@@ -224,6 +249,7 @@ const registry: WebUIExtensionRegistry = {
     },
   ],
   slots: [],
+  loginMethods: [],
   i18n: {
     // The labels are drawn before any page chunk loads: plain objects into `nav`.
     'en-US': {

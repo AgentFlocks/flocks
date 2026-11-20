@@ -1302,11 +1302,15 @@ app.add_middleware(_StaticWebUIMiddleware)
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     """Handle validation errors"""
-    # ``exc.errors()`` echoes the offending ``input`` back; for a malformed
-    # body that is raw ``bytes``, which ``JSONResponse`` cannot serialise and
-    # would turn this 422 into a 500.  Encode it first (an exception in an
-    # error's ``ctx`` by its message).
-    details = jsonable_encoder(exc.errors(), custom_encoder={Exception: str})
+    # ``exc.errors()`` echoes the offending ``input`` back. It is left out of
+    # the answer and the log: a password too long for its field would
+    # otherwise be written to the log and shown in the browser console (and a
+    # malformed body's raw ``bytes`` would not serialise, turning the 422 into
+    # a 500). An exception in an error's ``ctx`` is rendered by its message.
+    details = jsonable_encoder(
+        [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()],
+        custom_encoder={Exception: str},
+    )
     log.warning("validation.error", {
         "path": request.url.path,
         "errors": details,

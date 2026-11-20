@@ -15,6 +15,8 @@ export interface AuthContextValue {
   user: LocalUser | null;
   refresh: () => Promise<void>;
   login: (username: string, password: string) => Promise<void>;
+  /** Sign in another way (an extension's login method): `signIn` resolves to the signed-in account. */
+  loginWith: (signIn: () => Promise<LocalUser>) => Promise<void>;
   bootstrapAdmin: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;

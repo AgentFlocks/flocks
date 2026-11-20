@@ -66,12 +66,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => window.removeEventListener('flocks:auth-expired', onAuthExpired);
   }, []);
 
-  const login = useCallback(async (username: string, password: string) => {
-    const me = await authApi.login({ username, password });
+  const loginWith = useCallback(async (signIn: () => Promise<LocalUser>) => {
+    const me = await signIn();
     setBootstrapped(true);
     setError(null);
     setUser(me);
   }, []);
+
+  const login = useCallback(
+    (username: string, password: string) => loginWith(() => authApi.login({ username, password })),
+    [loginWith],
+  );
 
   const bootstrapAdmin = useCallback(async (username: string, password: string) => {
     const me = await authApi.bootstrapAdmin({ username, password });
@@ -103,10 +108,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     user,
     refresh,
     login,
+    loginWith,
     bootstrapAdmin,
     logout,
     changePassword,
-  }), [loading, bootstrapped, setupAllowed, localSetupUrl, error, user, refresh, login, bootstrapAdmin, logout, changePassword]);
+  }), [loading, bootstrapped, setupAllowed, localSetupUrl, error, user, refresh, login, loginWith, bootstrapAdmin, logout, changePassword]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
