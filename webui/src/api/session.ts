@@ -188,6 +188,7 @@ export interface SessionContextSnapshot {
   progress: SessionContextTodo[];
   progressKnown?: boolean;
   roots: SessionContextRoot[];
+  projectReferences?: { kind: 'file' | 'folder'; path: string; status?: string }[];
   skills: SessionContextSkill[];
   counts: SessionContextCounts;
 }

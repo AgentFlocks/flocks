@@ -163,6 +163,7 @@ class TurnPromptContext:
     sandbox_context: Optional[str] = None
     channel_context: Optional[str] = None
     additional_context: Optional[str] = None
+    project_references: Optional[str] = None
     text_tool_catalog: Optional[str] = None
     tool_results_reminder: Optional[str] = None
     repeated_tool_calls_reminder: Optional[str] = None
@@ -1201,6 +1202,7 @@ Do not repeat an identical tool call in the same response."""
     ) -> None:
         """Append per-turn values in the exact order sent to the model."""
         tail_values = [
+            ("project_references", turn_context.project_references),
             ("turn_additional_context", turn_context.additional_context),
             ("text_tool_catalog", turn_context.text_tool_catalog),
             ("tool_results_reminder", turn_context.tool_results_reminder),

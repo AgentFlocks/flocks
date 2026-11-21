@@ -3017,7 +3017,7 @@ describe('SessionPage session actions menu', () => {
       const dialog = await screen.findByRole('dialog', { name: 'history.newFolder' });
       // Rendered on <body>, not inside the page layout.
       expect(dialog.closest('[data-testid="session-chat"]')).toBeNull();
-      await user.type(within(dialog).getByLabelText('history.folderName'), 'New project');
+      await user.type(within(dialog).getByLabelText('history.projectName'), 'New project');
       await user.clear(within(dialog).getByLabelText('history.folderPath'));
       await user.type(within(dialog).getByLabelText('history.folderPath'), '/tmp/new-project');
       await user.click(within(dialog).getByRole('button', { name: 'history.createFolder' }));
@@ -3049,7 +3049,7 @@ describe('SessionPage session actions menu', () => {
     await user.click(screen.getByRole('button', { name: 'projectPicker.title' }));
     await user.click(screen.getByRole('menuitem', { name: 'projectPicker.create' }));
     const dialog = await screen.findByRole('dialog', { name: 'history.newFolder' });
-    await user.type(within(dialog).getByLabelText('history.folderName'), 'New project');
+    await user.type(within(dialog).getByLabelText('history.projectName'), 'New project');
     await user.clear(within(dialog).getByLabelText('history.folderPath'));
     await user.type(within(dialog).getByLabelText('history.folderPath'), '/tmp/new-project');
     await user.click(within(dialog).getByRole('button', { name: 'history.createFolder' }));

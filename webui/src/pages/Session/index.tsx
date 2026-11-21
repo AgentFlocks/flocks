@@ -447,7 +447,7 @@ function mergeSessionContext(
     hasMore: pagination.hasMore,
     nextBefore: pagination.nextBefore ?? null,
     counts: {
-      total: outputs.length + contextFiles.length + newest.roots.length + progressCount,
+      total: outputs.length + contextFiles.length + newest.roots.length + (newest.projectReferences?.length ?? 0) + progressCount,
       outputs: outputs.length,
       contextFiles: contextFiles.length,
       roots: newest.roots.length,
@@ -892,10 +892,6 @@ export default function SessionPage() {
     }
   }, []);
 
-  useEffect(() => onProjectsChanged('composer', () => {
-    void fetchProjects(undefined, searchQuery);
-  }), [fetchProjects, searchQuery]);
-
   const fetchSessionContext = useCallback((older = false): Promise<void> => {
     const { sessionId, open } = contextScope;
     // A stale callback must not invalidate another session, including A -> B -> A.
@@ -952,6 +948,11 @@ export default function SessionPage() {
     })();
     return flight.promise;
   }, [contextScope]);
+
+  useEffect(() => onProjectsChanged('composer', () => {
+    void fetchSessionContext();
+    void fetchProjects(undefined, searchQuery);
+  }), [fetchProjects, fetchSessionContext, searchQuery]);
 
   const scheduleContextRefetch = useCallback(() => {
     if (contextScopeRef.current !== contextScope || !contextScope.active || !contextScope.open || !contextScope.sessionId) return;

@@ -2860,7 +2860,14 @@ class SessionRunner:
             self._build_channel_context_prompt(),
             self._build_device_asset_hint(),
         )
+        from flocks.session.files import project_context_references
+
+        references = await project_context_references(self.session) if not sandbox_context else []
         source_context = TurnPromptContext(
+            project_references=(
+                "Project context paths selected by the user (JSON):\n"
+                + json.dumps(references, ensure_ascii=False) if references else None
+            ),
             tool_catalog=self._build_tool_catalog_prompt(agent),
             device_asset_hint=device_asset_hint,
             sandbox_context=sandbox_context,
