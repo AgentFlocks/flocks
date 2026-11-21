@@ -333,9 +333,13 @@ export const customAPI = {
 // ==================== Model Settings API ====================
 
 export const modelSettingsAPI = {
-  /** Get model settings */
-  get: (providerId: string, modelId: string) =>
-    client.get<ModelSettingV2>(`/api/model/v2/settings/${encodeURIComponent(providerId)}/${encodeURIComponent(modelId)}`),
+  /** Get model settings; ``reasoning`` also describes the reasoning-effort choice (the model sheet only). */
+  get: (providerId: string, modelId: string, options?: { reasoning?: boolean }) => {
+    const url = `/api/model/v2/settings/${encodeURIComponent(providerId)}/${encodeURIComponent(modelId)}`;
+    return options?.reasoning
+      ? client.get<ModelSettingV2>(url, { params: { reasoning: true } })
+      : client.get<ModelSettingV2>(url);
+  },
 
   /** Update model settings (enable/disable, parameters) */
   update: (providerId: string, modelId: string, data: { enabled?: boolean; default_parameters?: Record<string, any> }) =>

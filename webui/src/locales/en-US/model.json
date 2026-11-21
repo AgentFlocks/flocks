@@ -247,7 +247,15 @@
       "caCertPlaceholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\nor a path on the server, e.g. /etc/pki/ca-trust/source/anchors/corp-ca.pem",
       "caCertHint": "Paste one or more CA certificates in PEM format, or enter the absolute path of a certificate file on the server. The system's root certificates stay trusted.",
       "disabledWarning": "Certificate verification is off: the gateway's certificate is not checked, and older TLS (RSA key exchange, TLS 1.0/1.1, …) is accepted. Only do this for trusted gateways on your internal network."
-    }
+    },
+    "reasoningEffort": "Reasoning effort",
+    "reasoningEffortDefault": "Use the global default ({{level}})",
+    "reasoningEffortUnsupported": "{{level}} (not supported by this model; {{effective}} is used)",
+    "reasoningEffortHint": "Higher levels think more and take more time and tokens. Applies to requests made after saving.",
+    "reasoningEffortOff": "Reasoning is off, so the effort has no effect.",
+    "reasoningEffortOffStillApplies": "Reasoning is off, but this model still sends the level chosen here.",
+    "reasoningEffortPinned": "This model's extra_body fixes reasoning_effort at {{level}}, and every request sends that; it can't be changed here. Edit the model's extra_body in flocks.json to change it.",
+    "reasoningEffortPinnedEmpty": "This model's extra_body sets reasoning_effort to an empty value, and every request sends that; it can't be changed here. Edit the model's extra_body in flocks.json to change it."
   },
   "wizard": {
     "providerSaved": "Provider Saved",
@@ -463,5 +471,13 @@
       "tls_handshake_failed": "TLS handshake failed: the gateway uses an old TLS version or cipher suite, or the address has the wrong http/https scheme. Once the address is right, turning off Verify SSL certificate also accepts older TLS.",
       "invalid_ca_cert": "The CA certificate could not be loaded. Check its content or path."
     }
+  },
+  "reasoningLevels": {
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra high",
+    "max": "Max"
   }
 }
