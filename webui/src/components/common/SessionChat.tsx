@@ -56,6 +56,8 @@ import { QuestionTool, type QuestionItem } from './QuestionTool';
 import { PermissionApprovalDialog, type PermissionDecision } from './PermissionApprovalDialog';
 import DelegateTaskCard, { extractDelegateInfo, isDelegateTool, shouldRenderDelegateTaskCard } from './DelegateTaskCard';
 import { ReaToolPart } from '@/features/rea/ReaCards';
+import { SceneConfigToolPart, isSceneCardPart } from '@/features/scene/SceneConfigCard';
+import { findChatToolCard } from '@/components/extensions/chatToolCards';
 import {
   ReaChatContext,
   findLatestReaCardPartId,
@@ -374,6 +376,11 @@ export interface SessionChatProps {
 export interface ComposerPrefill {
   id: string;
   text: string;
+  /**
+   * Add the text as a new paragraph after what the user already typed instead
+   * of replacing it; the same text already in the box is not added twice.
+   */
+  append?: boolean;
 }
 
 type AttachmentStatus = 'uploading' | 'success' | 'error';
@@ -2020,6 +2027,9 @@ export default function SessionChat({
   // sidebar → Agents → back to Sessions) doesn't wipe the user's half-typed
   // message. Subsequent session changes are re-hydrated by the effect below.
   const [input, setInput] = useState<string>(() => readChatDraft(draftKey ?? sessionId));
+  // What the box holds now, for a prefill that adds to it (see ComposerPrefill.append).
+  const inputValueRef = useRef(input);
+  inputValueRef.current = input;
   const composerBusyOwners = useRef(new Set<string>());
   const [composerBusy, setComposerBusy] = useState(false);
   const setComposerExtensionBusy = useCallback((owner: string, busy: boolean) => {
@@ -4786,7 +4796,18 @@ export default function SessionChat({
   useEffect(() => {
     if (!composerPrefill || appliedPrefillRef.current === composerPrefill.id) return;
     appliedPrefillRef.current = composerPrefill.id;
-    fillComposer(composerPrefill.text);
+    if (composerPrefill.append) {
+      const current = inputValueRef.current;
+      const addition = composerPrefill.text.trim();
+      if (current.trim() && addition && current.includes(addition)) {
+        // Already there: a second click on the same prompt adds nothing.
+        onComposerPrefillApplied?.(composerPrefill.id);
+        return;
+      }
+      fillComposer(current.trim() ? `${current.replace(/\s+$/, '')}\n\n${addition}` : addition);
+    } else {
+      fillComposer(composerPrefill.text);
+    }
     onComposerPrefillApplied?.(composerPrefill.id);
   }, [composerPrefill, fillComposer, onComposerPrefillApplied]);
   const reaChatContext = useMemo<ReaChatContextValue>(() => ({
@@ -6171,7 +6192,7 @@ function ChatMessageBubbleInner({
             if (part.type !== 'tool') return false;
             if (isPendingQuestionToolPart(part)) return false;
             // REA status, install and report cards stay visible between process groups.
-            if (isReaCardPart(part)) return false;
+            if (isReaCardPart(part) || isSceneCardPart(part) || findChatToolCard(part)) return false;
             return true;
           };
           const isRenderableTextPart = (part: MessagePart): boolean => (
@@ -6448,7 +6469,7 @@ function ChatMessageBubbleInner({
                 else pendingTiming.push(part);
               }
               if (!isRenderableDisplayPart(part)) return;
-              if (isPendingQuestionToolPart(part) || isRenderableTextPart(part) || isReaCardPart(part)) {
+              if (isPendingQuestionToolPart(part) || isRenderableTextPart(part) || isReaCardPart(part) || isSceneCardPart(part) || findChatToolCard(part)) {
                 flushProcessGroup();
               }
               if (isPendingQuestionToolPart(part)) {
@@ -7267,6 +7288,14 @@ export function ChatToolPart({
   }
   if (isReaCardPart(part)) {
     return <ReaToolPart part={part} />;
+  }
+  if (isSceneCardPart(part)) {
+    return <SceneConfigToolPart part={part} />;
+  }
+  const extensionCard = findChatToolCard(part);
+  if (extensionCard) {
+    const Card = extensionCard.component;
+    return <Card part={part} />;
   }
 
   const state: Partial<ToolState> = part.state || {};

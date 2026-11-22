@@ -165,6 +165,37 @@ export interface HubSceneSuite {
   lockReason?: string | null;
   /** What the policy knows about the suite, for its own components on the page. */
   annotations?: Record<string, unknown>;
+  /** Shipped with this version (builtin) or added in this deployment (custom, set by the extension that adds it). */
+  origin?: 'builtin' | 'custom';
+  /** builtin; custom: enterprise (everyone sees it) or private (only who added it). */
+  visibility?: 'builtin' | 'enterprise' | 'private';
+  ownerName?: string | null;
+  tags?: string[];
+  useCases?: string[];
+  trust?: string;
+  /** Business category the SOC menu files the scene under. */
+  category?: string;
+  categoryEn?: string | null;
+  icon?: string | null;
+  /** Place among the built-in scenes (the package order). */
+  packageOrder?: number;
+  /** comingSoon: listed as a preview, not clickable, nothing to install. */
+  availability?: 'available' | 'comingSoon';
+  /** Part types, e.g. ["Skill", "Workflow", "WebUI"]. */
+  composition?: string[];
+  hasWebui?: boolean;
+  installed?: boolean;
+  /** null when not installed. */
+  enabled?: boolean | null;
+  installedAt?: number | null;
+  /** top: keeps a top-level tab; soc: listed in the workbench's SOC menu. */
+  navPlacement?: 'top' | 'soc' | null;
+  configDeclared?: boolean | null;
+  configState?: 'unconfigured' | 'pending' | 'validated' | 'failed' | null;
+  /** The saved configuration passed the run check (or the suite predates configuration). */
+  configured?: boolean | null;
+  /** The current user may install, configure, update, switch and uninstall it. */
+  canMaintain?: boolean;
 }
 
 export interface HubUpdatePlanPage {
@@ -190,6 +221,97 @@ export interface HubUpdatePlan {
     /** WebUI packages: added pages the release replaces (same page id, or a folder the release uses). */
     replacePages?: HubUpdatePlanPage[];
   }>;
+}
+
+/** Code of a stream that ended before the server sent its result (the result is unknown). */
+export const HUB_STREAM_INCOMPLETE = 'hub_stream_incomplete';
+
+/** The server's detail of a failed stream request: its message, and the body (e.g. a confirmation plan). */
+export class HubStreamError extends Error {
+  status: number;
+  detail: unknown;
+
+  constructor(message: string, status: number, detail: unknown) {
+    super(message);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+function streamHubOperation(
+  path: string,
+  body: Record<string, unknown>,
+  onProgress: (progress: HubInstallProgressEvent) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    fetch(`${getApiBase()}${path}`, {
+      method: 'POST',
+      credentials: 'include', // secret-guard: allow (fetch option, no secret)
+      signal: AbortSignal.timeout(15 * 60_000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+      .then(async (res) => {
+        if (!res.ok || !res.body) {
+          const payload: unknown = await res.json().catch(() => null);
+          const detail = payload && typeof payload === 'object' ? (payload as { detail?: unknown }).detail : undefined;
+          reject(new HubStreamError(
+            extractServerMessage({ response: { data: payload } }) ?? `HTTP ${res.status}`,
+            res.status,
+            detail,
+          ));
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        // Only the server's own closing event says the operation finished: a
+        // stream that ends without it (connection lost, server restarted) has
+        // no known result.
+        let completed = false;
+
+        const pump = (): Promise<void> =>
+          reader.read().then(({ done, value }) => {
+            if (done) {
+              if (completed) {
+                resolve();
+              } else {
+                reject(new HubStreamError(
+                  'The connection closed before the operation reported its result.',
+                  0,
+                  { code: HUB_STREAM_INCOMPLETE },
+                ));
+              }
+              return;
+            }
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+
+            for (const line of lines) {
+              if (!line.startsWith('data: ')) continue;
+              try {
+                const progress = JSON.parse(line.slice(6)) as HubInstallProgressEvent;
+                onProgress(progress);
+                if (progress.event === 'error') {
+                  reject(new Error(progress.message || 'Install failed'));
+                  return;
+                }
+                if (progress.event === 'complete') completed = true;
+              } catch {
+                // Ignore malformed SSE frames.
+              }
+            }
+
+            return pump();
+          });
+
+        pump().catch(reject);
+      })
+      .catch(reject);
+  });
 }
 
 export const hubAPI = {
@@ -223,59 +345,20 @@ export const hubAPI = {
     id: string,
     onProgress: (progress: HubInstallProgressEvent) => void,
     scope = 'global',
-  ): Promise<void> => {
-    return new Promise((resolve, reject) => {
-      fetch(`${getApiBase()}/api/hub/plugins/${type}/${id}/install/stream`, {
-        method: 'POST',
-        credentials: 'include',
-        signal: AbortSignal.timeout(15 * 60_000),
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scope }),
-      })
-        .then(async (res) => {
-          if (!res.ok || !res.body) {
-            const payload: unknown = await res.json().catch(() => null);
-            reject(new Error(extractServerMessage({ response: { data: payload } }) ?? `HTTP ${res.status}`));
-            return;
-          }
+  ): Promise<void> => streamHubOperation(`/api/hub/plugins/${type}/${id}/install/stream`, { scope }, onProgress),
 
-          const reader = res.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-
-          const pump = (): Promise<void> =>
-            reader.read().then(({ done, value }) => {
-              if (done) {
-                resolve();
-                return;
-              }
-
-              buffer += decoder.decode(value, { stream: true });
-              const lines = buffer.split('\n');
-              buffer = lines.pop() ?? '';
-
-              for (const line of lines) {
-                if (!line.startsWith('data: ')) continue;
-                try {
-                  const progress = JSON.parse(line.slice(6)) as HubInstallProgressEvent;
-                  onProgress(progress);
-                  if (progress.event === 'error') {
-                    reject(new Error(progress.message || 'Install failed'));
-                    return;
-                  }
-                } catch {
-                  // Ignore malformed SSE frames.
-                }
-              }
-
-              return pump();
-            });
-
-          pump().catch(reject);
-        })
-        .catch(reject);
-    });
-  },
+  /** A scene suite's update with per-part progress; a protected change needs its confirmation token. */
+  updateStream: (
+    type: HubPluginType,
+    id: string,
+    onProgress: (progress: HubInstallProgressEvent) => void,
+    confirmation?: { confirmationToken: string; confirmChanges: boolean },
+    scope = 'global',
+  ): Promise<void> => streamHubOperation(
+    `/api/hub/plugins/${type}/${id}/update/stream`,
+    { scope, ...(confirmation ?? {}) },
+    onProgress,
+  ),
 
   previewUpdate: (type: HubPluginType, id: string, scope = 'global') =>
     client.post<HubUpdatePlan>(`/api/hub/plugins/${type}/${id}/update/preview`, { scope }),

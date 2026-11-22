@@ -894,5 +894,22 @@
       "inferences": "Inferences",
       "openItems": "Open items"
     }
+  },
+  "sceneCard": {
+    "secretHint": "The secret is kept in the secret store only: never in the conversation, summaries or logs.",
+    "secretReplace": "Set. Enter a new value to replace it",
+    "secretSubmit": "Submit securely",
+    "secretSaved": "Saved securely",
+    "secretFailed": "Could not save",
+    "show": "Show",
+    "hide": "Hide",
+    "checkPassed": "Configuration check passed",
+    "checkFailed": "Configuration check failed",
+    "useNow": "Use now",
+    "useFailed": "Could not open the scene",
+    "startUse": "Start using the scene",
+    "startUseGroup": "Scene",
+    "collapse": "Hide",
+    "expand": "Show"
   }
 }

@@ -114,7 +114,16 @@ async def test_list_webui_workspaces_returns_grouped_pages(client: AsyncClient, 
         [("ops-overview", "ops_overview", "运营总览", 10), ("investigation-list", "investigation_list", "调查列表", 20)],
     )
 
-    with patch.object(webui_routes, "scene_suite_workspace_owners", return_value={"scene_workspace": "scene-suite"}):
+    from types import SimpleNamespace
+
+    from flocks.hub.scenes import service as scene_service
+
+    async def installed_suites():
+        # The suite is installed in full: the scene manager opens its workspace.
+        return [SimpleNamespace(id="scene-suite", installed=True, state="installed", workspaceId=None)]
+
+    with patch.object(webui_routes, "scene_suite_workspace_owners", return_value={"scene_workspace": "scene-suite"}), \
+            patch.object(scene_service, "_all_suites", installed_suites):
         resp = await client.get("/api/contracts/webui/workspaces", params={"enabledOnly": True})
 
     assert resp.status_code == 200
@@ -182,6 +191,8 @@ async def test_list_webui_workspaces_returns_grouped_pages(client: AsyncClient, 
             "native": False,
             "locked": False,
             "lockReason": None,
+            # A suite installed before scene instances existed keeps its header tab.
+            "navPlacement": "top",
         }
     ]
 

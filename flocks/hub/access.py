@@ -19,8 +19,22 @@ A policy implements any of these (all optional):
 * ``async locked_workspaces(workspaces) -> dict[str, str]``: workspace ids to
   show locked (and leave out of the navigation), each with a reason of the
   policy's own for its part of the page;
+* ``async hidden_plugins(user) -> set[tuple[str, str]]``: ``(type, id)`` of
+  plugins the user must not see at all (a scene another user added for
+  themselves only, and its parts); the hub and the scene manager answer as if
+  they did not exist;
+* ``async generation() -> Hashable``: where what ``hidden_plugins`` answers
+  stands: a value that differs whenever that answer may have changed (who
+  owns what was registered or revoked).  A policy that hides nothing it ever
+  stops hiding need not tell it;
 * ``contents_changed()``: hub content was installed, updated, removed or
   imported, for policies that keep caches.
+
+What a policy hides is owned before it is listed and stays owned until it is
+no longer listed.  A read that asks ``hidden_plugins`` after reading hub
+content therefore never misses what it read while it was being published;
+one that overlaps a withdrawal (listed when read, no longer owned when asked)
+is caught by :func:`consistent`, which reads again while ``generation`` moved.
 
 Several policies may be registered: the first refusal wins, listings are
 narrowed by all of them, and suite decorations are applied in turn.
@@ -28,12 +42,16 @@ narrowed by all of them, and suite decorations are applied in turn.
 
 from __future__ import annotations
 
+import asyncio
 import threading
-from typing import Any, NamedTuple, Optional
+from typing import Any, Awaitable, Callable, NamedTuple, Optional, TypeVar
 
 from flocks.utils.log import Log
 
 log = Log.create(service="hub.access")
+
+
+T = TypeVar("T")
 
 
 class PageRefusal(NamedTuple):
@@ -105,8 +123,53 @@ async def locked_workspaces(workspaces: list[Any]) -> dict[str, str]:
     return locked
 
 
+async def hidden_plugins(user: Any) -> set[tuple[str, str]]:
+    """``(type, id)`` of the plugins *user* may not see; empty with no policy."""
+    hidden: set[tuple[str, str]] = set()
+    for method in _methods("hidden_plugins"):
+        hidden |= {(str(kind), str(plugin_id)) for kind, plugin_id in await method(user)}
+    return hidden
+
+
+class VisibilityChanging(Exception):
+    """What the policies hide kept changing while hub content was read: nothing read is answered."""
+
+
+async def generation() -> tuple[Any, ...]:
+    """Where each policy that tells it stands (see ``generation`` in the module docstring)."""
+    return tuple([await method() for method in _methods("generation")])
+
+
+async def consistent(read: Callable[[], Awaitable[T]], *, attempts: int = 3) -> T:
+    """*read* answered only when what the policies hide did not change while it ran.
+
+    *read* reads hub content and asks ``hidden_plugins`` (in either order): with every
+    policy's generation the same before and after it, what it read and what it was told
+    to hide belong to one state of ownership.  Otherwise it runs again; after *attempts*
+    runs that each overlapped a change, :class:`VisibilityChanging`.  An exception of
+    *read* is raised as it is (a refusal is never less than what the state allows).
+    """
+    if not _methods("generation"):
+        return await read()
+    for attempt in range(attempts):
+        before = await generation()
+        result = await read()
+        if await generation() == before:
+            return result
+        log.info("hub.access.visibility_changed_during_read", {"attempt": attempt + 1})
+        if attempt + 1 < attempts:
+            await asyncio.sleep(0.02 * (attempt + 1))
+    raise VisibilityChanging()
+
+
 def contents_changed() -> None:
-    """Tell the policies hub content changed; one that fails is logged, not raised."""
+    """Tell the policies hub content changed; one that fails is logged, not raised.
+
+    The scene gate's clock moves too: which suites are complete may differ now.
+    """
+    from flocks.hub.scenes import clock as scene_clock
+
+    scene_clock.changed()
     for method in _methods("contents_changed"):
         try:
             method()
@@ -116,9 +179,13 @@ def contents_changed() -> None:
 
 __all__ = [
     "PageRefusal",
+    "VisibilityChanging",
+    "consistent",
     "contents_changed",
     "decorate_scene_suites",
+    "generation",
     "hidden_pages",
+    "hidden_plugins",
     "install_refusal",
     "locked_workspaces",
     "page_refusal",

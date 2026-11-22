@@ -895,5 +895,22 @@
       "inferences": "推断",
       "openItems": "未完成项"
     }
+  },
+  "sceneCard": {
+    "secretHint": "凭据只保存在凭据库，不会出现在对话、摘要或日志里。",
+    "secretReplace": "已设置，可重新填写",
+    "secretSubmit": "安全提交",
+    "secretSaved": "已安全保存",
+    "secretFailed": "保存失败",
+    "show": "显示",
+    "hide": "隐藏",
+    "checkPassed": "配置验证通过",
+    "checkFailed": "配置验证未通过",
+    "useNow": "立即使用",
+    "useFailed": "无法打开场景",
+    "startUse": "开始使用场景",
+    "startUseGroup": "场景使用",
+    "collapse": "收起提示",
+    "expand": "展开提示"
   }
 }

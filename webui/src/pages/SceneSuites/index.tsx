@@ -1,447 +1,551 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, ArrowUpCircle, Download, Loader2, Power, RefreshCw, Trash2 } from 'lucide-react';
-import { hubAPI, type HubInstallProgressEvent, type HubSceneSuite } from '@/api/hub';
-import SuiteInstallProgressPanel, {
-  applySuiteInstallProgressEvent,
-  createSuiteInstallProgressState,
-  failSuiteInstallProgress,
-  type SuiteInstallProgressState,
-} from '@/components/hub/SuiteInstallProgressPanel';
-import { webuiContractPagesAPI } from '@/api/webuiContractPages';
+import { AlertCircle, Layers, Loader2, RefreshCw, Search } from 'lucide-react';
+import { hubAPI, HubStreamError, type HubInstallProgressEvent, type HubSceneSuite } from '@/api/hub';
+import { sceneSuitesAPI, type SceneGroups } from '@/api/sceneSuites';
 import ExtensionSlot from '@/components/extensions/ExtensionSlot';
+import { useConfirm } from '@/components/common/ConfirmDialog';
 import { useToast } from '@/components/common/Toast';
+import PluginViewToggle from '@/components/plugin-groups/PluginViewToggle';
 import { useProtectedHubUpdate } from '@/components/hub/useProtectedHubUpdate';
 import { notifySceneSuitesChanged, useSceneSuiteUpdates } from '@/hooks/useSceneSuiteUpdates';
+import { usePluginViewMode } from '@/hooks/usePluginViewMode';
 import { sceneSuiteErrorMessage } from '@/utils/sceneSuites';
+import {
+  DEFAULT_FILTERS,
+  PAGE_SIZE_OPTIONS,
+  canOpenDetail,
+  displayName,
+  filterScenes,
+  groupCounts,
+  isInstalled,
+  pageCount,
+  pageOf,
+  sourceCounts,
+  type PrimaryAction,
+  type RunningOperation,
+  type SceneFilters,
+  type SourceFilter,
+} from './model';
+import FilterMenu from './components/FilterMenu';
+import GroupDialog, { type GroupDialogState } from './components/GroupDialog';
+import OperationDock, {
+  advanceOperation,
+  applyStreamEvent,
+  completeOperation,
+  createOperation,
+  failOperation,
+  type OperationProgress,
+} from './components/OperationDock';
+import SceneCard, { type SceneItemHandlers } from './components/SceneCard';
+import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
+import SceneDrawer, { type DetailTab, type DrawerTab } from './components/SceneDrawer';
+import SceneGroupsPanel, { SCENE_DRAG_TYPE } from './components/SceneGroupsPanel';
+import SceneTable from './components/SceneTable';
+import { openSceneForUse } from './useScene';
 
-const TEXT = {
-  zh: {
-    title: '场景管理',
-    description: '安装后会自动启用场景，也可以在这里启用、停用和卸载已安装的场景。',
-    refresh: '刷新',
-    install: '安装',
-    redteamLaunch: '预计 2026年11月上线',
-    update: '更新',
-    uninstall: '卸载',
-    enable: '启用',
-    disable: '停用',
-    installed: '已安装',
-    partial: '待补全',
-    completeInstall: '补全安装',
-    partialWorkspace: '此场景已存在，部分套件组件缺失。点击“补全安装”恢复完整套件。',
-    partialSuite: '套件安装不完整，点击“补全安装”恢复缺失的场景组件。',
-    available: '未安装',
-    updateAvailable: '有更新',
-    broken: '安装异常',
-    incompatible: '不兼容',
-    localOnly: '仅本地',
-    disabled: '已停用',
-    currentVersion: '已装 v{v}',
-    latestVersion: '最新 v{v}',
-    pagesVersion: '场景页面 v{installed} → v{latest}',
-    empty: '还没有可用的场景套件',
-    loadFailed: '加载场景套件失败',
-    actionFailed: '操作失败',
-    uninstallFailed: '{name}卸载失败，请重试；如仍失败，请联系管理员。',
-    installed_ok: '安装完成，场景已启用',
-    installedEnableFailed: '安装已完成，但启用失败。请点击“启用”重试。',
-    updatedEnableFailed: '更新已完成，但启用失败。请点击“启用”重试。',
-    workspaceMissing: '未找到该套件的场景工作区，请刷新后重试。',
-    workspaceDisabled: '此场景尚未启用，点击“启用”即可打开场景。',
-    workspacePending: '此场景已启用，页面尚未就绪。请刷新状态；如安装异常，请更新或重新安装场景。',
-    uninstalled_ok: '已卸载',
-    updated_ok: '已更新，场景已启用',
-    enabled_ok: '已启用',
-    disabled_ok: '已停用',
-  },
-  en: {
-    title: 'Scene management',
-    description: 'Scenes are enabled after installation. You can also enable, disable or uninstall installed scenes here.',
-    refresh: 'Refresh',
-    install: 'Install',
-    redteamLaunch: 'Expected launch: November 2026',
-    update: 'Update',
-    uninstall: 'Uninstall',
-    enable: 'Enable',
-    disable: 'Disable',
-    installed: 'Installed',
-    partial: 'Incomplete',
-    completeInstall: 'Complete installation',
-    partialWorkspace: 'This scene exists, but some suite components are missing. Complete the installation to restore the full suite.',
-    partialSuite: 'This suite is incomplete. Complete the installation to restore the missing scene components.',
-    available: 'Not installed',
-    updateAvailable: 'Update available',
-    broken: 'Broken',
-    incompatible: 'Incompatible',
-    localOnly: 'Local only',
-    disabled: 'Disabled',
-    currentVersion: 'installed v{v}',
-    latestVersion: 'latest v{v}',
-    pagesVersion: 'scene pages v{installed} → v{latest}',
-    empty: 'No scene suite is available yet',
-    loadFailed: 'Failed to load scene suites',
-    actionFailed: 'Action failed',
-    uninstallFailed: 'Could not uninstall {name}. Try again; if it still fails, contact your administrator.',
-    installed_ok: 'Installed and enabled',
-    installedEnableFailed: 'Installed, but enabling failed. Click Enable to retry.',
-    updatedEnableFailed: 'Updated, but enabling failed. Click Enable to retry.',
-    workspaceMissing: 'The scene workspace was not found. Refresh and try again.',
-    workspaceDisabled: 'This scene is disabled. Click Enable to open it.',
-    workspacePending: 'This scene is enabled, but its pages are not ready. Refresh its status, or update or reinstall the scene if installation is incomplete.',
-    uninstalled_ok: 'Uninstalled',
-    updated_ok: 'Updated and enabled',
-    enabled_ok: 'Enabled',
-    disabled_ok: 'Disabled',
-  },
-};
+const EMPTY_GROUPS: SceneGroups = { groups: [], members: {} };
 
-type SuiteAction = 'install' | 'update' | 'uninstall' | 'enable' | 'disable';
-
-const SUITE_DISPLAY_ORDER: Record<string, number> = {
-  'soc-workspace': 0,
-  'code-audit-workspace': 1,
-  'ai-redteam-workspace': 2,
-};
-
-// Success toast per action. Spelled out because the keys are past tense and
-// the two toggles used to be derived from the action name, which yielded
-// `enable_ok` / `disable_ok` and an empty toast.
-const ACTION_SUCCESS_TEXT: Record<SuiteAction, 'installed_ok' | 'updated_ok' | 'uninstalled_ok' | 'enabled_ok' | 'disabled_ok'> = {
-  install: 'installed_ok',
-  update: 'updated_ok',
-  uninstall: 'uninstalled_ok',
-  enable: 'enabled_ok',
-  disable: 'disabled_ok',
-};
-
-/** The progress panel takes a catalog-shaped entry, whose nameCn is not nullable. */
-function progressEntry(suite: HubSceneSuite) {
-  return { id: suite.id, name: suite.name, nameCn: suite.nameCn ?? undefined };
-}
-
-/** Numeric compare of dotted versions ("1.1.8" < "1.1.10"); non-numeric parts count as 0. */
-function compareVersions(a: string, b: string): number {
-  const parse = (value: string) => (value.match(/\d+/g) ?? []).map(Number);
-  const left = parse(a);
-  const right = parse(b);
-  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-    const diff = (left[index] ?? 0) - (right[index] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
-function suiteName(suite: HubSceneSuite, zh: boolean): string {
-  return (zh && suite.nameCn) ? suite.nameCn : suite.name;
-}
-
-function suiteDescription(suite: HubSceneSuite, zh: boolean): string {
-  return (zh && suite.descriptionCn) ? suite.descriptionCn : suite.description;
-}
-
+/**
+ * 场景管理: every scene the user may see, built-in ones first in their package
+ * order, then custom ones by install time; grouped per user, filtered by
+ * source, install and switch state, searched and paged. A card opens the
+ * scene's drawer (详情 / 工作台); installs, updates and uninstalls report in
+ * the bottom-right window and keep running when it is closed.
+ */
 export default function SceneSuitesPage() {
-  const { i18n } = useTranslation('nav');
+  const { t, i18n } = useTranslation('sceneSuites');
   const zh = i18n.language.toLowerCase().startsWith('zh');
-  const text = zh ? TEXT.zh : TEXT.en;
   const toast = useToast();
+  const confirm = useConfirm();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const mountedRef = useRef(false);
-  const latestSearchParamsRef = useRef(searchParams);
-  const targetWorkspace = searchParams.get('workspace');
-  const pagesUnavailable = searchParams.get('reason') === 'pages-unavailable';
-  const targetCardRef = useRef<HTMLElement | null>(null);
-  const { suites, loading, error, refetch } = useSceneSuiteUpdates();
-  const orderedSuites = useMemo(() => [...suites].sort((a, b) =>
-    (SUITE_DISPLAY_ORDER[a.id] ?? 3) - (SUITE_DISPLAY_ORDER[b.id] ?? 3)), [suites]);
+  const { suites, loading, error, refetch } = useSceneSuiteUpdates({ viewingScenes: true });
+  const [groups, setGroups] = useState<SceneGroups>(EMPTY_GROUPS);
+  const [filters, setFilters] = useState<SceneFilters>(DEFAULT_FILTERS);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(PAGE_SIZE_OPTIONS[0]);
+  const [view, setView] = usePluginViewMode('scene-suites', 'cards');
+  const [operations, setOperations] = useState<OperationProgress[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [groupDialog, setGroupDialog] = useState<GroupDialogState | null>(null);
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupError, setGroupError] = useState<string | null>(null);
   const protectedUpdate = useProtectedHubUpdate();
-  // Installing a suite pulls in its pages, tool and workflows one by one; show
-  // the same per-component progress the hub used to show.
-  const [installProgress, setInstallProgress] = useState<SuiteInstallProgressState | null>(null);
-
+  // A page kept alive in a hidden tab must not move the address bar of the tab on screen.
+  const paneActive = useContext(PaneActiveContext);
+  // Set again on every mount: a page kept alive in a hidden pane (and React's
+  // StrictMode) runs the cleanup and then the effect once more.
+  const mounted = useRef(false);
   useEffect(() => {
-    mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    mounted.current = true;
+    return () => { mounted.current = false; };
   }, []);
 
-  useEffect(() => {
-    latestSearchParamsRef.current = searchParams;
-  }, [searchParams]);
+  const drawerSuiteId = searchParams.get('scene');
+  const drawerTab: DrawerTab = searchParams.get('tab') === 'workbench' ? 'workbench' : 'detail';
+  const detailTab = (['overview', 'files', 'deps', 'permissions', 'versions'] as DetailTab[])
+    .find((item) => item === searchParams.get('detail')) ?? 'overview';
+  const drawerSuite = drawerSuiteId ? suites.find((suite) => suite.id === drawerSuiteId) ?? null : null;
 
-  useEffect(() => {
-    if (loading || !targetWorkspace) return;
-    targetCardRef.current?.scrollIntoView?.({ block: 'nearest' });
-    targetCardRef.current?.focus({ preventScroll: true });
-  }, [loading, targetWorkspace]);
-
-  const runAction = useCallback(async (suite: HubSceneSuite, action: SuiteAction) => {
-    setBusyId(suite.id);
-    if (action !== 'install') setInstallProgress(null);
-    let installed = false;
-    let updated = false;
-    let changed = false;
-    let enabledWorkspaceId: string | null = null;
-    // Installing or updating a scene is done to use it: both leave it enabled,
-    // whatever an earlier 停用 left in the workspace state.
-    const enableSuiteWorkspace = async () => {
-      // A component ID and its WebUI workspace ID are different identifiers.
-      // Prefer the catalog's explicit mapping, and refresh when it was absent.
-      const workspaceId = suite.workspaceId || (await refetch({ silent: true, rejectOnError: true }))
-        .find((entry) => entry.id === suite.id)?.workspaceId;
-      if (!workspaceId) throw new Error(text.workspaceMissing);
-      await webuiContractPagesAPI.setWorkspaceEnabled(workspaceId, true);
-      enabledWorkspaceId = workspaceId;
-    };
-    try {
-      if (action === 'install') {
-        const preview = (await hubAPI.previewUpdate('component', suite.id)).data;
-        if (preview.requiresConfirmation) {
-          if (!await protectedUpdate.update('component', suite.id, preview)) return;
-        } else {
-          setInstallProgress(createSuiteInstallProgressState(progressEntry(suite)));
-          await hubAPI.installStream('component', suite.id, (event: HubInstallProgressEvent) => {
-            setInstallProgress((current) => applySuiteInstallProgressEvent(current, event));
-          });
-        }
-        installed = true;
-        changed = true;
-        await enableSuiteWorkspace();
-      }
-      // Updating the suite carries its pages along (the installer updates an
-      // outdated child), so one call is enough.
-      if (action === 'update') {
-        if (!await protectedUpdate.update('component', suite.id)) return;
-        updated = true;
-        changed = true;
-        await enableSuiteWorkspace();
-      }
-      if (action === 'uninstall') await hubAPI.uninstall('component', suite.id);
-      if (action === 'enable' || action === 'disable') {
-        if (!suite.workspaceId) throw new Error(text.workspaceMissing);
-        await webuiContractPagesAPI.setWorkspaceEnabled(suite.workspaceId, action === 'enable');
-        if (action === 'enable') enabledWorkspaceId = suite.workspaceId;
-      }
-      changed = true;
-      const currentParams = latestSearchParamsRef.current;
-      if (
-        mountedRef.current
-        && enabledWorkspaceId
-        && currentParams.get('workspace') === enabledWorkspaceId
-        && currentParams.get('reason') === 'pages-unavailable'
-      ) {
-        // Installation may finish after the user leaves or selects another
-        // scene. Only clear the reason belonging to the still-visible target.
-        const next = new URLSearchParams(currentParams);
-        next.delete('reason');
-        setSearchParams(next, { replace: true });
-      }
-      toast.success(text[ACTION_SUCCESS_TEXT[action]]);
-    } catch (err: unknown) {
-      const detail = sceneSuiteErrorMessage(err, text.actionFailed);
-      if (action === 'install' && !installed) {
-        setInstallProgress((current) => failSuiteInstallProgress(current, progressEntry(suite), detail || text.actionFailed));
-      }
-      toast.error(
-        installed ? text.installedEnableFailed
-          : updated ? text.updatedEnableFailed
-            : action === 'uninstall' ? text.uninstallFailed.replace('{name}', suiteName(suite, zh))
-              : `${text.actionFailed}: ${suiteName(suite, zh)}`,
-        detail,
-      );
-    } finally {
-      if (changed) await notifySceneSuitesChanged();
-      setBusyId(null);
+  const setDrawer = useCallback((suiteId: string | null, tab: DrawerTab = 'detail', detail: DetailTab = 'overview') => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('workspace');
+    next.delete('reason');
+    if (!suiteId) {
+      next.delete('scene');
+      next.delete('tab');
+      next.delete('detail');
+    } else {
+      next.set('scene', suiteId);
+      next.set('tab', tab);
+      next.set('detail', detail);
     }
-  }, [refetch, setSearchParams, text, toast, zh, protectedUpdate.update]);
+    setSearchParams(next, { replace: !suiteId });
+  }, [searchParams, setSearchParams]);
 
-  const stateLabel = useMemo(() => ({
-    installed: text.installed,
-    partial: text.partial,
-    available: text.available,
-    updateAvailable: text.updateAvailable,
-    broken: text.broken,
-    incompatible: text.incompatible,
-    localOnly: text.localOnly,
-  }), [text]);
+  const loadGroups = useCallback(async () => {
+    try {
+      const { data } = await sceneSuitesAPI.groups();
+      if (mounted.current) setGroups(data);
+    } catch {
+      // Groups are a convenience: the scenes stay listed without them.
+    }
+  }, []);
+  useEffect(() => { void loadGroups(); }, [loadGroups, suites]);
 
-  if (loading) {
-    return (
-      <div className="flex items-center gap-2 text-sm text-zinc-500 dark:text-zinc-400">
-        <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
-      </div>
-    );
-  }
+  // Each of these effects acts once per address: a notice re-renders the page (the toast
+  // context changes) before the new address is in, and must not run the effect again.
+  const handledWorkspaceParam = useRef<string | null>(null);
+  const handledLostDrawer = useRef<string | null>(null);
+
+  // A workspace that closed sends the user here (?workspace=…): open that scene.
+  useEffect(() => {
+    const workspaceId = searchParams.get('workspace');
+    if (!workspaceId) {
+      handledWorkspaceParam.current = null;
+      return;
+    }
+    if (loading || !paneActive) return;
+    const key = `${workspaceId}\u0000${searchParams.get('reason') ?? ''}`;
+    if (handledWorkspaceParam.current === key) return;
+    handledWorkspaceParam.current = key;
+    const owner = suites.find((suite) => suite.workspaceId === workspaceId);
+    if (owner && searchParams.get('reason') === 'unconfigured' && owner.configured === false) {
+      toast.info(t('notice.workspaceUnconfigured', { name: displayName(owner, zh) }));
+    }
+    if (owner && canOpenDetail(owner)) {
+      setDrawer(owner.id, owner.configured === false && owner.canMaintain ? 'workbench' : 'detail');
+    } else {
+      setDrawer(null);
+    }
+  }, [loading, paneActive, searchParams, setDrawer, suites, t, toast, zh]);
+
+  // A drawer whose scene became locked or invisible closes; nothing more is read for it.
+  useEffect(() => {
+    if (!drawerSuiteId) {
+      handledLostDrawer.current = null;
+      return;
+    }
+    if (loading || !paneActive) return;
+    if (!drawerSuite || !canOpenDetail(drawerSuite)) {
+      if (handledLostDrawer.current === drawerSuiteId) return;
+      handledLostDrawer.current = drawerSuiteId;
+      setDrawer(null);
+      if (suites.length > 0) toast.warning(t('drawer.accessLost'));
+    }
+  }, [drawerSuite, drawerSuiteId, loading, paneActive, setDrawer, suites.length, t, toast]);
+
+  const filtered = useMemo(() => filterScenes(suites, filters, groups), [filters, groups, suites]);
+  const pages = pageCount(filtered.length, pageSize);
+  const visible = useMemo(() => pageOf(filtered, page, pageSize), [filtered, page, pageSize]);
+  const counts = useMemo(() => sourceCounts(suites), [suites]);
+  const groupTotals = useMemo(() => groupCounts(suites.filter((suite) => filters.source === 'all' || (filters.source === 'custom') === (suite.origin === 'custom')), groups), [filters.source, groups, suites]);
+  useEffect(() => { if (page > pages) setPage(pages); }, [page, pages]);
+
+  const updateFilters = (change: Partial<SceneFilters>) => {
+    setFilters((current) => ({ ...current, ...change }));
+    setPage(1);
+  };
+
+  const running = useCallback((suiteId: string): RunningOperation | null => {
+    const operation = [...operations].reverse().find((item) => item.suiteId === suiteId);
+    return operation ? { suiteId, kind: operation.kind, status: operation.status } : null;
+  }, [operations]);
+
+  const patchOperation = useCallback((key: string, change: (current: OperationProgress) => OperationProgress) => {
+    setOperations((current) => current.map((item) => (item.key === key ? change(item) : item)));
+  }, []);
+
+  const startOperation = useCallback((progress: OperationProgress) => {
+    // One window per scene and kind: a new attempt replaces the finished one.
+    setOperations((current) => [...current.filter((item) => !(item.suiteId === progress.suiteId && item.kind === progress.kind && item.status !== 'running')), progress]);
+  }, []);
+
+  const finished = useCallback(async () => {
+    await notifySceneSuitesChanged();
+    void loadGroups();
+  }, [loadGroups]);
+
+  const runInstall = useCallback(async (suite: HubSceneSuite) => {
+    const name = displayName(suite, zh);
+    const progress = createOperation('install', suite.id, name, suite.version);
+    startOperation(progress);
+    try {
+      const preview = (await hubAPI.previewUpdate('component', suite.id)).data;
+      patchOperation(progress.key, (current) => advanceOperation(current, 'parse'));
+      if (preview.requiresConfirmation) {
+        if (!await protectedUpdate.update('component', suite.id, preview)) {
+          patchOperation(progress.key, (current) => failOperation(current, t('toast.actionFailed'), true));
+          return;
+        }
+        patchOperation(progress.key, (current) => completeOperation(current));
+      } else {
+        await hubAPI.installStream('component', suite.id, (event: HubInstallProgressEvent) => {
+          patchOperation(progress.key, (current) => applyStreamEvent(current, event));
+        });
+        patchOperation(progress.key, (current) => completeOperation(current));
+      }
+      toast.success(t('toast.installed'));
+    } catch (err) {
+      const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
+      patchOperation(progress.key, (current) => failOperation(current, message));
+      toast.error(t('toast.installFailed', { name }), message);
+    } finally {
+      await finished();
+    }
+  }, [finished, patchOperation, protectedUpdate, startOperation, t, toast, zh]);
+
+  const runUpdate = useCallback(async (suite: HubSceneSuite) => {
+    const name = displayName(suite, zh);
+    const progress = createOperation('update', suite.id, name, suite.version);
+    startOperation(progress);
+    try {
+      const preview = (await hubAPI.previewUpdate('component', suite.id)).data;
+      patchOperation(progress.key, (current) => advanceOperation(current, 'parse'));
+      if (preview.requiresConfirmation) {
+        if (!await protectedUpdate.update('component', suite.id, preview)) {
+          patchOperation(progress.key, (current) => failOperation(current, t('toast.actionFailed'), true));
+          return;
+        }
+      } else {
+        await hubAPI.updateStream('component', suite.id, (event) => {
+          patchOperation(progress.key, (current) => applyStreamEvent(current, event));
+        });
+      }
+      patchOperation(progress.key, (current) => completeOperation(current));
+      toast.success(t('toast.updated'));
+    } catch (err) {
+      const detail = err instanceof HubStreamError && err.detail && typeof err.detail === 'object'
+        ? (err.detail as { message?: string }).message
+        : undefined;
+      const message = detail || sceneSuiteErrorMessage(err, t('toast.actionFailed'));
+      patchOperation(progress.key, (current) => failOperation(current, message));
+      toast.error(t('toast.updateFailed', { name }), message);
+    } finally {
+      await finished();
+    }
+  }, [finished, patchOperation, protectedUpdate, startOperation, t, toast, zh]);
+
+  const runUninstall = useCallback(async (suite: HubSceneSuite) => {
+    const name = displayName(suite, zh);
+    const ok = await confirm({
+      title: t('confirm.uninstallTitle'),
+      description: t('confirm.uninstallBody', {
+        name,
+        version: `v${suite.installedVersion || suite.version}`,
+        entry: suite.hasWebui ? t('confirm.uninstallEntryWebui') : '',
+      }),
+      confirmText: t('confirm.uninstallConfirm'),
+      variant: 'danger',
+    });
+    if (!ok) return;
+    if (drawerSuiteId === suite.id) setDrawer(null);
+    const progress = createOperation('uninstall', suite.id, name, suite.installedVersion);
+    startOperation(progress);
+    try {
+      patchOperation(progress.key, (current) => advanceOperation(current, 'removeParts'));
+      await hubAPI.uninstall('component', suite.id);
+      patchOperation(progress.key, (current) => completeOperation(current));
+      toast.success(t('toast.uninstalled', { name }));
+    } catch (err) {
+      const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
+      patchOperation(progress.key, (current) => failOperation(current, message));
+      toast.error(t('toast.uninstallFailed', { name }), message);
+    } finally {
+      await finished();
+    }
+  }, [confirm, drawerSuiteId, finished, patchOperation, setDrawer, startOperation, t, toast, zh]);
+
+  const toggle = useCallback(async (suite: HubSceneSuite) => {
+    const name = displayName(suite, zh);
+    const enabling = suite.enabled === false;
+    if (!enabling) {
+      const ok = await confirm({
+        title: t('confirm.disableTitle'),
+        description: t('confirm.disableBody', { name, entry: suite.hasWebui ? t('confirm.disableEntryWebui') : '' }),
+        confirmText: t('confirm.disableConfirm'),
+        variant: 'warning',
+      });
+      if (!ok) return;
+    }
+    setBusyId(suite.id);
+    try {
+      await sceneSuitesAPI.setEnabled(suite.id, enabling);
+      toast.success(enabling ? t('toast.enabled', { name }) : t('toast.disabled', { name }));
+    } catch (err) {
+      toast.error(t('toast.actionFailed'), sceneSuiteErrorMessage(err, t('toast.actionFailed')));
+    } finally {
+      setBusyId(null);
+      await finished();
+    }
+  }, [confirm, finished, t, toast, zh]);
+
+  const use = useCallback(async (suite: HubSceneSuite) => {
+    try {
+      await openSceneForUse(suite, navigate);
+    } catch (err) {
+      toast.error(t('toast.useFailed'), sceneSuiteErrorMessage(err, t('toast.useFailed')));
+    }
+  }, [navigate, t, toast]);
+
+  const showProgress = useCallback((suiteId: string) => {
+    setOperations((current) => current.map((item) => (item.suiteId === suiteId ? { ...item, visible: true } : item)));
+  }, []);
+
+  const handlers: SceneItemHandlers = useMemo(() => ({
+    onOpen: (suite, tab) => {
+      if (!canOpenDetail(suite)) return;
+      if (tab === 'workbench') setDrawer(suite.id, 'workbench');
+      else if (tab === 'versions') setDrawer(suite.id, 'detail', 'versions');
+      else setDrawer(suite.id, 'detail');
+    },
+    onPrimary: (action: PrimaryAction, suite) => {
+      if (action === 'install' || action === 'completeInstall') void runInstall(suite);
+      else if (action === 'configure') setDrawer(suite.id, 'workbench');
+      else if (action === 'viewProgress') showProgress(suite.id);
+    },
+    onToggle: (suite) => { void toggle(suite); },
+    onUninstall: (suite) => { void runUninstall(suite); },
+    onGroup: (suite) => { setGroupError(null); setGroupDialog({ mode: 'move', suiteId: suite.id }); },
+  }), [runInstall, runUninstall, setDrawer, showProgress, toggle]);
+
+  const groupAction = useCallback(async (run: () => Promise<{ data: SceneGroups }>) => {
+    setGroupBusy(true);
+    setGroupError(null);
+    try {
+      const { data } = await run();
+      setGroups(data);
+      setGroupDialog(null);
+    } catch (err) {
+      const message = sceneSuiteErrorMessage(err, t('toast.groupFailed'));
+      if (groupDialog) setGroupError(message);
+      else toast.error(t('toast.groupFailed'), message);
+    } finally {
+      setGroupBusy(false);
+    }
+  }, [groupDialog, t, toast]);
+
+  const onDragStart = (event: DragEvent, suite: HubSceneSuite) => {
+    event.dataTransfer.setData(SCENE_DRAG_TYPE, suite.id);
+    event.dataTransfer.effectAllowed = 'move';
+  };
+
+  const resetFilters = () => { setFilters(DEFAULT_FILTERS); setPage(1); };
+  const hasFilters = filters.query.trim() !== '' || filters.install.length > 0 || filters.enable.length > 0 || filters.group !== 'all' || filters.source !== 'all';
 
   return (
-    <div className="mx-auto w-full max-w-4xl">
+    <div className="flex h-full min-h-0 flex-col">
       {protectedUpdate.dialog}
-      {installProgress && (
-        <div className="mb-4">
-          <SuiteInstallProgressPanel
-            progress={installProgress}
-            language={i18n.language}
-            onClose={() => setInstallProgress(null)}
+      <div className="flex items-start gap-3 px-1 pb-4">
+        <Layers className="mt-1 h-8 w-8 text-red-600" aria-hidden="true" />
+        <div>
+          <h1 className="text-xl font-bold text-gray-900">{t('title')}</h1>
+          <p className="mt-0.5 text-sm text-gray-500">{t('subtitle')}</p>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3 border-b border-gray-100 pb-3">
+        <div className="relative w-full sm:w-64">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" aria-hidden="true" />
+          <input
+            value={filters.query}
+            onChange={(event) => updateFilters({ query: event.target.value })}
+            placeholder={t('searchPlaceholder')}
+            aria-label={t('searchPlaceholder')}
+            className="w-full rounded-lg border border-gray-200 bg-white py-1.5 pl-9 pr-3 text-sm focus:border-slate-400 focus:outline-none focus:ring-1 focus:ring-slate-300"
           />
         </div>
-      )}
-      <div className="mb-5 flex items-start justify-between gap-4">
-        <div className="min-w-0">
-          <h1 className="text-xl font-bold text-zinc-900 dark:text-zinc-50">{text.title}</h1>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">{text.description}</p>
-        </div>
-        <button
-          type="button"
-          onClick={() => void refetch()}
-          disabled={busyId !== null}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-sm font-medium text-zinc-600 transition-colors hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900"
-        >
-          <RefreshCw aria-hidden="true" className="h-4 w-4" />
-          {text.refresh}
-        </button>
-      </div>
-
-      {error && (
-        <div className="mb-4 flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300">
-          <AlertCircle aria-hidden="true" className="h-4 w-4 shrink-0" />
-          {error}
-        </div>
-      )}
-
-      {suites.length === 0 && !error && (
-        <p className="text-sm text-zinc-500 dark:text-zinc-400">{text.empty}</p>
-      )}
-
-      <div className="space-y-3">
-        {orderedSuites.map((suite) => {
-          // An extension's hub access policy may lock a suite: it is listed but
-          // does not install; what to do about it is the extension's to say.
-          const locked = suite.locked === true;
-          const isPartial = suite.state === 'partial';
-          const isInstalled = isPartial || suite.state === 'installed' || suite.state === 'updateAvailable' || suite.state === 'localOnly';
-          const awaitingLaunch = suite.id === 'ai-redteam-workspace' && (!isInstalled || isPartial);
-          const hasWorkspace = suite.workspaceEnabled != null;
-          // "有更新" can come from the page package alone while the suite
-          // version is unchanged; say so next to the suite versions.
-          const pagesBehind = isInstalled
-            && !!suite.workspaceVersion
-            && !!suite.workspaceLatestVersion
-            && compareVersions(suite.workspaceVersion, suite.workspaceLatestVersion) < 0;
-          const busy = busyId === suite.id;
-          const targeted = !!targetWorkspace && targetWorkspace === suite.workspaceId;
-          return (
-            <section
-              key={suite.id}
-              data-suite-id={suite.id}
-              ref={targeted ? targetCardRef : undefined}
-              tabIndex={targeted ? -1 : undefined}
-              className={`rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900 ${targeted ? 'ring-2 ring-zinc-500 ring-offset-2 dark:ring-offset-zinc-950' : ''}`}
+        <div role="group" aria-label={t('source.all')} className="inline-flex rounded-lg border border-gray-200 bg-white p-0.5">
+          {(['all', 'builtin', 'custom'] as SourceFilter[]).map((source) => (
+            <button
+              key={source}
+              type="button"
+              aria-pressed={filters.source === source}
+              onClick={() => updateFilters({ source })}
+              className={`rounded-md px-2.5 py-1 text-sm ${filters.source === source ? 'bg-gray-900 font-semibold text-white' : 'text-gray-600 hover:bg-gray-50'}`}
             >
-              <div className="flex flex-col items-start justify-between gap-4 sm:flex-row">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-50">{suiteName(suite, zh)}</h2>
-                    <span className="rounded border border-zinc-200 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
-                      {stateLabel[suite.state] ?? suite.state}
-                    </span>
-                    <ExtensionSlot name="sceneSuites.badges" context={{ suite }} />
-                    {isInstalled && suite.workspaceEnabled === false && (
-                      <span className="rounded border border-zinc-300 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 dark:border-zinc-700 dark:text-zinc-400">
-                        {text.disabled}
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">{suiteDescription(suite, zh)}</p>
-                  <p className="mt-1 text-xs text-zinc-400 dark:text-zinc-500">
-                    {suite.installedVersion ? text.currentVersion.replace('{v}', suite.installedVersion) + ' · ' : ''}
-                    {text.latestVersion.replace('{v}', suite.version)}
-                    {pagesBehind && (
-                      <>
-                        {' · '}
-                        <span className="text-amber-600 dark:text-amber-400">
-                          {text.pagesVersion.replace('{installed}', suite.workspaceVersion ?? '').replace('{latest}', suite.workspaceLatestVersion ?? '')}
-                        </span>
-                      </>
-                    )}
-                  </p>
-                  <ExtensionSlot name="sceneSuites.notice" context={{ suite, awaitingLaunch }} />
-                  {isPartial && !awaitingLaunch && (
-                    <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
-                      {hasWorkspace ? text.partialWorkspace : text.partialSuite}
-                    </p>
-                  )}
-                  {targeted && isInstalled && hasWorkspace && (suite.workspaceEnabled === false || (!isPartial && pagesUnavailable)) && (
-                    <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">
-                      {suite.workspaceEnabled === false ? text.workspaceDisabled : text.workspacePending}
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex shrink-0 flex-col items-end gap-2">
-                  {awaitingLaunch ? (
-                    <p className="py-1.5 text-sm font-medium text-zinc-500 dark:text-zinc-400">
-                      {text.redteamLaunch}
-                    </p>
-                  ) : (
-                    <>
-                      {locked && (
-                        <ExtensionSlot name="sceneSuites.lockedAction" context={{ suiteId: suite.id, reason: suite.lockReason ?? null }} />
-                      )}
-                      {!locked && (!isInstalled || isPartial) && (
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() => void runAction(suite, 'install')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white"
-                        >
-                          {busy ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <Download aria-hidden="true" className="h-4 w-4" />}
-                          {isPartial ? text.completeInstall : text.install}
-                        </button>
-                      )}
-                      {!locked && suite.state === 'updateAvailable' && (
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() => void runAction(suite, 'update')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                        >
-                          <ArrowUpCircle aria-hidden="true" className="h-4 w-4" />
-                          {text.update}
-                        </button>
-                      )}
-                      {!locked && isInstalled && suite.workspaceId && hasWorkspace && (
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() => void runAction(suite, suite.workspaceEnabled === false ? 'enable' : 'disable')}
-                          className={suite.workspaceEnabled === false
-                            ? 'inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-sm font-semibold text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white'
-                            : 'inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800'}
-                        >
-                          <Power aria-hidden="true" className="h-4 w-4" />
-                          {suite.workspaceEnabled === false ? text.enable : text.disable}
-                        </button>
-                      )}
-                      {isInstalled && (
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() => void runAction(suite, 'uninstall')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 px-3 py-1.5 text-sm font-medium text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
-                        >
-                          <Trash2 aria-hidden="true" className="h-4 w-4" />
-                          {text.uninstall}
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-              </div>
-            </section>
-          );
-        })}
+              {t(`source.${source}`)}
+              <span className={`ml-1.5 rounded px-1 text-xs ${filters.source === source ? 'bg-white/20' : 'bg-gray-100 text-gray-500'}`}>{counts[source]}</span>
+            </button>
+          ))}
+        </div>
+        <div className="ml-auto flex items-center gap-2">
+          <PluginViewToggle value={view} onChange={setView} />
+          <button
+            type="button"
+            aria-label={t('refresh')}
+            title={t('refresh')}
+            onClick={() => { void refetch(); void loadGroups(); }}
+            className="rounded-lg border border-gray-200 bg-white p-2 text-gray-600 hover:bg-gray-50"
+          >
+            <RefreshCw className="h-4 w-4" aria-hidden="true" />
+          </button>
+          <ExtensionSlot name="sceneSuites.createAction" context={{ refresh: finished }} />
+        </div>
       </div>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-4 pt-4 md:flex-row">
+        <SceneGroupsPanel
+          groups={groups}
+          counts={groupTotals}
+          selection={filters.group}
+          onSelect={(group) => updateFilters({ group })}
+          onCreate={() => { setGroupError(null); setGroupDialog({ mode: 'create' }); }}
+          onRename={(groupId) => { setGroupError(null); setGroupDialog({ mode: 'rename', groupId }); }}
+          onDelete={(groupId) => {
+            const name = groups.groups.find((group) => group.id === groupId)?.name ?? '';
+            void confirm({ title: t('groups.deleteConfirmTitle'), description: t('groups.deleteConfirm', { name }), variant: 'danger' })
+              .then((ok) => {
+                if (!ok) return;
+                if (filters.group === groupId) updateFilters({ group: 'all' });
+                void groupAction(() => sceneSuitesAPI.deleteGroup(groupId));
+              });
+          }}
+          onMoveScene={(suiteId, groupId) => { void groupAction(() => sceneSuitesAPI.moveToGroup(suiteId, groupId)); }}
+          onReorder={(ids) => { void groupAction(() => sceneSuitesAPI.reorderGroups(ids)); }}
+        />
+
+        <div className="min-w-0 flex-1">
+          <div className="mb-3 flex items-center gap-2">
+            <FilterMenu
+              label={t('filters.install')}
+              options={[{ value: 'installed', label: t('filters.installed') }, { value: 'notInstalled', label: t('filters.notInstalled') }]}
+              selected={filters.install}
+              onChange={(install) => updateFilters({ install })}
+            />
+            <FilterMenu
+              label={t('filters.enable')}
+              options={[{ value: 'enabled', label: t('filters.enabled') }, { value: 'disabled', label: t('filters.disabled') }]}
+              selected={filters.enable}
+              onChange={(enable) => updateFilters({ enable })}
+            />
+            {hasFilters && (
+              <button type="button" onClick={resetFilters} className="text-xs text-gray-500 hover:text-gray-800">{t('filters.reset')}</button>
+            )}
+          </div>
+
+          {loading && suites.length === 0 ? (
+            <div className="flex items-center gap-2 py-10 text-sm text-gray-500"><Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /></div>
+          ) : error && suites.length === 0 ? (
+            <div className="flex flex-col items-center gap-3 rounded-xl border border-red-200 bg-red-50 py-10 text-sm text-red-700">
+              <span className="flex items-center gap-2"><AlertCircle className="h-4 w-4" aria-hidden="true" />{t('empty.loadFailed')}：{error}</span>
+              <button type="button" onClick={() => void refetch()} className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-red-700 hover:bg-red-50">{t('empty.retry')}</button>
+            </div>
+          ) : suites.length === 0 ? (
+            <p className="py-10 text-center text-sm text-gray-500">{t('empty.none')}</p>
+          ) : filtered.length === 0 ? (
+            <div className="flex flex-col items-center gap-3 py-10 text-sm text-gray-500">
+              {t('empty.noMatch')}
+              <button type="button" onClick={resetFilters} className="rounded-lg border border-gray-200 px-3 py-1.5 text-gray-700 hover:bg-gray-50">{t('filters.reset')}</button>
+            </div>
+          ) : view === 'list' ? (
+            <SceneTable suites={visible} running={running} busyId={busyId} zh={zh} handlers={handlers} />
+          ) : (
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+              {visible.map((suite) => (
+                <SceneCard
+                  key={suite.id}
+                  suite={suite}
+                  running={running(suite.id)}
+                  busy={busyId === suite.id}
+                  zh={zh}
+                  handlers={handlers}
+                  draggable
+                  onDragStart={onDragStart}
+                />
+              ))}
+            </div>
+          )}
+
+          {filtered.length > 0 && (
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-3 rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm text-gray-600">
+              <span>{t('pagination.summary', { total: filtered.length, page: Math.min(page, pages), pages })}</span>
+              <label className="flex items-center gap-1.5">
+                {t('pagination.perPage')}
+                <select
+                  value={pageSize}
+                  onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }}
+                  className="rounded-md border border-gray-200 px-2 py-1 text-sm"
+                >
+                  {PAGE_SIZE_OPTIONS.map((size) => <option key={size} value={size}>{size}</option>)}
+                </select>
+                {t('pagination.unit')}
+              </label>
+              <button type="button" disabled={page <= 1} onClick={() => setPage((current) => Math.max(1, current - 1))} className="rounded-md border border-gray-200 px-3 py-1 disabled:opacity-40">{t('pagination.prev')}</button>
+              <button type="button" disabled={page >= pages} onClick={() => setPage((current) => Math.min(pages, current + 1))} className="rounded-md border border-gray-200 px-3 py-1 disabled:opacity-40">{t('pagination.next')}</button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {drawerSuite && canOpenDetail(drawerSuite) && (
+        <SceneDrawer
+          // One drawer per scene: its Rex conversation and forms never carry over to another scene.
+          key={drawerSuite.id}
+          suite={drawerSuite}
+          zh={zh}
+          tab={drawerTab}
+          detailTab={detailTab}
+          running={running(drawerSuite.id)}
+          onTabChange={(tab) => setDrawer(drawerSuite.id, tab, detailTab)}
+          onDetailTabChange={(tab) => setDrawer(drawerSuite.id, 'detail', tab)}
+          onClose={() => setDrawer(null)}
+          onInstall={(suite) => void runInstall(suite)}
+          onUpdate={(suite) => void runUpdate(suite)}
+          onUse={(suite) => void use(suite)}
+          onChanged={() => void refetch({ silent: true })}
+        />
+      )}
+
+      {groupDialog && (
+        <GroupDialog
+          state={groupDialog}
+          groups={groups}
+          suites={suites}
+          zh={zh}
+          busy={groupBusy}
+          error={groupError}
+          onClose={() => setGroupDialog(null)}
+          onCreate={(name, first) => void groupAction(() => sceneSuitesAPI.createGroup(name, first))}
+          onRename={(groupId, name) => void groupAction(() => sceneSuitesAPI.renameGroup(groupId, name))}
+          onMove={(suiteId, groupId) => void groupAction(() => sceneSuitesAPI.moveToGroup(suiteId, groupId))}
+          onSwitchToCreate={(suiteId) => { setGroupError(null); setGroupDialog({ mode: 'create', firstSuiteId: suiteId }); }}
+        />
+      )}
+
+      <OperationDock
+        operations={operations}
+        onHide={(key) => patchOperation(key, (current) => ({ ...current, visible: false }))}
+        onRetry={(progress) => {
+          const suite = suites.find((item) => item.id === progress.suiteId);
+          if (!suite) return;
+          if (progress.kind === 'install') void runInstall(suite);
+          else if (progress.kind === 'update') void runUpdate(suite);
+          else if (isInstalled(suite)) void runUninstall(suite);
+        }}
+      />
     </div>
   );
 }

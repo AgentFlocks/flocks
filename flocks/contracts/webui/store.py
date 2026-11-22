@@ -209,6 +209,13 @@ class WebUIPagesStore:
     def page_exists(self, page_id: str) -> bool:
         return self._find_page_dir(self.validate_page_id(page_id)) is not None
 
+    def page_place(self, page_id: str) -> tuple[bool, Optional[str]]:
+        """(whether the page is there, the workspace it belongs to) from one lookup of its folder."""
+        page_dir = self._find_page_dir(self.validate_page_id(page_id))
+        if page_dir is None:
+            return False, None
+        return True, self.workspace_id_for_path(page_dir)
+
     def workspace_id_for_page(self, page_id: str) -> Optional[str]:
         """The workspace an existing page belongs to; None for a standalone page."""
         page_dir = self._find_page_dir(self.validate_page_id(page_id))

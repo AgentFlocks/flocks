@@ -145,6 +145,10 @@ class WebUIWorkspaceListItem(BaseModel):
     # installed but must not open; the reason is the policy's own.
     locked: bool = False
     lockReason: Optional[str] = Field(None, alias="lockReason")
+    # Where its suite's entry is listed (flocks.hub.scenes): "top" keeps a
+    # top-level tab (suites installed before the SOC menu), "soc" lists it in
+    # the workbench's SOC menu only; None for a workspace no suite ships.
+    navPlacement: Optional[str] = Field(None, alias="navPlacement")
 
 
 class WebUIPageDetail(BaseModel):

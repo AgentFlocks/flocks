@@ -264,6 +264,27 @@ describe('Layout chrome', () => {
     expect(sceneMgmt).not.toHaveAttribute('aria-current');
   });
 
+  it('keeps one scene manager pane when a scene still to configure links into it from the SOC menu', async () => {
+    // The SOC menu links a scene still to configure to the scene manager's workbench;
+    // that link must not become a pane of its own, or the manager mounts again (and
+    // drops the conversation on screen) whenever the address moves between the two.
+    useSceneSuiteUpdates.mockReturnValue({
+      hasUnseenSuites: false,
+      suites: [{
+        id: 'demo', name: 'Demo', nameCn: '演示场景', version: '1.0.0', state: 'installed', installed: true,
+        enabled: true, navPlacement: 'soc', configured: false, configState: 'unconfigured', canMaintain: true,
+        category: '安全运营', hasWebui: false, origin: 'custom', composition: [], locked: false,
+      }],
+    });
+    renderAt('/scenes/suites?scene=demo&tab=workbench&detail=overview');
+    const before = activeProbe();
+    expect(before.textContent).toBe('/scenes/suites?scene=demo&tab=workbench&detail=overview');
+    const menu = screen.getByRole('navigation', { name: 'modules' });
+    fireEvent.click(within(menu).getByRole('link', { name: 'sceneManagement' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
+    expect(activeProbe()).toBe(before);
+  });
+
   it.each(['missing', 'disabled', 'locked', 'loading'])('hides SOC but keeps scene management when the SOC suite is %s', async (state) => {
     useWebUIContractPages.mockReturnValue({
       pages: [], loading: state === 'loading', error: null, refetch: vi.fn(),
@@ -701,6 +722,17 @@ describe('Layout chrome', () => {
     await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
     fireEvent.click(screen.getByRole('button', { name: 'SOC 工作区' }));
     await waitFor(() => expect(activeProbe().textContent).toBe(socPage));
+  });
+
+  it('sends a scene workspace waiting for its configuration check to its scene, saying why', async () => {
+    // Listed in the SOC menu (no top-level tab): the route is the workbench's, the path names the scene.
+    const audit = sceneWorkspace('code_audit_ui', '代码漏洞审计工作区', { locked: true, lockReason: 'unconfigured', navPlacement: 'soc' });
+    useWebUIContractPages.mockReturnValue({
+      pages: [], loading: false, error: null, refetch: vi.fn(),
+      workspaces: [sceneWorkspace('soc_ui', 'SOC 工作区'), audit],
+    });
+    renderAt('/contracts/webui/workspaces/code_audit_ui/code_audit_ui-overview');
+    await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites?workspace=code_audit_ui&reason=unconfigured'));
   });
 
   it('keeps scene management on the audit module after SOC is disabled', async () => {

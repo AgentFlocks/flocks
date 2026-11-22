@@ -235,5 +235,7 @@
   "capabilityOrchestration": "Orchestration",
   "knowledgeAndMemory": "Knowledge & memory",
   "toolsAndModels": "Tools & models",
-  "memory": "Memory"
+  "memory": "Memory",
+  "socNeedsConfig": "Needs setup",
+  "socUncategorized": "Uncategorized"
 }

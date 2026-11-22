@@ -1426,25 +1426,69 @@ def list_manifests() -> list[HubPluginManifest]:
     return result
 
 
-def scene_suite_workspace_owners() -> dict[str, str]:
+def scene_suite_workspace_owners(excluded: Iterable[str] = ()) -> dict[str, str]:
     """Map each WebUI workspace id to the scene suite (component) that ships it.
 
     A suite's ``webui`` component ref carries the workspace id, so a workspace
     directory nobody in the catalog references (for example one left behind by
-    a build of another branch) is simply absent from the result.
+    a build of another branch) is simply absent from the result.  Suites in
+    *excluded* (hidden from the reader) are left out: a workspace they reuse
+    is owned by a suite the reader may see, or by none.
     """
+    skip = set(excluded)
     owners: dict[str, str] = {}
+    for entry in _catalog_entries_snapshot():
+        if entry.type != "component" or entry.id in skip:
+            continue
+        refs = _suite_webui_refs(entry)
+        for workspace_id in refs or ():
+            owners.setdefault(workspace_id, entry.id)
+    return owners
+
+
+def _suite_webui_refs(entry: HubCatalogEntry) -> Optional[list[str]]:
+    """The workspaces a suite ships: those of the copy installed here (its component.json: a newer
+    version listed meanwhile may ship others, and the installed ones still run) and those of its
+    manifest; None when neither can be read."""
+    found: Optional[list[str]] = None
+    if entry.installPath:
+        try:
+            data = json.loads((Path(entry.installPath) / "component.json").read_text(encoding="utf-8"))
+            refs = data.get("components") if isinstance(data, dict) else None
+            if isinstance(refs, list):
+                found = [str(ref.get("id")) for ref in refs if isinstance(ref, dict) and ref.get("type") == "webui" and ref.get("id")]
+        except Exception:
+            found = None
+    try:
+        listed = [ref.id for ref in load_manifest("component", entry.id).components if ref.type == "webui"]
+    except Exception:
+        return found
+    return list(dict.fromkeys([*(found or []), *listed]))
+
+
+def unreadable_suites() -> set[str]:
+    """Installed components whose workspaces cannot be told now (neither their manifest nor their
+    installed copy can be read): a scene workspace no other suite owns may be one of theirs.
+
+    Installed by the install record as well as by the files: a copy whose ``component.json`` is
+    gone keeps its record until it is uninstalled, and what it shipped may still be on disk.  One
+    only listed (announced, not installed here) ships nothing that is installed.
+    """
+    try:
+        records = local.load_installed_records()
+    except Exception:
+        records = {}
+    recorded = {record.id for record in records.values() if record.type == "component"}
+    unreadable: set[str] = set()
+    listed: set[str] = set()
     for entry in _catalog_entries_snapshot():
         if entry.type != "component":
             continue
-        try:
-            refs = load_manifest("component", entry.id).components
-        except Exception:
-            continue
-        for ref in refs:
-            if ref.type == "webui":
-                owners.setdefault(ref.id, entry.id)
-    return owners
+        listed.add(entry.id)
+        if (entry.installPath or entry.id in recorded) and _suite_webui_refs(entry) is None:
+            unreadable.add(entry.id)
+    # Installed here and no longer in the catalog at all: what it ships cannot be told either.
+    return unreadable | (recorded - listed)
 
 
 def _contains_any(values: Iterable[str], selected: Optional[list[str]]) -> bool:
@@ -1526,9 +1570,17 @@ def list_catalog(
     )
 
 
-def category_counts() -> dict:
+def category_counts(
+    hidden: Iterable[tuple[str, str]] = (), entries: Optional[list[HubCatalogEntry]] = None,
+) -> dict:
+    """The taxonomy with how many plugins carry each value; ``hidden`` ``(type, id)`` are not counted.
+
+    *entries*: the catalog as already read (a caller that reads who may see what after the catalog
+    passes it, so both answer for the same moment); read here otherwise.
+    """
     taxonomy = load_taxonomy().model_dump(mode="json")
-    entries = list_catalog()
+    excluded = set(hidden)
+    entries = [entry for entry in (list_catalog() if entries is None else entries) if (entry.type, entry.id) not in excluded]
 
     def count_by(attr: str) -> dict[str, int]:
         counts: dict[str, int] = {}

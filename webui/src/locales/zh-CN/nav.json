@@ -232,5 +232,7 @@
   "capabilityOrchestration": "能力编排",
   "knowledgeAndMemory": "知识与记忆",
   "toolsAndModels": "工具与模型",
-  "memory": "记忆"
+  "memory": "记忆",
+  "socNeedsConfig": "待配置",
+  "socUncategorized": "未分类"
 }

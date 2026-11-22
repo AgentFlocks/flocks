@@ -1,0 +1,2916 @@
+"""The scene manager (flocks.hub.scenes): instances, configuration, checks, groups and records.
+
+Case list (编号 | 场景):
+  SM1  listing carries the scene block: category, package order, composition, availability
+  SM2  an install through the hub route starts an instance: SOC menu, on, waiting for configuration
+  SM3  a suite installed before instances existed keeps its tab and counts as configured
+  SM4  configuration: invalid values are refused, valid ones become a version, a secret goes
+       to the secret store and is never returned, missing fields fail the check
+  SM5  the check passes once everything is there; restoring an older version needs a new check
+  SM6  groups are per user; a non-empty group is not deleted; members only the user's visible scenes
+  SM7  only a maintainer switches a scene; switching off records the operation and keeps the config
+  SM8  detail: README and CHANGELOG versions; coming-soon and locked suites have none, coming-soon
+       does not install
+  SM9  a policy's hidden plugins are absent from the scene listing, the catalog and every route
+  SM10 an update that adds a required field waits for it; prepared values join after the update
+  SM11 立即使用: a scene without a WebUI gets a session context; an unconfigured one is refused
+  SM12 CHANGELOG parsing and value checks keep 0, False and chosen options as they are
+  SM13 a scene without a category in its scene block takes the one of its taxonomy domain
+  SM14 a refused configuration or secret request never repeats the submitted value
+  SM15 a hidden plugin is left out of category counts, refresh counts, update previews (any
+       spelling of its id), device templates, workspaces, pages, page access and change events
+  SM16 one gate for install and update: no update before an install, an install that changes the
+       version checks the configuration like an update
+  SM17 the update check compares the installed version's recorded declaration with the new one:
+       a retyped or removed field, or a removed declaration, refuses the update
+  SM18 a secret the new version adds is filled in before the update and joins after it; a suite
+       installed before instances existed gets its instance and its prepared values on update
+  SM19 configuration writes and checks of one suite run one after another (no lost save)
+  SM20 one install, update or uninstall per suite at a time; a repair keeps a scene switched off
+  SM21 a streamed operation ends with "complete" only after its result is recorded; a failed
+       commit ends with "error", an interrupted one is recorded as cancelled
+  SM22 立即使用 needs a complete install; a scene workspace opens once its configuration is checked
+  SM23 Rex saves only proposed values, confirmed by the user's next message exactly, once
+  SM30 switching a scene on checks it again: a check failed only for being off does not keep it closed
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from flocks.auth.context import AuthUser, reset_current_auth_user, set_current_auth_user
+from flocks.extensions import register_hub_access_policy, register_hub_root, unregister_hub_access_policy, unregister_hub_root
+from flocks.hub.catalog import clear_catalog_caches
+from flocks.hub.scenes import config as scene_config
+from flocks.hub.scenes import meta as scene_meta
+from flocks.hub.scenes.models import SceneConfigDeclaration, SceneConfigField, SceneConfigOption
+from flocks.server.auth import require_admin, require_user
+
+pytestmark = pytest.mark.asyncio
+
+SUITE = "demo-scene"
+SKILL = "demo-skill"
+SOON = "soon-scene"
+ADMIN = AuthUser(id="u-admin", username="admin", role="admin")
+MEMBER = AuthUser(id="u-member", username="member", role="member")
+
+DECLARATION = {
+    "schemaVersion": "scene.config.v1",
+    "fields": [
+        {"key": "asset_source", "label": "资产来源", "type": "enum", "required": True,
+         "options": [{"value": "cmdb", "label": "CMDB"}, {"value": "scan", "label": "扫描结果"}]},
+        {"key": "region", "label": "区域", "type": "string", "required": True, "dependsOn": "asset_source"},
+        {"key": "threshold", "label": "阈值", "type": "integer", "min": 0, "max": 100, "default": 50},
+        {"key": "verbose", "label": "详细模式", "type": "boolean"},
+        {"key": "api_token", "label": "接口令牌", "type": "secret", "required": True},
+    ],
+}
+
+CHANGELOG = """# 版本变更
+
+## v1.1 · 2026-10-30 · 结果依据与异常提示优化
+- 扩充漏洞情报中的产品与版本条件识别
+- 优化资产与组件证据关联
+配置影响：兼容更新，已有配置全部保留
+组成与依赖：复用已安装的 Skill
+
+## v1.0 (2026-10-15) 首个稳定版本
+- 首次发布
+"""
+
+
+def _manifest(plugin_type: str, plugin_id: str, version: str = "1.0.0", **extra) -> dict:
+    return {
+        "schemaVersion": "hub.plugin.v1", "id": plugin_id, "type": plugin_type, "name": plugin_id,
+        "nameCn": f"{plugin_id} 中文", "description": f"{plugin_id} description", "version": version,
+        "category": "threat-intel", "tags": ["vulnerability"], "useCases": ["vulnerability-management"],
+        "trust": "official", "edition": "oss",
+        "source": {"kind": "bundled", "path": f"plugins/{plugin_type}s/{plugin_id}"}, **extra,
+    }
+
+
+def _write_root(root: Path, *, suite_version: str = "1.0.0", declaration: dict | None = DECLARATION, inline: bool = False) -> None:
+    scene = {"category": "风险与漏洞", "order": 5, "icon": "Search"}
+    if inline and declaration is not None:
+        # Declared in the manifest itself: the installed copy has no file for it.
+        scene["config"] = declaration
+    suite = _manifest(
+        "component", SUITE, suite_version,
+        components=[{"type": "skill", "id": SKILL}], entrypoints=["component.json"],
+        scene=scene,
+    )
+    soon = _manifest(
+        "component", SOON, components=[{"type": "skill", "id": SKILL}], entrypoints=["component.json"],
+        scene={"availability": "comingSoon", "order": 6},
+    )
+    skill = _manifest("skill", SKILL, entrypoints=["SKILL.md"])
+    for manifest in (suite, soon, skill):
+        folder = root / manifest["source"]["path"]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        if manifest["type"] == "component":
+            (folder / "component.json").write_text(json.dumps({
+                "schemaVersion": "hub.component.v1", "id": manifest["id"], "components": manifest["components"],
+            }), encoding="utf-8")
+    suite_dir = root / "plugins/components" / SUITE
+    if declaration is not None and not inline:
+        (suite_dir / "config.schema.json").write_text(json.dumps(declaration, ensure_ascii=False), encoding="utf-8")
+    elif (suite_dir / "config.schema.json").exists():
+        (suite_dir / "config.schema.json").unlink()
+    (suite_dir / "README.md").write_text("# 示例场景\n\n## 使用方法\n1. 配置来源\n", encoding="utf-8")
+    (suite_dir / "CHANGELOG.md").write_text(CHANGELOG, encoding="utf-8")
+    (root / "plugins/skills" / SKILL / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: demo skill for the scene tests\n---\n# demo\n", encoding="utf-8",
+    )
+    (root / "index.json").write_text(json.dumps({"schemaVersion": "hub.index.v1", "plugins": [
+        {"id": m["id"], "type": m["type"], "name": m["name"], "nameCn": m["nameCn"], "version": m["version"],
+         "category": m["category"], "tags": m["tags"], "useCases": m["useCases"], "trust": "official",
+         "edition": "oss", "manifestPath": f"{m['source']['path']}/manifest.json"}
+        for m in (suite, soon, skill)
+    ]}, ensure_ascii=False), encoding="utf-8")
+    clear_catalog_caches()
+
+
+@pytest.fixture(autouse=True)
+def _no_operation_left_claimed():
+    """A test that stops half way does not leave its scene claimed for the next one."""
+    from flocks.hub.scenes import service as scene_service
+
+    yield
+    scene_service._RUNNING_OPERATIONS.clear()
+    scene_service._RUNNING_RECORDS.clear()
+
+
+@pytest.fixture()
+def scene_root(isolated_hub_env, tmp_path):
+    from flocks.storage.storage import Storage
+
+    # The scene manager keeps its records in Storage: one database per test.
+    Storage._db_path = None
+    Storage._initialized = False
+    root = tmp_path / "scene-hub"
+    _write_root(root)
+    register_hub_root("scenetest", root)
+    try:
+        yield root
+    finally:
+        unregister_hub_root("scenetest")
+        clear_catalog_caches()
+
+
+class _Secrets:
+    def __init__(self, stored: dict[str, str]):
+        self.stored = stored
+
+    def get(self, secret_id: str):
+        return self.stored.get(secret_id)
+
+    def set(self, secret_id: str, value: str) -> None:
+        self.stored[secret_id] = value
+
+    def delete(self, secret_id: str) -> bool:
+        return self.stored.pop(secret_id, None) is not None
+
+
+@pytest.fixture()
+def secrets(monkeypatch):
+    import flocks.security.secrets as secret_module
+
+    stored: dict[str, str] = {}
+    manager = _Secrets(stored)
+    monkeypatch.setattr(secret_module, "get_secret_manager", lambda: manager)  # secret-guard: allow (function name, no secret)
+    return stored
+
+
+def _app(user: AuthUser) -> FastAPI:
+    from flocks.server.routes import hub as hub_routes
+    from flocks.server.routes import hub_scenes
+
+    app = FastAPI()
+    app.include_router(hub_routes.router)
+    app.include_router(hub_scenes.router)
+    app.dependency_overrides[require_user] = lambda: user
+    if user.role == "admin":
+        app.dependency_overrides[require_admin] = lambda: user
+
+    @app.middleware("http")
+    async def act_as(request, call_next):
+        token = set_current_auth_user(user)
+        try:
+            return await call_next(request)
+        finally:
+            reset_current_auth_user(token)
+
+    return app
+
+
+def _client(user: AuthUser = ADMIN) -> AsyncClient:
+    return AsyncClient(transport=ASGITransport(app=_app(user)), base_url="http://test")
+
+
+async def _suite(client: AsyncClient, suite_id: str = SUITE) -> dict:
+    response = await client.get("/hub/scene-suites")
+    assert response.status_code == 200, response.text
+    return next(item for item in response.json() if item["id"] == suite_id)
+
+
+async def test_listing_carries_scene_block(scene_root):
+    async with _client() as client:
+        suite = await _suite(client)
+        soon = await _suite(client, SOON)
+        soc = await _suite(client, "soc-workspace")
+    assert suite["category"] == "风险与漏洞"
+    assert suite["packageOrder"] == 5
+    assert suite["composition"] == ["Skill"]
+    assert suite["hasWebui"] is False
+    assert suite["installed"] is False and suite["configured"] is None
+    assert suite["configDeclared"] is True
+    assert soon["availability"] == "comingSoon"
+    assert soc["category"] == "安全运营" and soc["hasWebui"] is True
+    assert soc["composition"] == ["Workflow", "Tool", "WebUI"]
+    assert suite["canMaintain"] is True
+
+
+async def test_route_install_starts_instance(scene_root):
+    async with _client() as client:
+        response = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert response.status_code == 200, response.text
+        suite = await _suite(client)
+        records = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()
+    assert suite["installed"] is True
+    assert suite["navPlacement"] == "soc"
+    assert suite["enabled"] is True
+    assert suite["configState"] == "unconfigured" and suite["configured"] is False
+    assert suite["installedAt"]
+    assert records["items"][0]["type"] == "install" and records["items"][0]["status"] == "success"
+
+
+async def test_suite_installed_without_instance_is_legacy(scene_root):
+    from flocks.hub.installer import install_plugin
+
+    await install_plugin("component", SUITE)
+    async with _client() as client:
+        suite = await _suite(client)
+    assert suite["navPlacement"] == "top"
+    assert suite["configured"] is True and suite["configState"] == "validated"
+
+
+async def test_configuration_save_secret_and_check(scene_root, secrets):
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        bad = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"threshold": 101}})
+        assert bad.status_code == 422 and "不能大于" in bad.text
+        secret_in_chat = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"api_token": "x"}})
+        assert secret_in_chat.status_code == 422
+        unknown = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"nope": 1}})
+        assert unknown.status_code == 422
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {
+            "asset_source": "扫描结果", "threshold": 0, "verbose": False,
+        }})
+        assert saved.status_code == 200, saved.text
+        view = saved.json()
+        assert view["version"] == 1 and view["state"] == "pending"
+        assert view["values"]["asset_source"] == "scan"
+        assert view["values"]["threshold"] == 0 and view["values"]["verbose"] is False
+        assert set(view["missing"]) == {"region", "api_token"}
+        check = (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()
+        assert check["ok"] is False and "区域" in check["message"]
+        assert (await _suite(client))["configState"] == "failed"
+        secret = await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": "s3cret"})
+        assert secret.status_code == 200
+        assert secret.json()["values"]["api_token"] == {"$secret": True, "set": True}
+        assert "s3cret" not in secret.text
+        done = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华东"}, "validate": True})
+        assert done.status_code == 200
+        suite = await _suite(client)
+        assert suite["configured"] is True and suite["configState"] == "validated"
+        # an earlier version made current again must be checked again
+        restored = await client.post(f"/hub/scene-suites/{SUITE}/config/restore", json={"version": 1})
+        assert restored.status_code == 200
+        assert (await _suite(client))["configured"] is False
+    assert secrets == {f"scene_config:{SUITE}:api_token": "s3cret"}
+
+
+async def test_groups_are_per_user(scene_root):
+    async with _client() as admin, _client(MEMBER) as member:
+        created = (await admin.post("/hub/scene-groups", json={"name": "日常运营", "firstSuiteId": SUITE})).json()
+        group_id = created["groups"][0]["id"]
+        assert created["members"] == {SUITE: group_id}
+        assert (await member.get("/hub/scene-groups")).json() == {"groups": [], "members": {}}
+        refused = await admin.delete(f"/hub/scene-groups/{group_id}")
+        assert refused.status_code == 409
+        renamed = (await admin.patch(f"/hub/scene-groups/{group_id}", json={"name": "风险汇报"})).json()
+        assert renamed["groups"][0]["name"] == "风险汇报"
+        assert (await admin.post("/hub/scene-groups", json={"name": "风险汇报"})).status_code == 409
+        moved = (await admin.put(f"/hub/scene-groups/members/{SUITE}", json={"groupId": None})).json()
+        assert moved["members"] == {}
+        assert (await admin.delete(f"/hub/scene-groups/{group_id}")).json()["groups"] == []
+        assert (await admin.put(f"/hub/scene-groups/members/{SOON}", json={"groupId": None})).status_code == 409
+
+
+async def test_switch_needs_maintainer_and_is_recorded(scene_root, secrets):
+    async with _client() as admin, _client(MEMBER) as member:
+        assert (await admin.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await member.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})).status_code == 403
+        off = await admin.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})
+        assert off.status_code == 200 and off.json()["enabled"] is False
+        member_view = await _suite(member)
+        assert member_view["canMaintain"] is False and member_view["enabled"] is False
+        kinds = [item["type"] for item in (await admin.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]]
+        assert kinds[0] == "disable"
+
+
+async def test_detail_versions_and_closed_suites(scene_root):
+    async with _client() as client:
+        detail = (await client.get(f"/hub/scene-suites/{SUITE}")).json()
+        assert detail["readme"].startswith("# 示例场景")
+        assert [item["version"] for item in detail["versions"]] == ["1.1", "1.0"]
+        assert detail["versions"][0]["configImpact"].startswith("兼容更新")
+        assert detail["versions"][0]["changes"][0].startswith("扩充")
+        assert detail["capabilities"][0]["type"] == "skill" and detail["capabilities"][0]["recognized"] is False
+        files = (await client.get(f"/hub/scene-suites/{SUITE}/files")).json()
+        assert {child["name"] for child in files["children"]} >= {"README.md", "manifest.json", "config.schema.json"}
+        content = (await client.get(f"/hub/scene-suites/{SUITE}/files/content", params={"path": "README.md"})).json()
+        assert content["language"] == "markdown"
+        assert (await client.get(f"/hub/scene-suites/{SUITE}/files/content", params={"path": "../x"})).status_code == 400
+        assert (await client.get(f"/hub/scene-suites/{SOON}")).status_code == 409
+        soon_install = await client.post(f"/hub/plugins/component/{SOON}/install", json={})
+        assert soon_install.status_code == 409
+
+
+class _LockAndHide:
+    async def decorate_scene_suites(self, suites):
+        return [suite.model_copy(update={"locked": True, "lockReason": "license"}) if suite.id == SUITE else suite for suite in suites]
+
+    async def hidden_plugins(self, user):
+        return {("component", SOON)} if getattr(user, "id", None) == MEMBER.id else set()
+
+
+async def test_policy_locks_and_hides(scene_root):
+    policy = _LockAndHide()
+    register_hub_access_policy(policy)
+    try:
+        async with _client(MEMBER) as member, _client() as admin:
+            ids = {item["id"] for item in (await member.get("/hub/scene-suites")).json()}
+            assert SOON not in ids and SUITE in ids
+            assert SOON in {item["id"] for item in (await admin.get("/hub/scene-suites")).json()}
+            assert (await member.get(f"/hub/scene-suites/{SOON}")).status_code == 404
+            assert (await member.get(f"/hub/plugins/component/{SOON}")).status_code == 404
+            catalog = (await member.get("/hub/catalog")).json()
+            assert all(item["id"] != SOON for item in catalog)
+            locked = await member.get(f"/hub/scene-suites/{SUITE}")
+            assert locked.status_code == 403 and "授权" in locked.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_update_waits_for_new_required_fields(scene_root, secrets):
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}, "validate": True})).status_code == 200
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "owner", "label": "负责人", "type": "string", "required": True},
+        ]})
+        assert (await _suite(client))["state"] == "updateAvailable"
+        blocked = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "scene_update_config_required"
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert [field["key"] for field in check["missing"]] == ["owner"]
+        prepared = await client.put(f"/hub/scene-suites/{SUITE}/config/prepared", json={"targetVersion": "1.1.0", "values": {"owner": "安全组"}})
+        assert prepared.status_code == 200 and prepared.json()["ok"] is True
+        # nothing current changed yet
+        assert (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()["values"] == {"region": "华北"}
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert updated.status_code == 200, updated.text
+        config = (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()
+        assert config["values"] == {"region": "华北", "owner": "安全组"}
+        suite = await _suite(client)
+        assert suite["installedVersion"] == "1.1.0" and suite["configured"] is True
+        kinds = [(item["type"], item["status"]) for item in (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]]
+        assert ("update", "success") in kinds
+
+
+async def test_update_refuses_incompatible_configuration(scene_root, secrets):
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}})).status_code == 200
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "zone", "label": "区域", "type": "string"},
+        ]})
+        blocked = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["code"] == "scene_update_config_incompatible"
+        assert (await _suite(client))["installedVersion"] == "1.0.0"
+
+
+async def test_use_needs_configuration(scene_root, secrets):
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": []})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        refused = await client.post(f"/hub/scene-suites/{SUITE}/use")
+        assert refused.status_code == 409
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()["ok"] is True
+        use = (await client.post(f"/hub/scene-suites/{SUITE}/use")).json()
+    assert use["kind"] == "session"
+    assert SUITE in use["context"] and "skill:demo-skill" in use["context"]
+    assert use["title"].endswith(f"{SUITE} 中文")
+
+
+def test_changelog_and_value_checks():
+    entries = scene_meta.parse_changelog(CHANGELOG)
+    assert entries[0].version == "1.1" and entries[0].date == "2026-10-30"
+    assert entries[0].title == "结果依据与异常提示优化"
+    assert entries[1].title == "首个稳定版本" and entries[1].date == "2026-10-15"
+    assert entries[0].dependencyImpact == "复用已安装的 Skill"
+    declaration = SceneConfigDeclaration(fields=[
+        SceneConfigField(key="n", label="n", type="integer"),
+        SceneConfigField(key="b", label="b", type="boolean", default=True),
+        SceneConfigField(key="e", label="e", type="enum", options=[SceneConfigOption(value="x", label="X")]),
+    ])
+    values, errors = scene_config.merge_values(declaration, {"n": 0, "b": False, "e": "x"}, {"n": 0})
+    assert errors == {} and values == {"n": 0, "b": False, "e": "x"}
+    # a declared default never replaces a value already there
+    assert scene_config.defaults_for_new_fields(declaration, values) == {}
+    assert scene_config.defaults_for_new_fields(declaration, {}) == {"b": True}
+    _, errors = scene_config.merge_values(declaration, {}, {"n": "1.5", "e": "y"})
+    assert set(errors) == {"n", "e"}
+    bad = scene_meta.parse_declaration({"fields": [{"key": "a", "label": "a", "type": "enum"}]}, "x")
+    assert bad.error and "没有选项" in bad.error
+
+
+def test_sm13_category_from_domain():
+    from flocks.hub.models import HubPluginManifest
+
+    def manifest(**extra):
+        return HubPluginManifest.model_validate(_manifest(
+            "component", "x-scene", components=[{"type": "skill", "id": SKILL}], entrypoints=["component.json"], **extra,
+        ))
+
+    assert scene_meta.scene_meta(manifest(domains=["security-ops"])).category == "安全运营"
+    assert scene_meta.scene_meta(manifest(domains=["security-ops"])).categoryEn == "Security operations"
+    # A scene block's own category wins; an unknown domain leaves it uncategorised.
+    assert scene_meta.scene_meta(manifest(domains=["security-ops"], scene={"category": "风险与漏洞"})).category == "风险与漏洞"
+    assert scene_meta.scene_meta(manifest(domains=["unknown"])).category is None
+
+
+# ── review fixes ─────────────────────────────────────────────────────────────
+
+
+class _HideFromEveryone:
+    """Hides the coming-soon suite (as a member's private scene is hidden, admins included)."""
+
+    def __init__(self, extra: set[tuple[str, str]] | None = None):
+        self.extra = extra or set()
+
+    async def hidden_plugins(self, user):
+        return {("component", SOON), *self.extra}
+
+
+async def test_sm14_refusals_do_not_echo_values(scene_root, secrets):
+    secret = "s3cret-" + "x" * 8200  # secret-guard: allow (synthetic test value)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        too_long = await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": secret})
+        assert too_long.status_code == 422
+        assert "s3cret-" not in too_long.text
+        wrong_shape = await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": ["s3cret-list"]})
+        assert wrong_shape.status_code == 422 and "s3cret-list" not in wrong_shape.text
+        values_not_object = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": "s3cret-config"})
+        assert values_not_object.status_code == 422 and "s3cret-config" not in values_not_object.text
+        prepared = await client.put(f"/hub/scene-suites/{SUITE}/config/prepared", json={"targetVersion": 1, "values": "s3cret-prep"})
+        assert prepared.status_code == 422 and "s3cret-prep" not in prepared.text
+    assert not any(value.startswith("s3cret-") for value in secrets.values())
+
+
+async def test_sm15_hidden_plugins_everywhere(scene_root, monkeypatch):
+    from flocks.server.routes import device as device_routes
+    from flocks.server.routes import hub as hub_routes
+    from flocks.tool.device.models import DeviceTemplate
+
+    async with _client() as admin:
+        before_counts = (await admin.get("/hub/categories")).json()["counts"]["type"]["component"]
+        before_refresh = (await admin.post("/hub/refresh")).json()["count"]
+    policy = _HideFromEveryone({("device", "Hidden-Device")})
+    register_hub_access_policy(policy)
+    try:
+        async with _client() as admin:
+            assert (await admin.get("/hub/categories")).json()["counts"]["type"]["component"] == before_counts - 1
+            assert (await admin.post("/hub/refresh")).json()["count"] == before_refresh - 1
+            preview = await admin.post(f"/hub/plugins/component/{SOON}/update/preview", json={})
+            assert preview.status_code == 404
+        token = set_current_auth_user(ADMIN)
+        try:
+            with pytest.raises(Exception) as caught:
+                await hub_routes._assert_visible("component", SOON.upper())
+            assert getattr(caught.value, "status_code", None) == 404
+
+            def template(plugin_id: str) -> DeviceTemplate:
+                return DeviceTemplate(plugin_id=plugin_id, storage_key=plugin_id, service_id=plugin_id, name=plugin_id,
+                                      installed=True, state="installed", source="global")
+
+            monkeypatch.setattr(device_routes, "list_device_templates", lambda refresh=False: [template("hidden-device"), template("open-device")])
+            listed = await device_routes.route_list_device_templates()
+            assert [item.plugin_id for item in listed] == ["open-device"]
+        finally:
+            reset_current_auth_user(token)
+
+        published: list[tuple[str, dict]] = []
+
+        async def capture(event, payload):
+            published.append((event, payload))
+
+        import flocks.server.routes.event as event_module
+        from flocks.hub.scenes import service as scene_service
+
+        monkeypatch.setattr(event_module, "publish_event", capture)
+        await scene_service.publish_changed(SOON, "install")
+        await scene_service.publish_changed(SUITE, "install")
+        assert published == [
+            ("hub.scene_suites.changed", {"action": "install"}),
+            ("hub.scene_suites.changed", {"action": "install", "suiteId": SUITE}),
+        ]
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+def _workspace(workspace_id: str, suite_id: str | None = None):
+    from flocks.contracts.webui.models import WebUIPageListItem, WebUIWorkspaceListItem
+
+    page = WebUIPageListItem(id=f"{workspace_id}-home", title="home", route=f"/w/{workspace_id}/home", icon="Home",
+                             order=1, enabled=True, placement="sceneWorkspace", workspaceId=workspace_id)
+    return WebUIWorkspaceListItem(id=workspace_id, title=workspace_id, route=f"/w/{workspace_id}", icon="Home",
+                                  order=1, enabled=True, placement="sceneWorkspace", pages=[page], suiteId=suite_id)
+
+
+class _FakePages:
+    def __init__(self, workspaces):
+        self.workspaces = workspaces
+
+    def list_workspaces(self, enabled_only: bool = False):
+        return list(self.workspaces)
+
+    def list_pages(self, enabled_only: bool = False):
+        return [page for workspace in self.workspaces for page in workspace.pages]
+
+    def workspace_id_for_page(self, page_id: str):
+        return next((w.id for w in self.workspaces for page in w.pages if page.id == page_id), None)
+
+    def page_exists(self, page_id: str):
+        return any(page.id == page_id for workspace in self.workspaces for page in workspace.pages)
+
+
+async def test_sm15_hidden_and_unconfigured_workspaces(scene_root, monkeypatch):
+    from flocks.hub.scenes import store as scene_store
+    from flocks.hub.scenes.models import SceneInstance
+    from flocks.server.routes import webui as webui_routes
+
+    from flocks.hub.scenes import service as scene_service
+
+    pages = _FakePages([_workspace("private_ui", "private-scene"), _workspace("demo_ui", SUITE), _workspace("open_ui")])
+    monkeypatch.setattr(webui_routes, "_store", pages)
+    monkeypatch.setattr(webui_routes, "_attach_scene_suites", lambda items, owners=None: items)
+    asked: list[set] = []
+
+    def owners(excluded=()):
+        asked.append(set(excluded))
+        mapping = {"private_ui": "private-scene", "demo_ui": SUITE, "shared_ui": "private-scene"}
+        return {workspace: suite for workspace, suite in mapping.items() if suite not in set(excluded)}
+
+    monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", owners)
+    # The suite as the catalog sees it (installed and complete, or not): what the page gate reads.
+    from types import SimpleNamespace
+
+    catalog_state = {"state": "installed"}
+
+    async def suites():
+        return [SimpleNamespace(id=SUITE, installed=True, state=catalog_state["state"], workspaceId="demo_ui")]
+
+    monkeypatch.setattr(scene_service, "_all_suites", suites)
+    await scene_store.update_instance(SUITE, lambda current: SceneInstance(suiteId=SUITE, configState="pending"))
+    policy = _HideFromEveryone({("webui", "Private_UI"), ("component", "private-scene")})
+    register_hub_access_policy(policy)
+    token = set_current_auth_user(ADMIN)
+    try:
+        # A workspace another (hidden) scene reuses is not attributed to it.
+        assert "shared_ui" not in await webui_routes._visible_owners()
+        assert "private-scene" in asked[-1]
+        workspaces = await webui_routes.list_webui_workspaces(enabled_only=False)
+        assert [item.id for item in workspaces] == ["demo_ui", "open_ui"]
+        demo = workspaces[0]
+        assert demo.locked is True and demo.lockReason == "unconfigured"
+        assert workspaces[1].locked is False
+        assert [item.id for item in await webui_routes.list_webui_workspaces(enabled_only=True)] == ["open_ui"]
+        listed_pages = await webui_routes.list_webui_pages(enabled_only=False)
+        assert [page.id for page in listed_pages] == ["demo_ui-home", "open_ui-home"]
+        with pytest.raises(Exception) as hidden:
+            await webui_routes._require_page_access("private_ui-home")
+        assert hidden.value.status_code == 404
+        with pytest.raises(Exception) as pending:
+            await webui_routes._require_page_access("demo_ui-home")
+        assert pending.value.status_code == 409 and pending.value.detail["code"] == "scene_not_configured"
+        await webui_routes._require_page_access("open_ui-home")
+        await scene_store.update_instance(SUITE, lambda current: current.model_copy(update={"configState": "validated"}))
+        await webui_routes._require_page_access("demo_ui-home")
+        # The same conditions as using the scene: switched on, complete, no operation running.
+        operation = scene_service.claim_operation(SUITE)
+        try:
+            with pytest.raises(Exception) as busy:
+                await webui_routes._require_page_access("demo_ui-home")
+            assert busy.value.detail["code"] == "scene_busy"
+        finally:
+            scene_service.release_operation(SUITE, operation)
+        catalog_state["state"] = "partial"
+        with pytest.raises(Exception) as incomplete:
+            await webui_routes._require_page_access("demo_ui-home")
+        assert incomplete.value.detail["code"] == "scene_incomplete"
+        catalog_state["state"] = "installed"
+
+        async def unreadable(_suite_id):
+            raise RuntimeError("storage down")
+
+        monkeypatch.setattr(scene_store, "get_instance_strict", unreadable)
+        with pytest.raises(Exception) as unknown:
+            await webui_routes._require_page_access("demo_ui-home")
+        assert unknown.value.status_code == 503
+        # A hidden workspace cannot be switched by anyone else either.
+        from flocks.server.routes.webui import WebUIWorkspaceEnabledRequest
+
+        with pytest.raises(Exception) as patch_hidden:
+            await webui_routes.set_webui_workspace_enabled("Private_UI", WebUIWorkspaceEnabledRequest(enabled=False), ADMIN)
+        assert patch_hidden.value.status_code == 404
+    finally:
+        reset_current_auth_user(token)
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm16_one_gate_for_install_and_update(scene_root, secrets):
+    async with _client() as client:
+        soon = await client.post(f"/hub/plugins/component/{SOON}/update", json={})
+        assert soon.status_code == 409
+        # Installing through /update (after a protected-change confirmation) is a first install.
+        first = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert first.status_code == 200, first.text
+        suite = await _suite(client)
+        assert suite["installed"] is True and suite["navPlacement"] == "soc" and suite["configState"] == "unconfigured"
+        kinds = [item["type"] for item in (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]]
+        assert kinds[0] == "install"
+        assert (await client.delete(f"/hub/plugins/component/{SUITE}")).status_code == 200
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}})).status_code == 200
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "zone", "label": "区域", "type": "string"},
+        ]})
+        # An install while a newer version is offered replaces the version: it is checked as an update.
+        reinstall = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert reinstall.status_code == 409
+        assert reinstall.json()["detail"]["code"] == "scene_update_config_incompatible"
+        assert (await _suite(client))["installedVersion"] == "1.0.0"
+
+
+@pytest.mark.parametrize("inline", [False, True])
+async def test_sm17_update_check_uses_installed_declaration(scene_root, secrets, inline):
+    async with _client() as client:
+        _write_root(scene_root, inline=inline, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "limit", "label": "上限", "type": "string"},
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"limit": "123"}})).status_code == 200
+        # The value would parse as an integer: only the declarations tell the type changed.
+        _write_root(scene_root, suite_version="1.1.0", inline=inline, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "limit", "label": "上限", "type": "integer"},
+        ]})
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert check["ok"] is False
+        assert "integer" in check["incompatible"]["limit"]
+        assert check["incompatible"]["region"] == "新版本不再提供这个配置项"
+        # The configuration screen still describes the installed version.
+        fields = [field["key"] for field in (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()["fields"]]
+        assert fields == ["limit", "region"]
+        _write_root(scene_root, suite_version="1.1.0", declaration=None, inline=inline)
+        removed = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert removed["ok"] is False and "$declaration" in removed["incompatible"]
+        blocked = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert blocked.status_code == 409
+
+
+async def test_sm18_prepared_secret_and_legacy_update(scene_root, secrets):
+    from flocks.hub.installer import install_plugin
+
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}, "validate": True})).status_code == 200
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "token", "label": "令牌", "type": "secret", "required": True},
+        ]})
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert [field["key"] for field in check["missing"]] == ["token"]
+        # The secure card of the current version does not know the new field.
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/token", json={"value": "t0k"})).status_code == 422
+        prepared = await client.put(f"/hub/scene-suites/{SUITE}/config/prepared/secrets/token",
+                                    json={"targetVersion": "1.1.0", "value": "t0k"})
+        assert prepared.status_code == 200, prepared.text
+        assert prepared.json()["ok"] is True and "t0k" not in prepared.text
+        assert secrets == {f"scene_config_prepared:{SUITE}:1.1.0:token": "t0k"}
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert updated.status_code == 200, updated.text
+        assert secrets == {f"scene_config:{SUITE}:token": "t0k"}
+        suite = await _suite(client)
+        assert suite["installedVersion"] == "1.1.0" and suite["configured"] is True
+
+    # A suite installed before instances existed: its update applies what was prepared.
+    kept = [
+        {"key": "region", "label": "区域", "type": "string"},
+        {"key": "token", "label": "令牌", "type": "secret", "required": True},
+    ]
+    _write_root(scene_root, suite_version="2.0.0", declaration={"schemaVersion": "scene.config.v1", "fields": kept})
+    await install_plugin("component", SUITE)
+    from flocks.hub.scenes import store as scene_store
+
+    await scene_store.delete_instance(SUITE)
+    _write_root(scene_root, suite_version="2.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+        *kept, {"key": "owner", "label": "负责人", "type": "string", "required": True},
+    ]})
+    async with _client() as client:
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config/prepared",
+                                 json={"targetVersion": "2.1.0", "values": {"owner": "安全组"}})).status_code == 200
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert updated.status_code == 200, updated.text
+        assert (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()["values"]["owner"] == "安全组"
+        suite = await _suite(client)
+        assert suite["navPlacement"] == "top" and suite["configured"] is True
+
+
+async def test_sm19_config_writes_do_not_lose_saves(scene_root, secrets, monkeypatch):
+    import asyncio
+
+    from flocks.hub.scenes import store as scene_store
+
+    _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+        {"key": "region", "label": "区域", "type": "string"},
+        {"key": "owner", "label": "负责人", "type": "string"},
+    ]})
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        real_get = scene_store.get_config
+
+        async def slow_get(suite_id):
+            value = await real_get(suite_id)
+            await asyncio.sleep(0.05)
+            return value
+
+        monkeypatch.setattr(scene_store, "get_config", slow_get)
+        first, second = await asyncio.gather(
+            client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}}),
+            client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"owner": "安全组"}}),
+        )
+        assert first.status_code == 200 and second.status_code == 200
+        monkeypatch.setattr(scene_store, "get_config", real_get)
+        config = (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()
+    assert config["values"] == {"region": "华北", "owner": "安全组"}
+    assert config["version"] == 2
+
+
+async def test_sm20_one_operation_and_repair_keeps_switch(scene_root, secrets, monkeypatch):
+    from flocks.hub.scenes import service as scene_service
+
+    switched: list[bool] = []
+
+    async def record_switch(suite_id, enabled):
+        switched.append(enabled)
+
+    monkeypatch.setattr(scene_service, "_enable_workspace", record_switch)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert switched == [True]
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})).status_code == 200
+        switched.clear()
+        repaired = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert repaired.status_code == 200
+        assert switched == [False]
+        assert (await _suite(client))["enabled"] is False
+
+        operation = scene_service.claim_operation(SUITE)
+        try:
+            busy = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+            assert busy.status_code == 409 and busy.json()["detail"]["code"] == "scene_busy"
+            assert (await client.delete(f"/hub/plugins/component/{SUITE}")).status_code == 409
+            assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {}})).status_code == 409
+        finally:
+            scene_service.release_operation(SUITE, operation)
+        assert (await client.delete(f"/hub/plugins/component/{SUITE}")).status_code == 200
+
+
+def _events(body: str) -> list[dict]:
+    return [json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ")]
+
+
+async def test_sm21_stream_closes_after_commit(scene_root, secrets, monkeypatch):
+    import asyncio
+
+    from flocks.hub.scenes import service as scene_service
+    from flocks.server.routes import hub as hub_routes
+
+    async with _client() as client:
+        ok = await client.post(f"/hub/plugins/component/{SUITE}/install/stream", json={})
+        events = _events(ok.text)
+        assert [event["event"] for event in events].count("complete") == 1
+        assert events[-1]["event"] == "complete"
+        assert (await client.delete(f"/hub/plugins/component/{SUITE}")).status_code == 200
+
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("storage unavailable")
+
+        monkeypatch.setattr(scene_service, "after_install", broken)
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/install/stream", json={})
+        events = _events(failed.text)
+        assert events[-1]["event"] == "error" and "登记结果失败" in events[-1]["message"]
+        assert all(event["event"] != "complete" for event in events)
+        records = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]
+        assert records[0]["type"] == "install" and records[0]["status"] == "failed"
+
+    # An operation the server stops is recorded as interrupted, never as a success.
+    record = await scene_service.start_record(SUITE, "update", ADMIN)
+    operation = hub_routes._SceneOperation("component", SUITE, "update")
+    operation.operation_id = scene_service.claim_operation(SUITE)
+    operation.record = record
+
+    async def interrupted(_emit):
+        raise asyncio.CancelledError()
+
+    manifest = hub_routes.load_manifest("component", SUITE)
+    response = hub_routes._stream_operation(operation, manifest, interrupted)
+    body = [chunk async for chunk in response.body_iterator]
+    assert len(body) == 1 and '"event":"error"' in body[0]
+    stored = [item for item in await scene_service.store.list_records(SUITE) if item.id == record.id][0]
+    assert stored.status == "cancelled"
+    scene_service.release_operation(SUITE, scene_service.claim_operation(SUITE))  # released by the interrupted operation
+
+
+async def test_sm22_use_needs_complete_install(scene_root, secrets):
+    from flocks.hub.installer import uninstall_plugin
+
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": []})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()["ok"] is True
+        await uninstall_plugin("skill", SKILL)
+        clear_catalog_caches()
+        suite = await _suite(client)
+        assert suite["state"] == "partial" and suite["configured"] is True
+        refused = await client.post(f"/hub/scene-suites/{SUITE}/use")
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_incomplete"
+
+
+class _Ctx:
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+
+
+class _Conversation:
+    """The user messages of one conversation, in the order the server keeps them, as Rex's tools read them."""
+
+    def __init__(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from flocks.session.message import Message
+
+        self.messages: list[tuple[str, str]] = []
+        self.unreadable = False
+
+        async def listed(session_id, include_archived=False):
+            if self.unreadable:
+                raise RuntimeError("storage unavailable")
+            return [
+                SimpleNamespace(
+                    info=SimpleNamespace(role="user", id=message_id),
+                    parts=[SimpleNamespace(type="text", text=text, synthetic=False)] if text else [],
+                )
+                for message_id, text in self.messages
+            ]
+
+        monkeypatch.setattr(Message, "list_with_parts", staticmethod(listed))
+
+    def say(self, message_id: str, text: str) -> None:
+        """The user sends *message_id*; an id already sent has its text replaced (still the same message)."""
+        for index, (known, _old) in enumerate(self.messages):
+            if known == message_id:
+                self.messages[index] = (message_id, text)
+                return
+        self.messages.append((message_id, text))
+
+
+async def test_sm23_rex_save_needs_its_own_confirmation(scene_root, secrets, monkeypatch):
+    import flocks.tool.scene as scene_tool
+
+    _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+        {"key": "region", "label": "区域", "type": "string"},
+    ]})
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    conversation = _Conversation(monkeypatch)
+    conversation.say("m1", "把区域设成华北")
+    ctx = _Ctx("ses_1")
+    token = set_current_auth_user(ADMIN)
+    try:
+        async def save(values):
+            return await scene_tool.scene_config_tool(ctx, action="save", suite_id=SUITE, values=values)
+
+        async def saved_values():
+            from flocks.hub.scenes import service as scene_service
+
+            return (await scene_service.config_view(SUITE, ADMIN)).values
+
+        first = await save({"region": "华北"})
+        assert first.metadata["scene"]["pending"] is True and await saved_values() == {}
+        # The same message cannot confirm what it asked for.
+        conversation.say("m1", "确认保存")
+        assert (await save({"region": "华北"})).metadata["scene"].get("pending") is True
+        # A phrase inside other words is not a confirmation.
+        conversation.say("m2", "请确认保存一下吧")
+        assert (await save({"region": "华北"})).metadata["scene"].get("pending") is True
+        # A confirmation of other values saves nothing.
+        conversation.say("m3", "确认保存")
+        assert (await save({"region": "华南"})).metadata["scene"].get("pending") is True
+        assert await saved_values() == {}
+        conversation.say("m4", "确认保存。")
+        done = await save({"region": "华南"})
+        assert done.success and done.metadata["scene"]["ok"] is True and done.metadata["scene"]["version"] == 1
+        assert await saved_values() == {"region": "华南"}
+        # The same reply does not confirm a second save.
+        again = await save({"region": "华南"})
+        assert again.metadata["scene"].get("pending") is True
+        # A message with only an attachment is not a confirmation; an earlier one does not count.
+        conversation.say("m5", "")
+        assert (await save({"region": "华南"})).metadata["scene"].get("pending") is True
+        # Nothing to save is not a save (the check of what is there is action="validate").
+        conversation.say("m6", "确认保存并验证")
+        empty = await save({})
+        assert empty.success is False and "validate" in empty.error
+        assert (await saved_values()) == {"region": "华南"}
+        # Two calls answering one reply: only one saves.
+        import asyncio
+
+        conversation.say("m7", "把区域改成华北")
+        assert (await save({"region": "华北"})).metadata["scene"].get("pending") is True
+        conversation.say("m8", "确认保存")
+        first, second = await asyncio.gather(save({"region": "华北"}), save({"region": "华北"}))
+        outcomes = sorted(bool(result.metadata["scene"].get("pending")) for result in (first, second))
+        assert outcomes == [False, True]
+        from flocks.hub.scenes import service as scene_service
+
+        assert (await scene_service.config_view(SUITE, ADMIN)).version == 2
+    finally:
+        reset_current_auth_user(token)
+
+
+# ── second review round ──────────────────────────────────────────────────────
+
+
+async def test_sm24_visibility_before_package_checks(scene_root, monkeypatch):
+    from flocks.server.routes import hub as hub_routes
+
+    def guided(_plugin_type, _plugin_id):
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=409, detail={"code": "hub_guided_install"})
+
+    monkeypatch.setattr(hub_routes, "_guard_guided_install", guided)
+    policy = _HideFromEveryone()
+    register_hub_access_policy(policy)
+    try:
+        async with _client() as admin:
+            for method, path in (("post", "update/preview"), ("post", "install"), ("post", "update"), ("delete", "")):
+                url = f"/hub/plugins/component/{SOON}/{path}".rstrip("/")
+                response = await (admin.post(url, json={}) if method == "post" else admin.delete(url))
+                assert response.status_code == 404, (path, response.text)
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm25_update_check_unreadable_and_inferred(scene_root, secrets, monkeypatch):
+    from flocks.hub.scenes import meta as meta_mod
+    from flocks.hub.scenes import service as scene_service
+
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": []})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": []})
+        monkeypatch.setattr(scene_service, "_new_declaration", lambda suite_id: (meta_mod.DeclarationResult(), False))
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert check["ok"] is False and "$declaration" in check["incompatible"]
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/update", json={})).status_code == 409
+    # An install inferred from its files (no record, no instance) is still checked.
+    from flocks.hub import local
+    from flocks.hub.scenes import store as scene_store
+
+    await scene_store.delete_instance(SUITE)
+    monkeypatch.setattr(local, "get_record", lambda kind, plugin_id: None)
+    inferred = await scene_service.update_check_core(SUITE, installed=True)
+    assert inferred.ok is False
+
+
+async def test_sm26_prepared_secret_is_bound_to_its_version(scene_root, secrets):
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        with_token = {"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "token", "label": "令牌", "type": "secret", "required": True},
+        ]}
+        _write_root(scene_root, suite_version="1.1.0", declaration=with_token)
+        prepared = await client.put(f"/hub/scene-suites/{SUITE}/config/prepared/secrets/token", json={"targetVersion": "1.1.0", "value": "t0k"})
+        assert prepared.json()["ok"] is True
+        # The catalog now offers another version: the secret prepared for 1.1.0 does not count for it.
+        _write_root(scene_root, suite_version="1.2.0", declaration=with_token)
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert check["ok"] is False and [field["key"] for field in check["missing"]] == ["token"]
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/update", json={})).status_code == 409
+
+
+async def test_sm27_operation_claims_before_its_check(scene_root, secrets):
+    import asyncio
+
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "zone", "label": "区", "type": "string"},
+        ]})
+        async with scene_service.scene_lock(SUITE):
+            update = asyncio.create_task(client.post(f"/hub/plugins/component/{SUITE}/update", json={}))
+            for _ in range(100):
+                await asyncio.sleep(0.01)
+                if SUITE in scene_service._RUNNING_OPERATIONS:
+                    break
+            # The update claimed the scene and waits for the save in progress.
+            assert SUITE in scene_service._RUNNING_OPERATIONS and not update.done()
+
+            def stale(current):
+                version = scene_service.SceneConfigVersion(version=1, values={"legacy": "x"}, savedAt=1)
+                current.versions.append(version)
+                current.current = 1
+                return current
+
+            await scene_store.update_config(SUITE, stale)
+        response = await update
+        # Its check saw the configuration that save left behind.
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "scene_update_config_incompatible"
+        assert (await _suite(client))["installedVersion"] == "1.0.0"
+
+
+async def test_sm28_stream_runs_without_a_reader_and_reports_only_recorded_results(scene_root, secrets, monkeypatch):
+    import asyncio
+
+    from flocks.hub.scenes import service as scene_service
+    from flocks.server.routes import hub as hub_routes
+    from flocks.server.routes.hub import HubInstallRequest
+
+    token = set_current_auth_user(ADMIN)
+    try:
+        response = await hub_routes.hub_install_plugin_stream("component", SUITE, HubInstallRequest(), ADMIN)
+        # Nobody reads the stream: the install still runs to its end and frees the scene.
+        await asyncio.gather(*list(hub_routes._BACKGROUND_OPERATIONS))
+        assert SUITE not in scene_service._RUNNING_OPERATIONS
+        del response
+    finally:
+        reset_current_auth_user(token)
+    async with _client() as client:
+        assert (await _suite(client))["installed"] is True
+        assert (await client.delete(f"/hub/plugins/component/{SUITE}")).status_code == 200
+
+        original = scene_service.finish_record
+
+        async def unwritable(record, status, **kwargs):
+            if status == "success":
+                raise RuntimeError("records unavailable")
+            return await original(record, status, **kwargs)
+
+        monkeypatch.setattr(scene_service, "finish_record", unwritable)
+        streamed = await client.post(f"/hub/plugins/component/{SUITE}/install/stream", json={})
+        events = _events(streamed.text)
+        assert events[-1]["event"] == "error" and all(event["event"] != "complete" for event in events)
+        monkeypatch.setattr(scene_service, "finish_record", original)
+        assert (await client.delete(f"/hub/plugins/component/{SUITE}")).status_code == 200
+
+        # A first install whose own commit fails is a scene waiting for its configuration, not an old install.
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("storage unavailable")
+
+        monkeypatch.setattr(scene_service, "after_install", broken)
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/install/stream", json={})
+        assert _events(failed.text)[-1]["event"] == "error"
+        suite = await _suite(client)
+        assert suite["installed"] is True and suite["configState"] == "unconfigured" and suite["configured"] is False
+
+
+
+# ── third review round ───────────────────────────────────────────────────────
+
+
+async def test_sm29_last_local_fixes(scene_root, secrets, monkeypatch):
+    import asyncio
+
+    from flocks.hub.installer import uninstall_plugin
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+
+        # A configuration write decides on the suite as it is once the lock is held.
+        async with scene_service.scene_lock(SUITE):
+            save = asyncio.create_task(client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}}))
+            await asyncio.sleep(0.2)
+            await uninstall_plugin("component", SUITE)
+            await scene_store.delete_instance(SUITE)
+            clear_catalog_caches()
+        response = await save
+        assert response.status_code == 409 and response.json()["detail"]["code"] == "scene_not_installed"
+        assert await scene_store.get_instance(SUITE) is None
+
+        # A result that could not be recorded is not reported as a plain success.
+        original = scene_service.finish_record
+
+        async def unwritable(record, status, **kwargs):
+            if status == "success":
+                raise RuntimeError("records unavailable")
+            return await original(record, status, **kwargs)
+
+        monkeypatch.setattr(scene_service, "finish_record", unwritable)
+        plain = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert plain.status_code == 500 and plain.json()["detail"]["code"] == "scene_result_unrecorded"
+        assert SUITE not in scene_service._RUNNING_OPERATIONS
+        assert (await client.delete(f"/hub/plugins/component/{SUITE}")).status_code in (200, 500)
+
+        # Cancelled while its end is written: the scene is freed and the stream still ends.
+        async def cancelled(record, status, **kwargs):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(scene_service, "finish_record", cancelled)
+        streamed = await client.post(f"/hub/plugins/component/{SUITE}/install/stream", json={})
+        assert _events(streamed.text)[-1]["event"] == "error"
+        assert SUITE not in scene_service._RUNNING_OPERATIONS
+        monkeypatch.setattr(scene_service, "finish_record", original)
+
+    # A preview names no part the user may not see; a hidden workspace is found however its id is written.
+    policy = _HideFromEveryone({("skill", SKILL)})
+    register_hub_access_policy(policy)
+    try:
+        async with _client() as client:
+            preview = await client.post(f"/hub/plugins/component/{SUITE}/update/preview", json={})
+            assert preview.status_code == 409 and preview.json()["detail"]["code"] == "scene_component_unavailable"
+            assert SKILL not in preview.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm30_switching_on_checks_again(scene_root, secrets):
+    """AC24: switching a scene on checks its run conditions again.
+
+    A check made while the scene was off (the one an update runs, say) fails for that
+    alone; once the scene is on again it must not stay closed for it. A scene never
+    configured is not checked by switching it on.
+    """
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})).status_code == 200
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": True})).status_code == 200
+        assert (await _suite(client))["configState"] == "unconfigured"
+
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": "s3cret"})).status_code == 200
+        done = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {
+            "asset_source": "扫描结果", "threshold": 0, "verbose": False, "region": "华东",
+        }, "validate": True})
+        assert done.status_code == 200 and (await _suite(client))["configState"] == "validated", done.text
+
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})).status_code == 200
+        while_off = (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()
+        assert while_off["ok"] is False and "停用" in while_off["message"]
+        assert (await _suite(client))["configState"] == "failed"
+
+        on = await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": True})
+        assert on.status_code == 200
+        suite = await _suite(client)
+        assert suite["configState"] == "validated" and suite["configured"] is True
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/use")).status_code == 200
+        kinds = [item["type"] for item in (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]]
+        # The check that switching on runs is part of the switch, not an operation of its own.
+        assert kinds[0] == "enable"
+
+
+
+async def test_sm31_switch_on_opens_only_after_the_check(scene_root, secrets, monkeypatch):
+    """Switching on: the earlier check stops counting first; a check that cannot run leaves it closed."""
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": "s3cret"})).status_code == 200
+        done = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {
+            "asset_source": "扫描结果", "threshold": 0, "verbose": False, "region": "华东",
+        }, "validate": True})
+        assert done.status_code == 200 and (await _suite(client))["configState"] == "validated"
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})).status_code == 200
+
+        seen: list = []
+        original = scene_service._run_validation
+
+        async def failing(suite_id, user, **kwargs):
+            seen.append((await scene_store.get_instance(suite_id)).configState)
+            seen.append(await scene_service.runtime_block(suite_id))
+            raise RuntimeError("configuration store unavailable")
+
+        monkeypatch.setattr(scene_service, "_run_validation", failing)
+        with pytest.raises(Exception):
+            await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": True})
+        # While the check ran nothing was open, and after it failed nothing is.
+        assert seen[0] == "pending" and seen[1] is not None
+        assert (await scene_service.runtime_block(SUITE)) is not None
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/use")).status_code == 409
+
+        monkeypatch.setattr(scene_service, "_run_validation", original)
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": True})).status_code == 200
+        assert (await _suite(client))["configState"] == "validated"
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/use")).status_code == 200
+
+
+async def test_sm31_unknown_owners_close_scene_workspaces(scene_root, monkeypatch):
+    """When the catalog cannot say who ships a workspace, scene workspaces stay closed and no suite is named."""
+    from flocks.hub.scenes import store as scene_store
+    from flocks.hub.scenes.models import SceneInstance
+    from flocks.server.routes import webui as webui_routes
+
+    # The real store lists workspaces without their suite: naming it is the lookup that fails here.
+    pages = _FakePages([_workspace("demo_ui"), _workspace("private_ui")])
+    monkeypatch.setattr(webui_routes, "_store", pages)
+    calls: list = []
+
+    def broken(excluded=()):
+        calls.append(set(excluded))
+        raise RuntimeError("catalog unreadable")
+
+    monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", broken)
+    await scene_store.update_instance(SUITE, lambda current: SceneInstance(suiteId=SUITE, configState="validated"))
+    policy = _HideFromEveryone({("component", "private-scene")})
+    register_hub_access_policy(policy)
+    token = set_current_auth_user(ADMIN)
+    try:
+        with pytest.raises(Exception) as unknown:
+            await webui_routes._require_page_access("demo_ui-home")
+        assert unknown.value.status_code == 503 and unknown.value.detail["code"] == "scene_state_unknown"
+        workspaces = await webui_routes.list_webui_workspaces(enabled_only=False)
+        assert all(item.suiteId is None for item in workspaces)
+        assert all(item.locked and item.lockReason == "unavailable" for item in workspaces)
+        # One look, made with what this user may not see: never a second one without it.
+        assert calls and all("private-scene" in excluded for excluded in calls)
+        assert [item.id for item in await webui_routes.list_webui_workspaces(enabled_only=True)] == []
+    finally:
+        reset_current_auth_user(token)
+        unregister_hub_access_policy(policy)
+
+
+def _bump(root: Path, plugin_type: str, plugin_id: str, version: str, body: str | None = None) -> None:
+    """A newer release of one plugin of the test root (manifest and index), with new content if given."""
+    folder = root / f"plugins/{plugin_type}s/{plugin_id}"
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["version"] = version
+    (folder / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    for entry in index["plugins"]:
+        if entry["id"] == plugin_id:
+            entry["version"] = version
+    (root / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    if body is not None and plugin_type == "skill":
+        (folder / "SKILL.md").write_text(body, encoding="utf-8")
+    clear_catalog_caches()
+
+
+async def test_sm32_a_failed_suite_update_puts_its_updated_children_back(scene_root, secrets, monkeypatch):
+    """BUG-005: the suite updates its outdated skill first; when the suite's own files then fail
+    to go in, the skill comes back too (files and record), not only the suite."""
+    from flocks.hub import installer, local
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": "s3cret"})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {
+            "asset_source": "扫描结果", "threshold": 0, "verbose": False, "region": "华东",
+        }, "validate": True})
+        assert saved.status_code == 200, saved.text
+        skill_before = local.get_record("skill", SKILL)
+        suite_before = local.get_record("component", SUITE)
+        installed_skill = Path(skill_before.installPath) / "SKILL.md"
+        old_text = installed_skill.read_text(encoding="utf-8")
+
+        _bump(scene_root, "skill", SKILL, "1.1.0", "---\nname: demo-skill\ndescription: newer\n---\n# newer release\n")
+        _bump(scene_root, "component", SUITE, "1.1.0")
+        original_copy = installer._copy_package
+
+        def failing_copy(src, dst, **kwargs):
+            if Path(dst).name == SUITE:
+                raise PermissionError(13, "Permission denied", str(dst))
+            return original_copy(src, dst, **kwargs)
+
+        monkeypatch.setattr(installer, "_copy_package", failing_copy)
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert failed.status_code >= 400, failed.text
+
+        assert local.get_record("component", SUITE) == suite_before
+        assert local.get_record("skill", SKILL) == skill_before
+        assert installed_skill.read_text(encoding="utf-8") == old_text
+        record = (await client.get(f"/hub/scene-suites/{SUITE}/records?type=update")).json()["items"][0]
+        assert record["status"] == "failed" and record["toVersion"] == "1.1.0"
+
+        # Retried once the fault is gone: both come up to the new release, and nothing kept lingers.
+        monkeypatch.setattr(installer, "_copy_package", original_copy)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/update", json={})).status_code == 200
+        assert local.get_record("skill", SKILL).version == "1.1.0"
+        assert "newer release" in installed_skill.read_text(encoding="utf-8")
+        assert local.get_record("component", SUITE).version == "1.1.0"
+
+
+async def test_sm33_a_prepared_secret_counts_by_the_secret_store(scene_root, secrets, monkeypatch):
+    """#8: the check, the versions page and the update all go by the secret kept for the new
+    version, so a record of prepared values that failed to save cannot leave the update
+    passing its check and then the secret behind."""
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": "s3cret"})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {
+            "asset_source": "扫描结果", "threshold": 0, "verbose": False, "region": "华东",
+        }, "validate": True})
+        assert saved.status_code == 200, saved.text
+        newer = json.loads(json.dumps(DECLARATION))
+        newer["fields"].append({"key": "token2", "label": "第二令牌", "type": "secret", "required": True})
+        _write_root(scene_root, suite_version="1.1.0", declaration=newer)
+
+        original = scene_store.update_config
+        calls = {"n": 0}
+
+        async def record_lost(suite_id, change):
+            calls["n"] += 1
+            raise RuntimeError("config store unavailable")
+
+        monkeypatch.setattr(scene_store, "update_config", record_lost)
+        with pytest.raises(Exception):
+            await client.put(f"/hub/scene-suites/{SUITE}/config/prepared/secrets/token2",
+                             json={"targetVersion": "1.1.0", "value": "second"})
+        monkeypatch.setattr(scene_store, "update_config", original)
+        assert calls["n"] == 1 and secrets.get(f"scene_config_prepared:{SUITE}:1.1.0:token2") == "second"
+
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert check["ok"] is True, check
+        assert check["prepared"]["token2"] == {"$secret": True, "set": True}
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert updated.status_code == 200, updated.text
+        assert secrets.get(f"scene_config:{SUITE}:token2") == "second"
+        assert f"scene_config_prepared:{SUITE}:1.1.0:token2" not in secrets
+        suite = await _suite(client)
+        assert suite["configured"] is True and suite["configState"] == "validated", suite["configState"]
+        await scene_service.update_check(SUITE, ADMIN)
+
+
+async def test_sm34_no_record_stays_running_after_its_operation(scene_root, secrets):
+    """#11: a record whose operation no longer runs reads as interrupted, and an operation cancelled
+    before it first ran still frees its suite, closes its stream and records its end."""
+    import asyncio
+
+    from flocks.hub.scenes import service as scene_service
+    from flocks.server.routes import hub as hub_routes
+
+    # A record left running by an earlier process (or a failed write of its end).
+    stale = await scene_service.start_record(SUITE, "install", ADMIN, to_version="1.0.0")
+    scene_service._RUNNING_RECORDS.discard(stale.id)
+    async with _client() as client:
+        items = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]
+        shown = next(item for item in items if item["id"] == stale.id)
+        assert shown["status"] == "cancelled" and "没有正常结束" in shown["reason"]
+        # Another operation claiming the suite does not make it running again (#2: by the record's
+        # own operation, not by whether its suite is busy) ...
+        operation = scene_service.claim_operation(SUITE)
+        try:
+            items = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]
+            assert next(item for item in items if item["id"] == stale.id)["status"] == "cancelled"
+        finally:
+            scene_service.release_operation(SUITE, operation)
+        # ... while a record whose own work runs here reads as running, its suite claimed or not.
+        running = await scene_service.start_record(SUITE, "validate", ADMIN)
+        try:
+            items = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]
+            assert next(item for item in items if item["id"] == running.id)["status"] == "running"
+        finally:
+            await scene_service.finish_record(running, "success")
+
+    # Cancelled before its first step: the suite is free, the stream ends, the end is recorded.
+    operation = hub_routes._SceneOperation("component", SUITE, "install")
+    token = set_current_auth_user(ADMIN)
+    try:
+        await operation.open(ADMIN)
+    finally:
+        reset_current_auth_user(token)
+    assert SUITE in scene_service._RUNNING_OPERATIONS
+    before = set(hub_routes._BACKGROUND_OPERATIONS)
+
+    async def never(_emit):
+        raise AssertionError("the operation must not run")
+
+    response = hub_routes._stream_operation(operation, hub_routes.load_manifest("component", SUITE), never)
+    (task,) = set(hub_routes._BACKGROUND_OPERATIONS) - before
+    task.cancel()
+
+    async def read_all():
+        return [chunk async for chunk in response.body_iterator]
+
+    body = await asyncio.wait_for(read_all(), 5)
+    assert len(body) == 1 and '"event":"error"' in body[0]
+    assert SUITE not in scene_service._RUNNING_OPERATIONS
+    # The end is written by a task of its own: wait for it.
+    for _ in range(200):
+        if not (set(hub_routes._BACKGROUND_OPERATIONS) - before):
+            break
+        await asyncio.sleep(0.01)
+    stored = [item for item in await scene_service.store.list_records(SUITE) if item.id == operation.record.id][0]
+    assert stored.status == "cancelled"
+
+
+
+async def test_sm35_pages_and_use_share_one_gate(scene_root, secrets, monkeypatch):
+    """#12: the page gate reads the parts the way 立即使用 does (the catalog's state: files really
+    there, or provided by the deployment), tells a broken instance record from none, and honours
+    the workspace's own switch; 立即使用 refuses whatever the pages would."""
+    from flocks.hub import local
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+    from flocks.storage.storage import Storage
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config/secrets/api_token", json={"value": "s3cret"})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {
+            "asset_source": "扫描结果", "threshold": 0, "verbose": False, "region": "华东",
+        }, "validate": True})
+        assert saved.status_code == 200 and (await _suite(client))["configured"] is True
+        assert await scene_service.runtime_block(SUITE) is None
+
+        # The skill's files went missing while its record stayed: not complete, for the pages and for use.
+        skill = local.get_record("skill", SKILL)
+        hidden = Path(skill.installPath).with_name(".gone-" + SKILL)
+        Path(skill.installPath).rename(hidden)
+        clear_catalog_caches()
+        try:
+            block = await scene_service.runtime_block(SUITE)
+            assert block is not None and block[1] == "scene_incomplete", block
+            assert (await client.post(f"/hub/scene-suites/{SUITE}/use")).status_code == 409
+        finally:
+            hidden.rename(Path(skill.installPath))
+            clear_catalog_caches()
+        assert await scene_service.runtime_block(SUITE) is None
+
+        # A stored instance this version cannot read is not "installed before instances existed".
+        key = scene_store._key("instance", SUITE)
+        good = await Storage.get(key)
+        await Storage.set(key, {"suiteId": SUITE, "configState": {"not": "a state"}})
+        try:
+            block = await scene_service.runtime_block(SUITE)
+            assert block is not None and block[0] == 503, block
+        finally:
+            await Storage.set(key, good)
+
+        # The workspace switched off on its own (this test suite has none: give it one).
+        real_suites = scene_service._all_suites
+
+        async def with_workspace():
+            return [entry.model_copy(update={"workspaceId": "demo_ui"}) if entry.id == SUITE else entry
+                    for entry in await real_suites()]
+
+        monkeypatch.setattr(scene_service, "_all_suites", with_workspace)
+        monkeypatch.setattr(scene_service, "_workspace_switched_off", lambda workspace_id: workspace_id == "demo_ui")
+        block = await scene_service.runtime_block(SUITE)
+        assert block is not None and block[1] == "scene_disabled", block
+
+
+def _add_scene(root: Path, suite_id: str) -> None:
+    """A second installable scene of the test root: a copy of the demo scene under another id."""
+    import shutil
+
+    folder = root / "plugins/components" / suite_id
+    shutil.copytree(root / "plugins/components" / SUITE, folder)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest.update(id=suite_id, name=suite_id, nameCn=f"{suite_id} 中文",
+                    source={"kind": "bundled", "path": f"plugins/components/{suite_id}"})
+    (folder / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    component = json.loads((folder / "component.json").read_text(encoding="utf-8"))
+    component["id"] = suite_id
+    (folder / "component.json").write_text(json.dumps(component), encoding="utf-8")
+    index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    entry = dict(next(item for item in index["plugins"] if item["id"] == SUITE))
+    entry.update(id=suite_id, name=suite_id, nameCn=manifest["nameCn"], manifestPath=f"plugins/components/{suite_id}/manifest.json")
+    index["plugins"].append(entry)
+    (root / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    clear_catalog_caches()
+
+
+class _RexSaves:
+    """Rex saving one scene's configuration in one conversation, as the signed-in admin."""
+
+    def __init__(self, conversation: _Conversation, session_id: str = "ses_order"):
+        self.conversation = conversation
+        self.ctx = _Ctx(session_id)
+
+    async def pending(self, suite_id: str, values: dict) -> bool:
+        import flocks.tool.scene as scene_tool
+
+        token = set_current_auth_user(ADMIN)
+        try:
+            result = await scene_tool.scene_config_tool(self.ctx, action="save", suite_id=suite_id, values=values)
+        finally:
+            reset_current_auth_user(token)
+        assert result.success, result.error
+        return bool(result.metadata["scene"].get("pending"))
+
+    @staticmethod
+    async def version(suite_id: str = SUITE) -> int:
+        from flocks.hub.scenes import service as scene_service
+
+        return (await scene_service.config_view(suite_id, ADMIN)).version
+
+
+async def _rex(scene_root: Path, monkeypatch, *extra_scenes: str) -> _RexSaves:
+    _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+        {"key": "region", "label": "区域", "type": "string"},
+    ]})
+    for suite_id in extra_scenes:
+        _add_scene(scene_root, suite_id)
+    async with _client() as client:
+        for suite_id in (SUITE, *extra_scenes):
+            installed = await client.post(f"/hub/plugins/component/{suite_id}/install", json={})
+            assert installed.status_code == 200, (suite_id, installed.text)
+    return _RexSaves(_Conversation(monkeypatch))
+
+
+async def test_sm36_rex_reply_counts_by_the_servers_order(scene_root, secrets, monkeypatch):
+    """#5: the reply counts when the server keeps it after the proposal, however the ids sort."""
+    rex = await _rex(scene_root, monkeypatch)
+    rex.conversation.say("zz", "把区域设成华北")
+    assert await rex.pending(SUITE, {"region": "华北"}) is True
+    rex.conversation.say("aa", "确认保存")
+    assert await rex.pending(SUITE, {"region": "华北"}) is False
+    assert await rex.version() == 1
+
+
+async def test_sm36_one_reply_one_save_in_the_conversation(scene_root, secrets, monkeypatch):
+    """#5: two scenes proposed in one conversation, one reply: it confirms one save, not one per scene."""
+    import asyncio
+
+    import flocks.tool.scene as scene_tool
+    from flocks.hub.scenes import store as scene_store
+
+    other = "demo-scene-two"
+    rex = await _rex(scene_root, monkeypatch, other)
+    rex.conversation.say("m1", "两个场景的区域都设成华南")
+    assert await rex.pending(SUITE, {"region": "华南"}) is True
+    assert await rex.pending(other, {"region": "华南"}) is True
+    rex.conversation.say("m2", "确认保存")
+    original_recall = scene_store.recall_intent
+
+    async def slow_recall(scope, key):
+        found = await original_recall(scope, key)
+        if scope == scene_tool._CONFIRMATION_SCOPE:
+            await asyncio.sleep(0.05)  # the other call looks at the same reply meanwhile
+        return found
+
+    monkeypatch.setattr(scene_store, "recall_intent", slow_recall)
+    outcomes = await asyncio.gather(rex.pending(SUITE, {"region": "华南"}), rex.pending(other, {"region": "华南"}))
+    monkeypatch.setattr(scene_store, "recall_intent", original_recall)
+    assert sorted(outcomes) == [False, True]
+    assert await rex.version(SUITE) + await rex.version(other) == 1
+    # Nobody waits on the conversation any more: its lock is gone.
+    assert not getattr(scene_tool, "_SESSION_LOCKS", {})
+
+
+async def test_sm36_a_proposal_without_its_place_is_never_answered(scene_root, secrets, monkeypatch):
+    """#5: proposed while the conversation could not be read, the proposal has no place in it: no reply answers it."""
+    rex = await _rex(scene_root, monkeypatch)
+    rex.conversation.say("m1", "区域设成华中")
+    rex.conversation.unreadable = True
+    assert await rex.pending(SUITE, {"region": "华中"}) is True
+    rex.conversation.unreadable = False
+    rex.conversation.say("m2", "确认保存")
+    assert await rex.pending(SUITE, {"region": "华中"}) is True
+    assert await rex.version() == 0
+    rex.conversation.say("m3", "确认保存")
+    assert await rex.pending(SUITE, {"region": "华中"}) is False
+    assert await rex.version() == 1
+
+
+async def test_sm36_an_update_in_between_voids_the_proposal(scene_root, secrets, monkeypatch):
+    """#5: the scene updated between the proposal and the reply (same configuration version): the values
+    were proposed for the old package and wait for a new confirmation."""
+    rex = await _rex(scene_root, monkeypatch)
+    rex.conversation.say("m1", "区域改成西北")
+    assert await rex.pending(SUITE, {"region": "西北"}) is True
+    _bump(scene_root, "component", SUITE, "1.1.0")
+    async with _client() as client:
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert updated.status_code == 200, updated.text
+    assert await rex.version() == 0
+    rex.conversation.say("m2", "确认保存")
+    assert await rex.pending(SUITE, {"region": "西北"}) is True
+    assert await rex.version() == 0
+    rex.conversation.say("m3", "确认保存")
+    assert await rex.pending(SUITE, {"region": "西北"}) is False
+    assert await rex.version() == 1
+
+
+_REGION_OWNER = {"schemaVersion": "scene.config.v1", "fields": [
+    {"key": "region", "label": "区域", "type": "string"},
+    {"key": "owner", "label": "负责人", "type": "string"},
+]}
+_REGION_ONLY = {"schemaVersion": "scene.config.v1", "fields": [
+    {"key": "region", "label": "区域", "type": "string"},
+]}
+
+
+async def test_sm37_an_install_over_a_copy_of_unknown_version_is_checked(scene_root, secrets):
+    """#7: an install over a copy with no install record replaces a version nobody can tell: the saved
+    configuration is checked against what it brings, like an update's."""
+    from flocks.hub import local
+
+    _write_root(scene_root, declaration=_REGION_OWNER, inline=True)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北", "owner": "安全组"}})
+        assert saved.status_code == 200, saved.text
+        readme = Path(local.get_record("component", SUITE).installPath) / "README.md"
+        # A copy from before install records existed (the copy itself carries no manifest, no version).
+        local.remove_installed_record("component", SUITE)
+        _write_root(scene_root, suite_version="1.1.0", declaration=_REGION_ONLY, inline=True)
+        with (scene_root / "plugins/components" / SUITE / "README.md").open("a", encoding="utf-8") as handle:
+            handle.write("\n1.1.0\n")
+        refused = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "scene_update_config_incompatible"
+        assert "1.1.0" not in readme.read_text(encoding="utf-8")
+        assert local.get_record("component", SUITE) is None
+        assert (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()["values"] == {"region": "华北", "owner": "安全组"}
+
+
+async def test_sm37_the_staged_package_is_the_one_checked(scene_root, secrets, monkeypatch):
+    """#7: the check before an update read one declaration (an extension's listing, say); the package
+    staged for the operation declares another: it is checked again just before its files go in."""
+    from flocks.hub import local
+    from flocks.hub.scenes import service as scene_service
+
+    _write_root(scene_root, declaration=_REGION_OWNER)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        values = {"region": "华北", "owner": "安全组"}
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": values})).status_code == 200
+        _write_root(scene_root, suite_version="1.1.0", declaration=_REGION_ONLY)
+        # What the check before the switch is shown: a version that keeps both fields.
+        monkeypatch.setattr(scene_service, "_new_declaration", lambda suite_id: (scene_meta.parse_declaration(_REGION_OWNER, "listing"), True))
+        assert (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()["ok"] is True
+        refused = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "scene_update_config_incompatible"
+        assert local.get_record("component", SUITE).version == "1.0.0"
+        assert (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()["values"] == values
+        record = (await client.get(f"/hub/scene-suites/{SUITE}/records?type=update")).json()["items"][0]
+        assert record["status"] == "cancelled" and record["reason"], record
+
+
+async def test_sm37_a_version_that_moved_after_the_check_is_not_installed(scene_root, secrets, monkeypatch):
+    """#7: the catalog moved to yet another version between the check and the staging: nothing is
+    installed under the version that was checked; a retry checks and installs the new one."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=_REGION_ONLY)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        _bump(scene_root, "component", SUITE, "1.1.0")
+        original_plan = installer.build_plan
+        moved = {"done": False}
+
+        def plan_after_a_move(plugin_type, plugin_id, scope="global"):
+            if not moved["done"] and (plugin_type, plugin_id) == ("component", SUITE):
+                moved["done"] = True
+                _bump(scene_root, "component", SUITE, "1.2.0")
+            return original_plan(plugin_type, plugin_id, scope)
+
+        monkeypatch.setattr(installer, "build_plan", plan_after_a_move)
+        refused = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "scene_package_changed"
+        assert local.get_record("component", SUITE).version == "1.0.0"
+        retried = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert retried.status_code == 200, retried.text
+        assert local.get_record("component", SUITE).version == "1.2.0"
+
+
+def _add_skill(root: Path, skill_id: str) -> None:
+    """Another skill in the test root (as another user's private scene would bring one)."""
+    skill = _manifest("skill", skill_id, entrypoints=["SKILL.md"])
+    folder = root / skill["source"]["path"]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "manifest.json").write_text(json.dumps(skill, ensure_ascii=False), encoding="utf-8")
+    (folder / "SKILL.md").write_text(f"---\nname: {skill_id}\ndescription: someone else's\n---\n# {skill_id}\n", encoding="utf-8")
+    index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    index["plugins"].append({
+        "id": skill_id, "type": "skill", "name": skill_id, "nameCn": skill["nameCn"], "version": skill["version"],
+        "category": skill["category"], "tags": skill["tags"], "useCases": skill["useCases"], "trust": "official",
+        "edition": "oss", "manifestPath": f"{skill['source']['path']}/manifest.json",
+    })
+    (root / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    clear_catalog_caches()
+
+
+def _stage_with_extra_part(monkeypatch, root: Path, tmp_path: Path, part: tuple[str, str]) -> None:
+    """Operations stage a package of the suite that references one more part than the catalog lists
+    (what an extension delivers can differ from its listing, or the listing moved meanwhile)."""
+    import shutil
+    from contextlib import asynccontextmanager
+
+    from flocks.hub import providers
+    from flocks.hub.models import HubPluginManifest
+
+    staged_dir = tmp_path / "staged" / SUITE
+    shutil.copytree(root / "plugins/components" / SUITE, staged_dir)
+    raw = json.loads((staged_dir / "manifest.json").read_text(encoding="utf-8"))
+    raw["components"] = [*raw["components"], {"type": part[0], "id": part[1]}]
+    (staged_dir / "manifest.json").write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    (staged_dir / "component.json").write_text(json.dumps({
+        "schemaVersion": "hub.component.v1", "id": SUITE, "components": raw["components"],
+    }), encoding="utf-8")
+    staged = HubPluginManifest.model_validate(raw)
+
+    @asynccontextmanager
+    async def operation(plugin_type, plugin_id):
+        token = providers._STAGE.set({("component", SUITE): (staged_dir, staged)})
+        try:
+            yield
+        finally:
+            providers._STAGE.reset(token)
+
+    monkeypatch.setattr(providers, "operation", operation)
+
+
+async def test_sm38_the_preview_checks_the_parts_it_plans(scene_root, tmp_path, monkeypatch):
+    """#2: the preview's plan is of the staged package: a hidden part it references is refused,
+    and neither the plan nor the refusal names it."""
+    hidden = "someone-elses-skill"
+    _write_root(scene_root, declaration=None)
+    _add_skill(scene_root, hidden)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    _stage_with_extra_part(monkeypatch, scene_root, tmp_path, ("skill", hidden))
+    policy = _HideFromEveryone({("skill", hidden)})
+    register_hub_access_policy(policy)
+    try:
+        async with _client() as client:
+            preview = await client.post(f"/hub/plugins/component/{SUITE}/update/preview", json={})
+            assert preview.status_code == 409, preview.text
+            assert preview.json()["detail"]["code"] == "scene_component_unavailable"
+            assert hidden not in preview.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm38_an_operation_checks_the_parts_it_installs(scene_root, tmp_path, monkeypatch):
+    """#2: an update installs the staged package: a hidden part it references is refused before any
+    file moves, without naming it."""
+    from flocks.hub import local
+
+    hidden = "someone-elses-skill"
+    _write_root(scene_root, declaration=None)
+    _add_skill(scene_root, hidden)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    before = local.get_record("component", SUITE)
+    _stage_with_extra_part(monkeypatch, scene_root, tmp_path, ("skill", hidden))
+    policy = _HideFromEveryone({("skill", hidden)})
+    register_hub_access_policy(policy)
+    try:
+        async with _client() as client:
+            # The streamed update plans the staged package before it starts: refused there, as JSON.
+            for path in ("update", "update/stream", "install", "install/stream"):
+                response = await client.post(f"/hub/plugins/component/{SUITE}/{path}", json={})
+                if response.headers.get("content-type", "").startswith("text/event-stream"):
+                    events = _events(response.text)
+                    assert events[-1]["event"] == "error", (path, response.text)
+                    assert events[-1]["message"] == "场景引用的组件当前不可用，未安装。", (path, events[-1])
+                else:
+                    assert response.status_code == 409, (path, response.text)
+                    assert response.json()["detail"]["code"] == "scene_component_unavailable"
+                assert hidden not in response.text, path
+            assert local.get_record("skill", hidden) is None
+            assert local.get_record("component", SUITE) == before
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm37_a_release_that_moves_after_its_checks_is_not_recorded_under_it(scene_root, secrets):
+    """#7: the checks passed for the planned version; the release moves before its files are copied:
+    the install stops (nothing changes) instead of recording the files under the other version."""
+    from flocks.hub import installer, local
+    from flocks.hub.update_protection import UpdateConfirmationRequired
+
+    _write_root(scene_root, declaration=None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    _bump(scene_root, "component", SUITE, "1.1.0")
+    checked: list[str] = []
+
+    async def check_then_move(manifest, _src):
+        checked.append(manifest.version)
+        _bump(scene_root, "component", SUITE, "1.2.0")
+
+    with pytest.raises((RuntimeError, UpdateConfirmationRequired)):
+        await installer.update_plugin("component", SUITE, before_files=check_then_move)
+    assert checked == ["1.1.0"]
+    assert local.get_record("component", SUITE).version == "1.0.0"
+
+    # Moved after the last plan too: the copy itself refuses a release other than the planned one.
+    plan = installer.build_plan("component", SUITE)
+    _bump(scene_root, "component", SUITE, "1.3.0")
+    with pytest.raises(RuntimeError, match="Official package changed during update"):
+        await installer._install_plugin("component", SUITE, protection_plan=plan)
+    assert local.get_record("component", SUITE).version == "1.0.0"
+
+
+
+class _PublishedDuringRead:
+    """A policy whose hidden set grows while a route is reading: another user's private plugin
+    published right then (owned before it is listed, as the edition's local scenes do)."""
+
+    def __init__(self):
+        self.hidden: set[tuple[str, str]] = set()
+
+    async def hidden_plugins(self, user):
+        return set(self.hidden)
+
+
+async def test_sm39_routes_read_first_and_ask_who_may_see_after(scene_root, monkeypatch):
+    """登记表与目录同快照: what a route answers with is read before it asks what is hidden, so a
+    plugin published between the two is hidden by the time the route asks."""
+    from flocks.server.routes import hub as hub_routes
+
+    policy = _PublishedDuringRead()
+    register_hub_access_policy(policy)
+    fresh = "fresh-private"
+
+    def publish() -> None:
+        if ("skill", fresh) not in policy.hidden:
+            policy.hidden.add(("skill", fresh))
+            _add_skill(scene_root, fresh)
+
+    original_list = hub_routes.list_catalog
+
+    def listing_while_publishing(*args, **kwargs):
+        publish()
+        return original_list(*args, **kwargs)
+
+    monkeypatch.setattr(hub_routes, "list_catalog", listing_while_publishing)
+    try:
+        async with _client(MEMBER) as client:
+            listed = await client.get("/hub/catalog")
+            assert listed.status_code == 200 and fresh not in listed.text
+            policy.hidden.clear()
+            paged = await client.get("/hub/catalog", params={"limit": 50})
+            assert paged.status_code == 200 and fresh not in paged.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm39_a_file_read_while_its_plugin_is_published_is_not_handed_out(scene_root, monkeypatch):
+    from flocks.server.routes import hub as hub_routes
+
+    policy = _PublishedDuringRead()
+    register_hub_access_policy(policy)
+    fresh = "fresh-private"
+    _add_skill(scene_root, fresh)
+    original_read = hub_routes.read_file_content
+
+    def reading_while_publishing(plugin_type, plugin_id, path):
+        # Its owner made it private (published a private version) while this read ran.
+        policy.hidden.add(("skill", fresh))
+        return original_read(plugin_type, plugin_id, path)
+
+    monkeypatch.setattr(hub_routes, "read_file_content", reading_while_publishing)
+    try:
+        async with _client(MEMBER) as client:
+            content = await client.get(f"/hub/plugins/skill/{fresh}/files/content", params={"path": "SKILL.md"})
+            assert content.status_code == 404 and "someone else" not in content.text, content.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm39_a_plan_is_checked_after_it_is_made(scene_root, tmp_path, monkeypatch):
+    from flocks.server.routes import hub as hub_routes
+
+    hidden = "someone-elses-skill"
+    _write_root(scene_root, declaration=None)
+    _add_skill(scene_root, hidden)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    _stage_with_extra_part(monkeypatch, scene_root, tmp_path, ("skill", hidden))
+    policy = _PublishedDuringRead()
+    register_hub_access_policy(policy)
+    original_preview = hub_routes.preview_plan
+
+    async def planning_while_publishing(*args, **kwargs):
+        plan = await original_preview(*args, **kwargs)
+        # The part it would install became another user's private one while the plan was made.
+        policy.hidden.add(("skill", hidden))
+        return plan
+
+    monkeypatch.setattr(hub_routes, "preview_plan", planning_while_publishing)
+    try:
+        async with _client() as client:
+            preview = await client.post(f"/hub/plugins/component/{SUITE}/update/preview", json={})
+            assert preview.status_code == 409 and preview.json()["detail"]["code"] == "scene_component_unavailable"
+            assert hidden not in preview.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm32_a_later_child_failing_leaves_the_restored_child_in_place(scene_root, secrets, monkeypatch):
+    """BUG-005 (round 4): the suite updates skill A, then its new required skill B fails to go in:
+    A comes back once -- its old files stay in place (a second, outer rollback does not take them
+    out again) and its record is the old one."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    skill_before = local.get_record("skill", SKILL)
+    installed_skill = Path(skill_before.installPath) / "SKILL.md"
+    old_text = installed_skill.read_text(encoding="utf-8")
+
+    second = "demo-skill-two"
+    _add_skill(scene_root, second)
+    _bump(scene_root, "skill", SKILL, "1.1.0", "---\nname: demo-skill\ndescription: newer\n---\n# newer release\n")
+    _bump(scene_root, "component", SUITE, "1.1.0")
+    suite_dir = scene_root / "plugins/components" / SUITE
+    components = [{"type": "skill", "id": SKILL}, {"type": "skill", "id": second}]
+    manifest = json.loads((suite_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["components"] = components
+    (suite_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    (suite_dir / "component.json").write_text(json.dumps({
+        "schemaVersion": "hub.component.v1", "id": SUITE, "components": components,
+    }), encoding="utf-8")
+    clear_catalog_caches()
+    original_copy = installer._copy_package
+
+    def failing_copy(src, dst, **kwargs):
+        if Path(dst).name == second:
+            raise PermissionError(13, "Permission denied", str(dst))
+        return original_copy(src, dst, **kwargs)
+
+    monkeypatch.setattr(installer, "_copy_package", failing_copy)
+    async with _client() as client:
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+    assert failed.status_code >= 400, failed.text
+    assert installed_skill.is_file(), "the restored skill was taken out again"
+    assert installed_skill.read_text(encoding="utf-8") == old_text
+    assert local.get_record("skill", SKILL) == skill_before
+    assert local.get_record("skill", second) is None
+    assert local.get_record("component", SUITE).version == "1.0.0"
+
+
+async def test_sm36_a_call_that_waited_decides_on_the_latest_reply(scene_root, secrets, monkeypatch):
+    """#5 (round 4): a save that read 「确认保存」 and then waited for the conversation's lock does not
+    save when the user said something else meanwhile: it decides on what is there once it holds the lock."""
+    import asyncio
+
+    import flocks.tool.scene as scene_tool
+
+    rex = await _rex(scene_root, monkeypatch)
+    rex.conversation.say("m1", "区域设成华北")
+    assert await rex.pending(SUITE, {"region": "华北"}) is True
+    rex.conversation.say("m2", "确认保存")
+    async with scene_tool.session_lock(rex.ctx.session_id):
+        waiting = asyncio.create_task(rex.pending(SUITE, {"region": "华北"}))
+        await asyncio.sleep(0.05)
+        rex.conversation.say("m3", "等一下，先别保存")
+    assert await asyncio.wait_for(waiting, 5) is True
+    assert await rex.version() == 0
+
+
+async def test_sm37_the_staged_version_decides_whether_versions_change(scene_root, secrets, monkeypatch):
+    """#7 (round 4): the catalog could not say the latest version when the install opened; the
+    package staged is another version than the installed one: its declaration is checked."""
+    from flocks.hub import local
+    from flocks.server.routes import hub as hub_routes
+
+    _write_root(scene_root, declaration=_REGION_OWNER)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        values = {"region": "华北", "owner": "安全组"}
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": values})).status_code == 200
+    _write_root(scene_root, suite_version="1.1.0", declaration=_REGION_ONLY)
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("catalog unreadable right now")
+
+    monkeypatch.setattr(hub_routes, "load_manifest", unreadable)
+    async with _client() as client:
+        refused = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "scene_update_config_incompatible"
+    assert local.get_record("component", SUITE).version == "1.0.0"
+
+
+async def test_sm37_replacing_a_copy_of_unknown_version_is_committed_as_an_update(scene_root, secrets):
+    """#7/#8 (round 4): an install over a copy with no record was checked like an update; it is
+    committed like one too -- the values prepared for the new version join the configuration."""
+    from flocks.hub import local
+
+    _write_root(scene_root, declaration=_REGION_ONLY)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}})).status_code == 200
+        local.remove_installed_record("component", SUITE)
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "owner", "label": "负责人", "type": "string", "required": True},
+        ]})
+        prepared = await client.put(f"/hub/scene-suites/{SUITE}/config/prepared", json={"targetVersion": "1.1.0", "values": {"owner": "安全组"}})
+        assert prepared.status_code == 200, prepared.text
+        installed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert installed.status_code == 200, installed.text
+        config = (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()
+        assert config["values"] == {"region": "华北", "owner": "安全组"}, config
+
+
+async def test_sm37_the_declaration_kept_is_the_staged_packages(scene_root, secrets, tmp_path, monkeypatch):
+    """#7 (round 4): what the instance keeps as the installed version's declaration is what the
+    staged package declared (the one checked), not what the catalog says once the staging is gone."""
+    import shutil
+    from contextlib import asynccontextmanager
+
+    from flocks.hub import providers
+    from flocks.hub.models import HubPluginManifest
+    from flocks.hub.scenes import store as scene_store
+
+    _write_root(scene_root, declaration=None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    _bump(scene_root, "component", SUITE, "1.1.0")
+    staged_dir = tmp_path / "staged" / SUITE
+    shutil.copytree(scene_root / "plugins/components" / SUITE, staged_dir)
+    raw = json.loads((staged_dir / "manifest.json").read_text(encoding="utf-8"))
+    raw["scene"] = {**raw.get("scene", {}), "config": _REGION_ONLY}
+    (staged_dir / "manifest.json").write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    staged = HubPluginManifest.model_validate(raw)
+
+    @asynccontextmanager
+    async def operation(plugin_type, plugin_id):
+        token = providers._STAGE.set({("component", SUITE): (staged_dir, staged)})
+        try:
+            yield
+        finally:
+            providers._STAGE.reset(token)
+
+    monkeypatch.setattr(providers, "operation", operation)
+    async with _client() as client:
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert updated.status_code == 200, updated.text
+    instance = await scene_store.get_instance(SUITE)
+    assert instance.installedVersion == "1.1.0"
+    assert instance.installedDeclared is True
+    assert [field["key"] for field in instance.installedDeclaration["fields"]] == ["region"]
+
+
+async def test_sm35_a_session_reference_answers_by_the_same_gate(scene_root, secrets):
+    """#12 (round 4): referencing a scene from a session reads its instance strictly too: one stored
+    but unreadable is not taken for an old install's (refused 503)."""
+    from flocks.hub.scenes import store as scene_store
+    from flocks.storage.storage import Storage
+
+    _write_root(scene_root, declaration=None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        await Storage.set(scene_store._key("instance", SUITE), {"suiteId": SUITE, "enabled": "not-a-boolean", "configState": 7})
+        refused = await client.post(f"/hub/scene-suites/{SUITE}/sessions/ses_anything")
+        assert refused.status_code == 503, refused.text
+        assert refused.json()["detail"]["code"] == "scene_state_unknown"
+
+
+async def test_sm35_the_workspace_asked_for_is_the_one_checked(scene_root, monkeypatch):
+    """#12 (round 4): a page of a suite's second workspace is refused when that workspace is switched
+    off, not only when the suite's first one is."""
+    from flocks.hub.scenes import service as scene_service
+    from flocks.server.routes import webui as webui_routes
+
+    async def installed_suites():
+        from types import SimpleNamespace
+
+        return [SimpleNamespace(id=SUITE, installed=True, state="installed", workspaceId="first_ui")]
+
+    monkeypatch.setattr(scene_service, "_all_suites", installed_suites)
+    monkeypatch.setattr(scene_service, "_workspace_switched_off", lambda workspace_id: workspace_id == "second_ui")
+    closed = await webui_routes._closed_scene_workspaces({"first_ui", "second_ui"}, {"first_ui": SUITE, "second_ui": SUITE})
+    assert set(closed) == {"second_ui"} and closed["second_ui"][1] == "scene_disabled", closed
+
+
+async def test_sm35_a_scene_workspace_whose_owner_cannot_be_read_stays_closed(scene_root, monkeypatch):
+    """#12 (round 4): one suite's manifest cannot be read, so which workspaces it ships is unknown: a
+    scene workspace no readable suite owns is closed (503), not served without the scene gate."""
+    from types import SimpleNamespace
+
+    from flocks.hub import catalog
+    from flocks.server.routes import webui as webui_routes
+
+    class _Store:
+        def list_workspaces(self, enabled_only: bool = False):
+            return [SimpleNamespace(id="orphan_ui", placement="sceneWorkspace"), SimpleNamespace(id="bench_ui", placement="aiWorkbench")]
+
+    monkeypatch.setattr(webui_routes, "_store", _Store())
+    monkeypatch.setattr(catalog, "unreadable_suites", lambda: {"broken-suite"})
+    closed = await webui_routes._closed_scene_workspaces({"orphan_ui", "bench_ui"}, {})
+    assert set(closed) == {"orphan_ui"} and closed["orphan_ui"][0] == 503, closed
+    # Every suite readable: an unowned scene workspace is a leftover, as before.
+    monkeypatch.setattr(catalog, "unreadable_suites", lambda: set())
+    assert await webui_routes._closed_scene_workspaces({"orphan_ui"}, {}) == {}
+
+
+async def test_sm38_a_plan_sent_back_or_failed_names_no_hidden_part(scene_root, monkeypatch):
+    """#2 (round 4): the plan the installer sends back for confirmation (made just then) and the
+    message of a plan that failed name no part hidden from the user."""
+    from flocks.hub.update_protection import UpdateConfirmationRequired
+    from flocks.server.routes import hub as hub_routes
+
+    hidden = "someone-elses-skill"
+    _write_root(scene_root, declaration=None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    policy = _HideFromEveryone({("skill", hidden)})
+    register_hub_access_policy(policy)
+
+    async def confirm_first(*_args, **_kwargs):
+        raise UpdateConfirmationRequired({"type": "component", "id": SUITE, "token": "t", "requiresConfirmation": True,
+                                          "items": [{"type": "skill", "id": hidden, "name": hidden}]})
+
+    async def failing_plan(*_args, **_kwargs):
+        raise RuntimeError(f"skill {hidden} is delivered as a sealed package, and this installation has no package for it")
+
+    try:
+        monkeypatch.setattr(hub_routes, "update_plugin", confirm_first)
+        async with _client() as client:
+            sent_back = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+            assert sent_back.status_code == 409 and hidden not in sent_back.text, sent_back.text
+            assert sent_back.json()["detail"]["code"] == "scene_component_unavailable"
+            monkeypatch.setattr(hub_routes, "preview_plan", failing_plan)
+            failed = await client.post(f"/hub/plugins/component/{SUITE}/update/preview", json={})
+            assert failed.status_code == 422 and hidden not in failed.text, failed.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+def test_sm35_an_installed_suite_whose_manifest_is_unreadable_still_owns_its_workspace(scene_root, monkeypatch, tmp_path):
+    """#12 (round 4): when a suite's manifest cannot be read now, the copy installed here still tells
+    which workspaces it ships (component.json); only when neither can be read is its owner unknown."""
+    from types import SimpleNamespace
+
+    from flocks.hub import catalog
+
+    installed = tmp_path / "installed-suite"
+    installed.mkdir()
+    (installed / "component.json").write_text(json.dumps({"id": "sealed-suite", "components": [{"type": "webui", "id": "sealed_ui"}]}), encoding="utf-8")
+    entries = [SimpleNamespace(type="component", id="sealed-suite", installPath=str(installed)),
+               SimpleNamespace(type="component", id="announced-suite", installPath=None)]
+    monkeypatch.setattr(catalog, "_catalog_entries_snapshot", lambda: entries)
+
+    def unreadable(_kind, _plugin_id):
+        raise RuntimeError("the sealed source cannot be listed right now")
+
+    monkeypatch.setattr(catalog, "load_manifest", unreadable)
+    assert catalog.scene_suite_workspace_owners() == {"sealed_ui": "sealed-suite"}
+    assert catalog.unreadable_suites() == set()
+    (installed / "component.json").unlink()
+    assert catalog.unreadable_suites() == {"sealed-suite"}
+
+
+async def test_sm32_a_child_whose_original_was_not_kept_keeps_the_record_of_its_files(scene_root, tmp_path):
+    """BUG-005 (round 5): a child updated by the suite whose original files were not kept stays as it
+    is -- and so does its record (the record of the new files, not the old one over them)."""
+    from flocks.hub import installer, local
+
+    target = tmp_path / "skills" / "kept-skill"
+    target.mkdir(parents=True)
+    (target / "SKILL.md").write_text("new release\n", encoding="utf-8")
+    newer = local.make_record(plugin_type="skill", plugin_id="kept-skill", version="1.1.0",
+                              source="bundled:plugins/skills/kept-skill", install_path=target)
+    older = newer.model_copy(update={"version": "1.0.0"})
+    local.save_installed_record(newer)
+    plan = {"items": [{"type": "skill", "id": "kept-skill", "_roots": {"package": str(target)},
+                       "_retainedRoots": {"package": tmp_path / "retained" / "missing"},
+                       "_current": {"package/SKILL.md": "sha256:old"}}]}
+    updated = [("skill", "kept-skill", older)]
+    with pytest.raises(RuntimeError, match="not kept"):
+        await installer._restore_updated_refs(updated, plan, recovery_root=tmp_path / "recovery")
+    assert (target / "SKILL.md").read_text(encoding="utf-8") == "new release\n"
+    assert local.get_record("skill", "kept-skill").version == "1.1.0"
+    assert updated == []
+
+
+async def test_sm38_an_error_is_shown_only_once_it_is_known_to_name_nothing_hidden(scene_root, monkeypatch):
+    """#2 (round 5): when who may see what cannot be read, a suite operation's error says nothing of itself."""
+    from flocks.server.routes import hub as hub_routes
+
+    async def unreadable():
+        raise RuntimeError("access policy unavailable")
+
+    monkeypatch.setattr(hub_routes, "_hidden_for_current_user", unreadable)
+    shown = await hub_routes._redacted("component", SUITE, "skill someone-elses-skill failed to unseal")
+    assert shown == hub_routes._FAILED_UNSHOWN and "someone-elses-skill" not in shown
+
+
+async def test_sm37_a_copy_of_unknown_version_is_compared_by_its_own_declaration_file(scene_root, secrets):
+    """#7 (round 5): no record tells the installed version; the copy's own config.schema.json is its
+    declaration, not the catalog's newer manifest declaring inline."""
+    from flocks.hub import local
+    from flocks.hub.scenes import store as scene_store
+
+    _write_root(scene_root, declaration=_REGION_OWNER)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}})).status_code == 200
+        local.remove_installed_record("component", SUITE)
+        await scene_store.delete_instance(SUITE)
+        _write_root(scene_root, suite_version="1.1.0", declaration=_REGION_ONLY, inline=True)
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert check["ok"] is False and "owner" in check["incompatible"], check
+
+
+async def test_sm37_a_reinstall_with_another_declaration_is_checked_again(scene_root, secrets):
+    """#7 (rounds 5-6): the same version reinstalled brings a declaration with a new required field:
+    it is checked like an update before any file moves (refused while the field is missing), and a
+    declaration that cannot be read does not replace a copy in use."""
+    from flocks.hub import local
+
+    _write_root(scene_root, declaration=_REGION_ONLY)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}, "validate": True})
+        assert saved.status_code == 200 and (await _suite(client))["configState"] == "validated"
+        installed_at = local.get_record("component", SUITE).installedAt
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "owner", "label": "负责人", "type": "string", "required": True},
+        ]})
+        refused = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_update_config_required", refused.text
+        assert local.get_record("component", SUITE).installedAt == installed_at  # no file moved
+        assert (await _suite(client))["configState"] == "validated"
+        (scene_root / "plugins" / "components" / SUITE / "config.schema.json").write_text("{not json", encoding="utf-8")
+        clear_catalog_caches()
+        broken = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert broken.status_code == 409 and broken.json()["detail"]["code"] == "scene_declaration_invalid", broken.text
+        assert local.get_record("component", SUITE).installedAt == installed_at
+
+
+def test_definitions_refuse_a_skills_folder_they_cannot_read(tmp_path, monkeypatch):
+    """Strict listing: a folder of skills that cannot be read stops it (a partial list would let a
+    name through unchecked); the loader itself goes on without it."""
+    import os
+    from unittest.mock import patch
+
+    from flocks.skill.skill import Skill
+
+    root = tmp_path / "instance-root"
+    blocked = root / "plugins" / "skills" / "blocked"
+    blocked.mkdir(parents=True)
+    (blocked / "SKILL.md").write_text("---\nname: blocked\ndescription: test\n---\n# b\n", encoding="utf-8")
+    monkeypatch.setenv("FLOCKS_ROOT", str(root))
+    os.chmod(blocked, 0)
+    try:
+        with (
+            patch("os.path.expanduser", return_value=str(tmp_path / "home")),
+            patch("flocks.skill.skill.Instance.get_directory", return_value=str(tmp_path)),
+            patch("flocks.skill.skill.Instance.get_worktree", return_value=str(tmp_path)),
+        ):
+            Skill.clear_cache()
+            assert "blocked" not in {skill.name for skill in Skill._all_sync()}
+            with pytest.raises(OSError):
+                Skill.definitions()
+    finally:
+        os.chmod(blocked, 0o755)
+        Skill.clear_cache()
+
+
+def test_sm35_an_installed_workspace_keeps_its_suite_when_a_newer_version_ships_another(scene_root, monkeypatch, tmp_path):
+    """#12 (round 5): v1 installed ships workspace A; the catalog's v2 ships B instead: A, still
+    installed and running, keeps its suite (and so its scene gate)."""
+    from types import SimpleNamespace
+
+    from flocks.hub import catalog
+
+    installed = tmp_path / "installed-suite"
+    installed.mkdir()
+    (installed / "component.json").write_text(json.dumps({"id": "moving-suite", "components": [{"type": "webui", "id": "old_ui"}]}), encoding="utf-8")
+    monkeypatch.setattr(catalog, "_catalog_entries_snapshot", lambda: [SimpleNamespace(type="component", id="moving-suite", installPath=str(installed))])
+    monkeypatch.setattr(catalog, "load_manifest", lambda _kind, _plugin_id: SimpleNamespace(components=[SimpleNamespace(type="webui", id="new_ui")]))
+    assert catalog.scene_suite_workspace_owners() == {"old_ui": "moving-suite", "new_ui": "moving-suite"}
+
+
+# ── 1/2/3 (11-22): one generation of ownership, operation ids, the gate as of one moment ──
+
+
+class _WithdrawnDuringRead:
+    """A policy that tells its generation: another user's private plugin is withdrawn while a route
+    reads -- it leaves the listing first, its ownership is revoked after (as the edition's local
+    scenes do), and the generation moves with the revocation."""
+
+    def __init__(self, hidden: set[tuple[str, str]]):
+        self.hidden = set(hidden)
+        self.version = 0
+
+    async def hidden_plugins(self, user):
+        return set(self.hidden)
+
+    async def generation(self):
+        return self.version
+
+    def withdraw(self, root: Path, kind: str, plugin_id: str) -> None:
+        if (kind, plugin_id) in self.hidden:
+            _remove_plugin(root, plugin_id)
+            self.hidden.discard((kind, plugin_id))
+            self.version += 1
+
+
+def _remove_plugin(root: Path, plugin_id: str) -> None:
+    import shutil
+
+    index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    entry = next(item for item in index["plugins"] if item["id"] == plugin_id)
+    shutil.rmtree(root / Path(entry["manifestPath"]).parent)
+    index["plugins"] = [item for item in index["plugins"] if item["id"] != plugin_id]
+    (root / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    clear_catalog_caches()
+
+
+async def test_sm40_a_plugin_withdrawn_while_the_catalog_is_read_is_not_handed_out(scene_root, monkeypatch):
+    """#1 同一代: listed when the catalog was read, no longer owned when the route asked who may see
+    it -- the catalog is read again, and the withdrawn plugin is not answered."""
+    from flocks.server.routes import hub as hub_routes
+
+    gone = "withdrawn-private"
+    _add_skill(scene_root, gone)
+    policy = _WithdrawnDuringRead({("skill", gone)})
+    register_hub_access_policy(policy)
+    original_list = hub_routes.list_catalog
+    reads: list[int] = []
+
+    def listing_while_withdrawing(*args, **kwargs):
+        entries = original_list(*args, **kwargs)
+        reads.append(len(entries))
+        policy.withdraw(scene_root, "skill", gone)
+        return entries
+
+    monkeypatch.setattr(hub_routes, "list_catalog", listing_while_withdrawing)
+    try:
+        async with _client(MEMBER) as client:
+            listed = await client.get("/hub/catalog")
+            assert listed.status_code == 200 and gone not in listed.text, listed.text
+            assert len(reads) == 2
+            _add_skill(scene_root, gone)
+            policy.hidden.add(("skill", gone))
+            reads.clear()
+            paged = await client.get("/hub/catalog", params={"limit": 50})
+            assert paged.status_code == 200 and gone not in paged.text
+            assert len(reads) == 2
+            _add_skill(scene_root, gone)
+            policy.hidden.add(("skill", gone))
+            counts = await client.get("/hub/categories")
+            assert counts.status_code == 200
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm40_a_file_read_while_its_plugin_is_withdrawn_is_not_handed_out(scene_root, monkeypatch):
+    from flocks.server.routes import hub as hub_routes
+
+    gone = "withdrawn-private"
+    _add_skill(scene_root, gone)
+    policy = _WithdrawnDuringRead({("skill", gone)})
+    register_hub_access_policy(policy)
+    original_read = hub_routes.read_file_content
+
+    def reading_while_withdrawing(plugin_type, plugin_id, path):
+        content = original_read(plugin_type, plugin_id, path)
+        policy.withdraw(scene_root, "skill", gone)
+        return content
+
+    monkeypatch.setattr(hub_routes, "read_file_content", reading_while_withdrawing)
+    try:
+        async with _client(MEMBER) as client:
+            content = await client.get(f"/hub/plugins/skill/{gone}/files/content", params={"path": "SKILL.md"})
+            assert content.status_code == 404 and "someone else" not in content.text, content.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm40_a_catalog_whose_ownership_keeps_moving_answers_503(scene_root):
+    class _Moving(_WithdrawnDuringRead):
+        async def generation(self):
+            self.version += 1
+            return self.version
+
+    policy = _Moving(set())
+    register_hub_access_policy(policy)
+    try:
+        async with _client(MEMBER) as client:
+            moving = await client.get("/hub/catalog")
+            assert moving.status_code == 503 and moving.json()["detail"]["code"] == "hub_visibility_changing"
+            assert (await client.get("/hub/scene-suites")).status_code == 503
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm40_pages_listed_while_their_workspace_is_withdrawn_are_read_again(scene_root, monkeypatch):
+    from flocks.server.routes import webui as webui_routes
+
+    pages = _FakePages([_workspace("private_ui", "private-scene"), _workspace("open_ui")])
+    monkeypatch.setattr(webui_routes, "_store", pages)
+    policy = _WithdrawnDuringRead({("webui", "private_ui")})
+    original_list = pages.list_pages
+
+    def listing_while_withdrawing(enabled_only: bool = False):
+        listed = original_list(enabled_only)
+        if ("webui", "private_ui") in policy.hidden:
+            pages.workspaces = [item for item in pages.workspaces if item.id != "private_ui"]
+            policy.hidden.discard(("webui", "private_ui"))
+            policy.version += 1
+        return listed
+
+    monkeypatch.setattr(pages, "list_pages", listing_while_withdrawing)
+    register_hub_access_policy(policy)
+    token = set_current_auth_user(MEMBER)
+    try:
+        listed = await webui_routes.list_webui_pages(enabled_only=False)
+        assert [page.id for page in listed] == ["open_ui-home"]
+    finally:
+        reset_current_auth_user(token)
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm40_a_page_that_is_not_there_when_asked_is_not_served_later(scene_root, monkeypatch):
+    """A page installed after the gate looked would be served without its workspace looked at: one
+    that is not there when asked is refused at once (an import may still bring a new one)."""
+    from flocks.server.routes import webui as webui_routes
+
+    pages = _FakePages([_workspace("open_ui")])
+    monkeypatch.setattr(webui_routes, "_store", pages)
+    with pytest.raises(Exception) as missing:
+        await webui_routes._require_page_access("late_ui-home")
+    assert missing.value.status_code == 404
+    await webui_routes._require_page_access("late_ui-home", existing=False)
+    await webui_routes._require_page_access("open_ui-home")
+
+
+async def test_sm41_a_late_cleanup_leaves_the_next_install_its_instance(scene_root):
+    """#2 操作 ID: an install cancelled before it ran frees its suite first and cleans up later; the
+    install that claimed the suite meanwhile keeps the instance it wrote, and its claim."""
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+
+    first = scene_service.claim_operation(SUITE)
+    await scene_service.begin_first_install(SUITE, first)
+    scene_service.release_operation(SUITE, first)
+    second = scene_service.claim_operation(SUITE)
+    await scene_service.begin_first_install(SUITE, second)
+    await scene_service.abandon_first_install(SUITE, first)
+    instance = await scene_store.get_instance(SUITE)
+    assert instance is not None and instance.pendingInstall == second
+    scene_service.release_operation(SUITE, first)
+    assert scene_service._RUNNING_OPERATIONS.get(SUITE) == second
+    await scene_service.abandon_first_install(SUITE, second)
+    assert await scene_store.get_instance(SUITE) is None
+    scene_service.release_operation(SUITE, second)
+    assert SUITE not in scene_service._RUNNING_OPERATIONS
+
+
+async def test_sm41_a_configuration_change_that_fails_is_recorded_failed(scene_root, secrets, monkeypatch):
+    """#2: work with a record of its own (no suite claimed) that fails ends its record failed, not
+    left running (which, by its id, would read as running for as long as the server runs)."""
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+
+    _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [{"key": "region", "label": "区域", "type": "string"}]})
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("storage down")
+
+        monkeypatch.setattr(scene_store, "update_config", broken)
+        with pytest.raises(RuntimeError):
+            await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "cn"}})
+        records = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]
+        configure = next(item for item in records if item["type"] == "configure")
+        assert configure["status"] == "failed" and "storage down" in configure["reason"]
+        assert not scene_service._RUNNING_RECORDS
+
+
+async def test_sm42_the_gate_reads_its_state_as_of_one_moment(scene_root, monkeypatch):
+    """#3: a check that failed while the gate was reading (after it read the instance) is not
+    answered with the earlier state: the gate reads again and refuses."""
+    from types import SimpleNamespace
+
+    from flocks.hub.scenes import clock
+    from flocks.hub.scenes import service as scene_service
+    from flocks.hub.scenes import store as scene_store
+    from flocks.hub.scenes.models import SceneInstance
+
+    await scene_store.update_instance(SUITE, lambda _current: SceneInstance(suiteId=SUITE, configState="validated"))
+    reads: list[int] = []
+
+    async def suites():
+        reads.append(1)
+        if len(reads) == 1:
+            await scene_store.update_instance(SUITE, lambda current: current.model_copy(update={"configState": "failed"}))
+        return [SimpleNamespace(id=SUITE, installed=True, state="installed", workspaceId=None)]
+
+    monkeypatch.setattr(scene_service, "_all_suites", suites)
+    block = await scene_service.runtime_block(SUITE)
+    assert block is not None and block[1] == "scene_not_configured", block
+    assert len(reads) == 2
+    # A change still under way is waited for a little, then answered 503 rather than guessed.
+    with clock.changing(SUITE):
+        assert (await scene_service.runtime_block(SUITE))[1] == "scene_state_changing"
+
+
+async def test_sm42_a_session_is_referenced_only_while_the_gate_still_allows_it(scene_root, secrets, monkeypatch):
+    """#3: what the gate allowed must still hold when the reference is written: switched off while
+    the session was looked up, the scene is not referenced."""
+    from types import SimpleNamespace
+
+    from flocks.hub.scenes import store as scene_store
+    from flocks.session.session import Session
+
+    _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": []})
+    written: list[dict] = []
+
+    async def looked_up(session_id):
+        await scene_store.update_instance(SUITE, lambda current: current.model_copy(update={"enabled": False}))
+        return SimpleNamespace(id=session_id, owner_user_id=ADMIN.id, project_id="p", metadata={})
+
+    async def update(project_id, session_id, **fields):
+        written.append(fields)
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()["ok"] is True
+        monkeypatch.setattr(Session, "get_by_id", looked_up)
+        monkeypatch.setattr(Session, "update", update)
+        refused = await client.post(f"/hub/scene-suites/{SUITE}/sessions/ses_switched_off")
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_disabled", refused.text
+        assert written == []
+
+
+async def test_sm42_a_page_gate_reads_owner_and_state_as_of_one_moment(scene_root, monkeypatch):
+    """#3: the page gate's owner lookup and its suite's state belong to one moment: content that
+    changed between them (the catalog told of new content) is read again."""
+    from flocks.hub.scenes import clock
+    from flocks.server.routes import webui as webui_routes
+
+    pages = _FakePages([_workspace("demo_ui", SUITE)])
+    monkeypatch.setattr(webui_routes, "_store", pages)
+
+    async def owners():
+        return {"demo_ui": SUITE}
+
+    answers = [{}, {"demo_ui": (409, "scene_disabled", "off")}]
+
+    async def closed(_workspace_ids, _owners):
+        answer = answers.pop(0)
+        if answers:
+            clock.changed()  # the catalog changed while this was read
+        return answer
+
+    monkeypatch.setattr(webui_routes, "_visible_owners", owners)
+    monkeypatch.setattr(webui_routes, "_closed_scene_workspaces", closed)
+    with pytest.raises(Exception) as refused:
+        await webui_routes._require_page_access("demo_ui-home")
+    assert refused.value.status_code == 409 and refused.value.detail["code"] == "scene_disabled"
+
+
+# ── round 6 (11-22) ──
+
+
+async def test_sm43_scene_files_read_while_the_scene_is_made_private_are_read_again(scene_root, monkeypatch):
+    """#2: the scene's own file tree and file content are read with who may see the scene as of one
+    state of ownership: made private by its owner while being read, the scene answers 404."""
+    from flocks.hub.scenes import service as scene_service
+
+    policy = _WithdrawnDuringRead(set())
+    original_tree, original_content = scene_service.file_tree, scene_service.file_content
+
+    def made_private() -> None:
+        if ("component", SUITE) not in policy.hidden:
+            policy.hidden.add(("component", SUITE))
+            policy.version += 1
+
+    def tree_while_published(suite_id, installed):
+        result = original_tree(suite_id, installed)
+        made_private()
+        return result
+
+    def content_while_published(suite_id, installed, rel_path):
+        result = original_content(suite_id, installed, rel_path)
+        made_private()
+        return result
+
+    monkeypatch.setattr(scene_service, "file_tree", tree_while_published)
+    monkeypatch.setattr(scene_service, "file_content", content_while_published)
+    register_hub_access_policy(policy)
+    try:
+        async with _client(MEMBER) as client:
+            tree = await client.get(f"/hub/scene-suites/{SUITE}/files")
+            assert tree.status_code == 404, tree.text
+            policy.hidden.clear()
+            content = await client.get(f"/hub/scene-suites/{SUITE}/files/content", params={"path": "README.md"})
+            assert content.status_code == 404, content.text
+    finally:
+        unregister_hub_access_policy(policy)
+
+
+async def test_sm43_the_rex_context_names_no_hidden_part(scene_root, secrets):
+    """#2: 立即使用's Rex context lists the scene's parts like the detail does, without those hidden
+    from the user (another user's private scene may hold that id)."""
+    _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": []})
+    policy = _HideFromEveryone({("skill", SKILL)})
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()["ok"] is True
+        shown = await client.post(f"/hub/scene-suites/{SUITE}/use")
+        assert shown.status_code == 200 and SKILL in shown.json()["context"], shown.text
+        register_hub_access_policy(policy)
+        try:
+            hidden = await client.post(f"/hub/scene-suites/{SUITE}/use")
+            assert hidden.status_code == 200 and SKILL not in hidden.json()["context"], hidden.text
+        finally:
+            unregister_hub_access_policy(policy)
+
+
+async def test_sm44_new_configuration_values_never_meet_the_old_check(scene_root, secrets, monkeypatch):
+    """#12: while new configuration values are written the scene counts as changing, and by the time
+    they are written its earlier check no longer counts."""
+    from flocks.hub.scenes import clock
+    from flocks.hub.scenes import store as scene_store
+
+    _write_root(scene_root, declaration=_REGION_ONLY)
+    seen: list[tuple[bool, str]] = []
+    original = scene_store.update_config
+
+    async def observed(suite_id, change):
+        instance = await scene_store.get_instance(suite_id)
+        seen.append((clock.mark(suite_id).busy, instance.configState if instance else "none"))
+        return await original(suite_id, change)
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}, "validate": True})).status_code == 200
+        monkeypatch.setattr(scene_store, "update_config", observed)
+        assert (await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华东"}})).status_code == 200
+    assert seen and all(busy and state == "pending" for busy, state in seen), seen
+
+
+async def test_sm44_a_cancelled_switch_write_stays_under_way_until_its_thread_ends(scene_root):
+    """#12: cancelling the wait for a workspace switch does not end the change while its thread may
+    still write: the clock says it is under way until the write has ended."""
+    import asyncio
+    import threading
+
+    from flocks.hub.scenes import clock
+    from flocks.hub.scenes import service as scene_service
+
+    release = threading.Event()
+    written: list[bool] = []
+
+    def slow_write():
+        release.wait(5)
+        written.append(True)
+
+    task = asyncio.create_task(scene_service._clocked_write(slow_write))
+    await asyncio.sleep(0.05)
+    assert clock.mark().busy
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert clock.mark().busy and not written
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert written and not clock.mark().busy
+
+
+def test_sm44_a_page_is_placed_by_one_lookup(scene_root, monkeypatch):
+    """#12: the page gate finds the page and its workspace in one lookup; without it, a page gone
+    between two lookups is not taken for a standalone page (no scene gate) but refused."""
+    from flocks.server.routes import webui as webui_routes
+
+    class _OneLookup:
+        def page_place(self, page_id):
+            return True, "demo_ui"
+
+    monkeypatch.setattr(webui_routes, "_store", _OneLookup())
+    assert webui_routes._page_place("demo_ui-home") == (True, "demo_ui")
+
+    class _Moving:
+        """The page's folder changes between lookups: gone first, then a scene page again."""
+
+        def __init__(self):
+            self.answers = [None, "demo_ui"]
+
+        def workspace_id_for_page(self, page_id):
+            return self.answers.pop(0)
+
+        def page_exists(self, page_id):
+            return True
+
+    monkeypatch.setattr(webui_routes, "_store", _Moving())
+    assert webui_routes._page_place("demo_ui-home") == (False, None)
+
+
+def test_sm44_an_installed_suite_without_its_manifest_or_copy_keeps_its_workspaces_closed(scene_root, monkeypatch, tmp_path):
+    """#12: a suite installed here whose manifest and component.json both cannot be read is owner
+    unknown by its install record (the scan drops its install path); one installed and gone from the
+    catalog altogether too."""
+    from types import SimpleNamespace
+
+    from flocks.hub import catalog, local
+
+    entries = [SimpleNamespace(type="component", id="sealed-suite", installPath=None)]
+    monkeypatch.setattr(catalog, "_catalog_entries_snapshot", lambda: entries)
+
+    def unreadable(_kind, _plugin_id):
+        raise RuntimeError("the sealed source cannot be listed right now")
+
+    monkeypatch.setattr(catalog, "load_manifest", unreadable)
+    assert "sealed-suite" not in catalog.unreadable_suites()
+    local.save_installed_record(local.make_record(
+        plugin_type="component", plugin_id="sealed-suite", version="1.0.0",
+        source="bundled:plugins/components/sealed-suite", install_path=tmp_path / "gone",
+    ))
+    assert "sealed-suite" in catalog.unreadable_suites()
+    local.save_installed_record(local.make_record(
+        plugin_type="component", plugin_id="unlisted-suite", version="1.0.0",
+        source="bundled:plugins/components/unlisted-suite", install_path=tmp_path / "gone2",
+    ))
+    assert "unlisted-suite" in catalog.unreadable_suites()
+
+
+def _webui_pair(tmp_path: Path, *, keep_access: bool) -> tuple[dict, Path, Path]:
+    package, access = tmp_path / "webui" / "pkg", tmp_path / "access" / "pkg"
+    for folder, text in ((package, "new page"), (access, "new contract")):
+        folder.mkdir(parents=True)
+        (folder / "content.txt").write_text(text, encoding="utf-8")
+    kept_package, kept_access = tmp_path / "kept" / "package", tmp_path / "kept" / "access"
+    kept_package.mkdir(parents=True)
+    (kept_package / "content.txt").write_text("old page", encoding="utf-8")
+    if keep_access:
+        kept_access.mkdir(parents=True)
+        (kept_access / "content.txt").write_text("old contract", encoding="utf-8")
+    plan = {"items": [{"type": "webui", "id": "pkg", "_roots": {"package": str(package), "access": str(access)},
+                       "_retainedRoots": {"package": kept_package, "access": kept_access},
+                       "_current": {"package/content.txt": "sha256:old", "access/content.txt": "sha256:old"}}]}
+    return plan, package, access
+
+
+async def test_sm45_a_webui_part_goes_back_whole_or_not_at_all(scene_root, tmp_path, monkeypatch):
+    """BUG-005 (round 6): a WebUI part's page package and access contract go back together: the
+    contract's original not kept, neither moves; the contract failing to go back, the package already
+    back takes the new version again."""
+    from flocks.hub import installer, local
+
+    newer = local.make_record(plugin_type="webui", plugin_id="pkg", version="1.1.0", source="bundled:plugins/webuis/pkg",
+                              install_path=tmp_path / "webui" / "pkg")
+    plan, package, access = _webui_pair(tmp_path / "a", keep_access=False)
+    local.save_installed_record(newer)
+    with pytest.raises(RuntimeError, match="not kept"):
+        await installer._restore_updated_refs([("webui", "pkg", newer.model_copy(update={"version": "1.0.0"}))], plan,
+                                              recovery_root=tmp_path / "a" / "recovery")
+    assert (package / "content.txt").read_text(encoding="utf-8") == "new page"
+    assert (access / "content.txt").read_text(encoding="utf-8") == "new contract"
+    assert local.get_record("webui", "pkg").version == "1.1.0"
+
+    plan, package, access = _webui_pair(tmp_path / "b", keep_access=True)
+    original = installer._rollback_replacement
+
+    def contract_stuck(dst, backup, *, recovery_root=None):
+        if dst == access:
+            raise RuntimeError("contract folder busy")
+        return original(dst, backup, recovery_root=recovery_root)
+
+    monkeypatch.setattr(installer, "_rollback_replacement", contract_stuck)
+    with pytest.raises(RuntimeError, match="contract folder busy"):
+        await installer._restore_updated_refs([("webui", "pkg", newer.model_copy(update={"version": "1.0.0"}))], plan,
+                                              recovery_root=tmp_path / "b" / "recovery")
+    assert (package / "content.txt").read_text(encoding="utf-8") == "new page"
+    assert (access / "content.txt").read_text(encoding="utf-8") == "new contract"
+    assert local.get_record("webui", "pkg").version == "1.1.0"
+
+
+def test_definitions_refuse_a_linked_skills_folder_they_cannot_read(tmp_path, monkeypatch):
+    """Strict listing (round 6): a linked folder of skills that cannot be read stops it too -- the
+    recursive glob goes into links, so the walk that checks readability does as well."""
+    import os
+    from unittest.mock import patch
+
+    from flocks.skill.skill import Skill
+
+    root = tmp_path / "instance-root"
+    skills = root / "plugins" / "skills"
+    skills.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere" / "linked"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "SKILL.md").write_text("---\nname: linked\ndescription: test\n---\n# l\n", encoding="utf-8")
+    os.symlink(elsewhere, skills / "linked")
+    monkeypatch.setenv("FLOCKS_ROOT", str(root))
+    os.chmod(elsewhere, 0)
+    try:
+        with (
+            patch("os.path.expanduser", return_value=str(tmp_path / "home")),
+            patch("flocks.skill.skill.Instance.get_directory", return_value=str(tmp_path)),
+            patch("flocks.skill.skill.Instance.get_worktree", return_value=str(tmp_path)),
+        ):
+            Skill.clear_cache()
+            with pytest.raises(OSError):
+                Skill.definitions()
+    finally:
+        os.chmod(elsewhere, 0o755)
+        Skill.clear_cache()
+
+
+async def test_sm45_a_restore_that_fails_still_takes_out_the_new_children(scene_root, secrets, monkeypatch):
+    """BUG-005 (commit check): when putting back an updated child fails, the failure is logged and the
+    children the suite installed new are still taken out again (the handler itself must not fail)."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    second, third = "demo-skill-two", "demo-skill-three"
+    _add_skill(scene_root, second)
+    _add_skill(scene_root, third)
+    _bump(scene_root, "skill", SKILL, "1.1.0", "---\nname: demo-skill\ndescription: newer\n---\n# newer release\n")
+    _bump(scene_root, "component", SUITE, "1.1.0")
+    suite_dir = scene_root / "plugins/components" / SUITE
+    components = [{"type": "skill", "id": SKILL}, {"type": "skill", "id": second}, {"type": "skill", "id": third}]
+    manifest = json.loads((suite_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["components"] = components
+    (suite_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    (suite_dir / "component.json").write_text(json.dumps({
+        "schemaVersion": "hub.component.v1", "id": SUITE, "components": components,
+    }), encoding="utf-8")
+    clear_catalog_caches()
+    original_copy = installer._copy_package
+
+    def failing_copy(src, dst, **kwargs):
+        if Path(dst).name == third:
+            raise PermissionError(13, "Permission denied", str(dst))
+        return original_copy(src, dst, **kwargs)
+
+    async def restore_fails(*_args, **_kwargs):
+        raise RuntimeError("Dependency restore incomplete; skill/demo-skill: the original package was not kept")
+
+    monkeypatch.setattr(installer, "_copy_package", failing_copy)
+    monkeypatch.setattr(installer, "_restore_updated_refs", restore_fails)
+    async with _client() as client:
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+    assert failed.status_code >= 400 and "NameError" not in failed.text, failed.text
+    assert local.get_record("skill", second) is None, "the child installed new was left in place"
+    assert local.get_record("skill", third) is None
