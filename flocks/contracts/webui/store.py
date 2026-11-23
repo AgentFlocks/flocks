@@ -546,6 +546,14 @@ class WebUIPagesStore:
     def _read_manifest(self, page_id: str) -> Optional[WebUIPageManifest]:
         return self._read_manifest_at(self.page_dir(page_id), page_id)
 
+    def read_page_manifest(self, page_id: str) -> tuple[Path, Optional[WebUIPageManifest]]:
+        """The page's directory and its manifest (None when missing or invalid), found once and read only.
+
+        Unlike get_page this creates nothing and does not list the page's files.
+        """
+        page_dir = self.page_dir(page_id)
+        return page_dir, self._read_manifest_at(page_dir, page_id)
+
     def _read_manifest_at(self, page_dir: Path, page_id: str) -> Optional[WebUIPageManifest]:
         path = page_dir / "manifest.json"
         if not path.is_file():
