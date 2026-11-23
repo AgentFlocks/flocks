@@ -66,6 +66,9 @@ class AuthBackend(Protocol):
     async def login(cls, username: str, password: str, *, persist: bool = True) -> Tuple["LocalUser", str]: ...
 
     @classmethod
+    async def verify_current_password(cls, user: AuthUser, *, current_password: str) -> None: ...
+
+    @classmethod
     async def change_password(
         cls,
         user: AuthUser,

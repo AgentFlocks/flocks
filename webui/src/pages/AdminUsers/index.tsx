@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { authApi } from '@/api/auth';
 import CopyButton from '@/components/common/CopyButton';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/components/common/Toast';
-import { useConfirm } from '@/components/common/ConfirmDialog';
+import PasswordInput from '@/components/common/PasswordInput';
 import { extractErrorMessage } from '@/utils/error';
 
 function formatDateTime(value: string | null | undefined, locale: string) {
@@ -23,7 +23,23 @@ export default function AdminUsersPage() {
   const { t, i18n } = useTranslation('auth');
   const { user, logout } = useAuth();
   const toast = useToast();
-  const confirm = useConfirm();
+  const [resetOpen, setResetOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState('');
+  const resetDialogRef = useRef<HTMLDialogElement>(null);
+  const resettingRef = useRef(false);
+
+  useEffect(() => {
+    if (resetOpen) resetDialogRef.current?.showModal();
+  }, [resetOpen]);
+
+  const closeResetDialog = () => {
+    if (resettingRef.current) return;
+    setResetOpen(false);
+    setCurrentPassword('');
+    setResetError('');
+  };
   const [credentialModal, setCredentialModal] = useState<{
     username: string;
     password: string;
@@ -42,15 +58,14 @@ export default function AdminUsersPage() {
   };
 
   const resetOwnPassword = async () => {
-    const confirmed = await confirm({
-      title: t('admin.resetConfirmTitle'),
-      description: t('admin.resetConfirmDescription'),
-      confirmText: t('admin.resetConfirmButton'),
-      variant: 'warning',
-    });
-    if (!confirmed) return;
+    if (!currentPassword || resettingRef.current) return;
+    resettingRef.current = true;
+    setResetting(true);
+    setResetError('');
     try {
-      const result = await authApi.resetPassword();
+      const result = await authApi.resetPassword(currentPassword);
+      setCurrentPassword('');
+      setResetOpen(false);
       if (result.temporary_password && user) {
         setCredentialModal({
           username: user.username,
@@ -65,10 +80,10 @@ export default function AdminUsersPage() {
         await logout();
       }
     } catch (err: any) {
-      toast.error(
-        t('admin.resetFailedToast'),
-        extractErrorMessage(err, t('admin.resetFailedToast')),
-      );
+      setResetError(extractErrorMessage(err, t('admin.resetFailedToast')));
+    } finally {
+      resettingRef.current = false;
+      setResetting(false);
     }
   };
 
@@ -105,7 +120,7 @@ export default function AdminUsersPage() {
                 <td className="px-4 py-3">
                   <button
                     type="button"
-                    onClick={() => void resetOwnPassword()}
+                    onClick={() => setResetOpen(true)}
                     className="text-blue-600 hover:underline"
                   >
                     {t('admin.resetAction')}
@@ -116,6 +131,40 @@ export default function AdminUsersPage() {
           </tbody>
         </table>
       </div>
+
+      {resetOpen && (
+        <dialog
+          ref={resetDialogRef}
+          aria-labelledby="reset-password-title"
+          aria-describedby="reset-password-description"
+          className="m-auto w-[calc(100%-2rem)] max-w-md rounded-2xl bg-white p-6 shadow-xl backdrop:bg-black/40"
+          onCancel={(event) => { event.preventDefault(); closeResetDialog(); }}
+        >
+          <form onSubmit={(event) => { event.preventDefault(); void resetOwnPassword(); }}>
+            <h3 id="reset-password-title" className="text-lg font-semibold text-gray-900">{t('admin.resetConfirmTitle')}</h3>
+            <p id="reset-password-description" className="mt-2 text-sm text-gray-500">{t('admin.resetConfirmDescription')}</p>
+            <label htmlFor="reset-current-password" className="mt-5 mb-2 block text-sm text-gray-700">{t('fields.currentPassword')}</label>
+            <PasswordInput
+              id="reset-current-password"
+              autoComplete="current-password"
+              autoFocus
+              required
+              maxLength={128}
+              value={currentPassword}
+              disabled={resetting}
+              placeholder={t('fields.currentPasswordPlaceholder')}
+              onChange={(event) => setCurrentPassword(event.target.value)}
+            />
+            {resetError && <p role="alert" className="mt-3 text-sm text-red-600">{resetError}</p>}
+            <div className="mt-5 flex justify-end gap-3">
+              <button type="button" disabled={resetting} onClick={closeResetDialog} className="rounded-lg bg-gray-100 px-4 py-2 text-sm disabled:opacity-50">{t('common:button.cancel')}</button>
+              <button type="submit" disabled={resetting || !currentPassword} className="rounded-lg bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-50">
+                {resetting ? t('actions.submitting') : t('admin.resetConfirmButton')}
+              </button>
+            </div>
+          </form>
+        </dialog>
+      )}
 
       {credentialModal && (
         <>
