@@ -638,7 +638,10 @@ describe('ModelPage configure provider dialog', () => {
     renderWithRouter(<ModelPage />);
     await user.click(await screen.findByTitle('Configure'));
     expect(await screen.findByTestId('entity-sheet')).toBeInTheDocument();
-    expect(mocks.revealCredentials).toHaveBeenCalledWith('openai');
+    expect(mocks.getCredentials).toHaveBeenCalledWith('openai');
+    expect(mocks.revealCredentials).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('API Key')).toHaveAttribute('type', 'password');
+    expect(screen.queryByTitle('form.show')).not.toBeInTheDocument();
   }
 
   async function openAddModelDialog(user: ReturnType<typeof userEvent.setup>) {
@@ -729,10 +732,10 @@ describe('ModelPage configure provider dialog', () => {
   });
 
   it('checks the gateway with unsaved SSL settings and saves only what changed', async () => {
-    mocks.revealCredentials.mockResolvedValue({
+    mocks.getCredentials.mockResolvedValue({
       data: {
         secret_id: 'openai_llm_key', // secret-guard: allow (test value)
-        api_key: 'sk-existing-secret-1234', // secret-guard: allow (test value)
+        api_key: undefined, // secret-guard: allow (test value)
         api_key_masked: 'sk-***1234', // secret-guard: allow (test value)
         base_url: 'https://gateway.internal/v1',
         has_credential: true,
@@ -748,13 +751,13 @@ describe('ModelPage configure provider dialog', () => {
     expect(screen.getByLabelText(/form\.tls\.caCert/)).toHaveValue('{env:CORP_CA}');
 
     await user.click(screen.getByRole('button', { name: 'compact.check' }));
-    expect(mocks.checkKey).toHaveBeenLastCalledWith('openai', { api_key: 'sk-existing-secret-1234', base_url: 'https://gateway.internal/v1' }); // secret-guard: allow (test value)
+    expect(mocks.checkKey).toHaveBeenLastCalledWith('openai', { api_key: undefined, base_url: 'https://gateway.internal/v1' }); // secret-guard: allow (test value)
 
     await user.click(verify);
     expect(screen.getByRole('note')).toHaveTextContent('form.tls.disabledWarning');
     await user.click(screen.getByRole('button', { name: 'compact.check' }));
     expect(mocks.checkKey).toHaveBeenLastCalledWith('openai', {
-      api_key: 'sk-existing-secret-1234', base_url: 'https://gateway.internal/v1', verify_ssl: false, // secret-guard: allow (test value)
+      api_key: undefined, base_url: 'https://gateway.internal/v1', verify_ssl: false, // secret-guard: allow (test value)
     });
 
     await user.click(screen.getByRole('button', { name: 'compact.save' }));
@@ -765,9 +768,9 @@ describe('ModelPage configure provider dialog', () => {
   });
 
   it('saves a pasted CA certificate', async () => {
-    mocks.revealCredentials.mockResolvedValue({
+    mocks.getCredentials.mockResolvedValue({
       data: {
-        secret_id: 'openai_llm_key', api_key: 'sk-existing-secret-1234', api_key_masked: 'sk-***1234', // secret-guard: allow (test value)
+        secret_id: 'openai_llm_key', api_key: undefined, api_key_masked: 'sk-***1234', // secret-guard: allow (test value)
         base_url: 'https://gateway.internal/v1', has_credential: true, verify_ssl: true, ca_cert: null, tls_configurable: true,
       },
     });
@@ -783,7 +786,7 @@ describe('ModelPage configure provider dialog', () => {
   it('saves without the key the dialog opened with, so a key rotated meanwhile is kept', async () => {
     const user = userEvent.setup(); await openConfigureDialog(user);
     await screen.findByRole('switch', { name: 'compact.enableModel gpt-4o' });
-    expect(screen.getByLabelText('API Key')).toHaveValue('sk-existing-secret-1234');
+    expect(screen.getByLabelText('API Key')).toHaveValue('');
     await user.click(screen.getByRole('button', { name: 'compact.save' }));
     await waitFor(() => expect(mocks.setCredentials).toHaveBeenCalledTimes(1));
     expect(mocks.setCredentials.mock.calls[0][1].api_key).toBeUndefined();
@@ -1100,7 +1103,7 @@ describe('ModelPage member access', () => {
 
   it('shows the backend reason when opening the provider configuration fails', async () => {
     const user = userEvent.setup();
-    mocks.getCredentials.mockResolvedValue({ data: null });
+    mocks.getCredentials.mockRejectedValue(httpError(403, '仅管理员可执行该操作'));
     renderWithRouter(<ModelPage />);
 
     await user.click(await screen.findByTitle('Configure'));

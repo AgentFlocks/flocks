@@ -273,7 +273,7 @@ def test_mcp_credential_and_threatbook_configuration_require_admin():
     assert [response.status_code for response in responses] == [403] * len(responses)
 
 
-def test_admin_reveal_returns_raw_llm_key_with_audit_and_no_store(
+def test_admin_llm_credentials_stay_masked_and_service_reveal_keeps_audit(
     monkeypatch: pytest.MonkeyPatch,
 ):
     from flocks.server.routes import provider as provider_routes
@@ -338,7 +338,9 @@ def test_admin_reveal_returns_raw_llm_key_with_audit_and_no_store(
     service_reveal_payload = service_reveal_response.json()
     assert llm_payload["api_key"] is None
     assert llm_payload["api_key_masked"]
-    assert reveal_payload["api_key"] == raw_llm_key
+    assert reveal_payload["api_key"] is None
+    assert reveal_payload["api_key_masked"] == "********"
+    assert raw_llm_key not in reveal_response.text
     assert reveal_response.headers["Cache-Control"] == "no-store"
     assert reveal_response.headers["Pragma"] == "no-cache"
     assert service_payload["api_key"] is None
@@ -349,13 +351,12 @@ def test_admin_reveal_returns_raw_llm_key_with_audit_and_no_store(
     assert service_reveal_response.headers["Cache-Control"] == "no-store"
     assert service_reveal_response.headers["Pragma"] == "no-cache"
     assert raw_llm_key not in llm_response.text
-    assert raw_llm_key in reveal_response.text
+    assert raw_llm_key not in reveal_response.text
     assert raw_service_key not in service_response.text
     assert raw_service_key in service_reveal_response.text
-    assert audit.await_count == 2
+    assert audit.await_count == 1
     audit_events = [call.args for call in audit.await_args_list]
     assert [event_type for event_type, _ in audit_events] == [
-        "provider.credentials_reveal",
         "provider.service_credentials_reveal",
     ]
     for _, audit_payload in audit_events:
