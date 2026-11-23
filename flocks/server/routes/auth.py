@@ -582,6 +582,23 @@ async def change_password(payload: ChangePasswordRequest, response: Response, re
     return {"success": True}
 
 
+async def require_current_password(request: Request, current_password: str) -> None:
+    """Reauthenticate the acting local account, sharing limits across reset routes."""
+    user = require_user(request)
+    ip = _request_ip(request)
+    retry_after = _login_rate_limiter.check(username=user.username, ip=ip)
+    if retry_after is not None:
+        _raise_login_rate_limited(retry_after)
+    try:
+        await AuthService.verify_current_password(user, current_password=current_password)
+    except ValueError as exc:
+        retry_after = _login_rate_limiter.record_failure(username=user.username, ip=ip)
+        if retry_after is not None:
+            _raise_login_rate_limited(retry_after)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    _login_rate_limiter.record_success(username=user.username, ip=ip)
+
+
 @router.post("/reset-password", response_model=ResetOwnPasswordResponse, summary="重置当前用户密码")
 async def reset_own_password(
     payload: ResetOwnPasswordRequest,
@@ -592,18 +609,7 @@ async def reset_own_password(
     import secrets
     from datetime import UTC, datetime, timedelta
 
-    ip = _request_ip(request)
-    retry_after = _login_rate_limiter.check(username=user.username, ip=ip)
-    if retry_after is not None:
-        _raise_login_rate_limited(retry_after)
-    try:
-        await AuthService.verify_current_password(user, current_password=payload.current_password)
-    except ValueError as exc:
-        retry_after = _login_rate_limiter.record_failure(username=user.username, ip=ip)
-        if retry_after is not None:
-            _raise_login_rate_limited(retry_after)
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    _login_rate_limiter.record_success(username=user.username, ip=ip)
+    await require_current_password(request, payload.current_password)
 
     new_password = secrets.token_urlsafe(10)
     expires_at = (datetime.now(UTC) + timedelta(hours=TEMP_PASSWORD_TTL_HOURS)).isoformat()
