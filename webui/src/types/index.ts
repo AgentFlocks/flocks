@@ -756,6 +756,26 @@ export interface ModelSettingV2 {
   enabled: boolean;
   credential_id?: string;
   default_parameters: Record<string, any>;
+  /** The reasoning-effort choice the model offers (GET only); null when it takes no effort level. */
+  reasoning_effort_options?: ReasoningEffortOptions | null;
+}
+
+/** Reasoning-effort levels (minimal … max) a model maps to its provider's values. */
+export interface ReasoningEffortOptions {
+  /** The levels the model supports, lowest first. */
+  levels: string[];
+  /** The model's own setting; null when it follows the global default. */
+  configured: string | null;
+  /** The level a model without its own setting uses (the global default, fitted to this model). */
+  default: string | null;
+  /** The level requests use now; null when the model's extra_body fixes it. */
+  effective: string | null;
+  /** Whether the level still changes requests with the reasoning switch off. */
+  applies_when_off?: boolean;
+  /** The model's own extra_body sets a reasoning_effort every request sends, whatever is chosen here. */
+  pinned_by_extra_body?: boolean;
+  /** That extra_body value (null when it is empty). */
+  extra_body_effort?: string | null;
 }
 
 // ==================== Provider Catalog Types ====================

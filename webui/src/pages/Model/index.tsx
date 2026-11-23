@@ -47,7 +47,7 @@ import type {
   ProviderCredentials, ModelDefinitionV2, UsageStats,
   CatalogProvider, CatalogCredentialField, ModelSettingV2,
   CustomModelCreate, ProviderCredentialInput, FallbackModelRef,
-  DiscoveredModel, ModelImportResult, ModelInventoryDraft, PriceConfigV2,
+  DiscoveredModel, ModelImportResult, ModelInventoryDraft, PriceConfigV2, ReasoningEffortOptions,
 } from '@/types';
 
 // ==================== Provider Auth Helpers ====================
@@ -2295,6 +2295,21 @@ function ToggleField({ label, checked, onChange, disabled, disabledHint }: {
   );
 }
 
+/** The reasoning-effort levels requests know (_REASONING_EFFORT_LEVELS). */
+const REASONING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** enable_thinking read the way requests read it (_coerce_optional_bool): booleans, numbers, on/off words. */
+function readReasoningSwitch(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const lowered = value.trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(lowered)) return true;
+    if (['0', 'false', 'no', 'off'].includes(lowered)) return false;
+  }
+  return undefined;
+}
+
 function getDefaultReasoningToggleValue(providerId: string, modelId: string): boolean {
   const lowered = modelId.toLowerCase();
 
@@ -2459,6 +2474,16 @@ function ModelDetailSheet({
   const saveFixedPricing = hasTieredPricing ? overrideTieredPricing : pricingEdited;
   const [enabled, setEnabled] = useState(true);
   const [defaultParameters, setDefaultParameters] = useState<Record<string, any>>({});
+  // 思考强度 (INC-A6754F06): '' follows the global default.
+  const [effortOptions, setEffortOptions] = useState<ReasoningEffortOptions | null>(null);
+  const [reasoningEffort, setReasoningEffort] = useState('');
+  // Only a choice made here is saved: an untouched sheet keeps whatever the configuration has.
+  const [effortTouched, setEffortTouched] = useState(false);
+  const [reasoningTouched, setReasoningTouched] = useState(false);
+  // Levels by name; anything else (a value written by hand in extra_body) exactly as it is.
+  const effortLabel = (level?: string | null) => (
+    !level ? '' : REASONING_LEVELS.includes(level) ? t(`reasoningLevels.${level}`) : level
+  );
   const [loading, setLoading] = useState(false);
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
@@ -2477,16 +2502,17 @@ function ModelDetailSheet({
     setLoadingSettings(true);
     setSettingsLoadError(null);
     try {
-      const r = await modelSettingsAPI.get(provider.id, model.id);
+      const r = await modelSettingsAPI.get(provider.id, model.id, { reasoning: true });
       setEnabled(r.data.enabled !== false);
       setDefaultParameters(r.data.default_parameters || {});
+      const options = r.data.reasoning_effort_options ?? null;
+      setEffortOptions(options);
+      setReasoningEffort(options?.configured ?? '');
+      setEffortTouched(false);
+      setReasoningTouched(false);
       if (modelSupportsReasoning) {
-        const configured = r.data.default_parameters?.enable_thinking;
-        setSupportsReasoning(
-          typeof configured === 'boolean'
-            ? configured
-            : getDefaultReasoningToggleValue(provider.id, model.id)
-        );
+        const configured = readReasoningSwitch(r.data.default_parameters?.enable_thinking);
+        setSupportsReasoning(configured ?? getDefaultReasoningToggleValue(provider.id, model.id));
       }
     } catch (settingsError) {
       setSettingsLoadError(extractErrorMessage(settingsError));
@@ -2496,6 +2522,23 @@ function ModelDetailSheet({
   }, [model.id, modelSupportsReasoning, provider.id]);
 
   useEffect(() => { void loadModelSettings(); }, [loadModelSettings]);
+
+  /**
+   * The parameters to save: the reasoning toggle, and the effort where the model offers a choice.
+   * None when neither was touched, so saving another field (the name) leaves the stored parameters
+   * as they are, even if another window changed them meanwhile.
+   */
+  const nextDefaultParameters = (): Record<string, any> | undefined => {
+    if (!reasoningTouched && !effortTouched) return undefined;
+    if (!modelSupportsReasoning && !effortOptions) return undefined;
+    const next: Record<string, any> = { ...defaultParameters };
+    if (modelSupportsReasoning) next.enable_thinking = supportsReasoning;
+    if (effortOptions && effortTouched) {
+      if (reasoningEffort) next.reasoning_effort = reasoningEffort;
+      else delete next.reasoning_effort;
+    }
+    return next;
+  };
 
   const handleSave = async () => {
     if (readOnly || loading || loadingSettings || settingsLoadError) return;
@@ -2527,12 +2570,7 @@ function ModelDetailSheet({
         }),
         modelSettingsAPI.update(provider.id, model.id, {
           enabled,
-          default_parameters: modelSupportsReasoning
-            ? {
-              ...defaultParameters,
-              enable_thinking: supportsReasoning,
-            }
-            : undefined,
+          default_parameters: nextDefaultParameters(),
         }),
       ]);
       toast.success(t('credentialsSaved'));
@@ -2648,12 +2686,54 @@ function ModelDetailSheet({
                 <ToggleField
                   label={t('form.reasoning')}
                   checked={supportsReasoning}
-                  onChange={setSupportsReasoning}
+                  onChange={(value) => { setSupportsReasoning(value); setReasoningTouched(true); }}
                   disabled={readOnly}
                   disabledHint={readOnlyHint}
                 />
               </div>
             </div>
+
+            {/* 思考强度：只给有多档可选的模型；推理关闭时不生效 */}
+            {effortOptions && (
+              <div>
+                {effortOptions.pinned_by_extra_body ? (
+                  <>
+                    <p className="block text-sm font-medium text-gray-700 mb-1">{t('form.reasoningEffort')}</p>
+                    <p className="text-sm text-amber-700">
+                      {effortOptions.extra_body_effort
+                        ? t('form.reasoningEffortPinned', { level: effortLabel(effortOptions.extra_body_effort) })
+                        : t('form.reasoningEffortPinnedEmpty')}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <label htmlFor="model-reasoning-effort" className="block text-sm font-medium text-gray-700 mb-1">{t('form.reasoningEffort')}</label>
+                    <select
+                      id="model-reasoning-effort"
+                      value={reasoningEffort}
+                      onChange={event => { setReasoningEffort(event.target.value); setEffortTouched(true); }}
+                      disabled={readOnly}
+                      className={fieldCls}
+                    >
+                      <option value="">{t('form.reasoningEffortDefault', { level: effortLabel(effortOptions.default) })}</option>
+                      {effortOptions.levels.map(level => (
+                        <option key={level} value={level}>{effortLabel(level)}</option>
+                      ))}
+                      {reasoningEffort && !effortOptions.levels.includes(reasoningEffort) && (
+                        <option value={reasoningEffort}>
+                          {t('form.reasoningEffortUnsupported', { level: effortLabel(reasoningEffort), effective: effortLabel(effortOptions.effective) })}
+                        </option>
+                      )}
+                    </select>
+                    <p className="mt-1 text-xs text-gray-500">
+                      {t(supportsReasoning
+                        ? 'form.reasoningEffortHint'
+                        : effortOptions.applies_when_off ? 'form.reasoningEffortOffStillApplies' : 'form.reasoningEffortOff')}
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
 
             {/* 价格 — 可编辑 */}
             <div>

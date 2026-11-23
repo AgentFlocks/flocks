@@ -247,7 +247,15 @@
       "caCertPlaceholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\n或服务器上的证书路径，例如 /etc/pki/ca-trust/source/anchors/corp-ca.pem",
       "caCertHint": "粘贴 PEM 格式的 CA 证书（可以多张），或者填服务器上证书文件的绝对路径。系统自带的根证书照常信任。",
       "disabledWarning": "已关闭证书校验：不再核对网关证书，同时兼容旧版 TLS（RSA 密钥交换、TLS 1.0/1.1 等）。只建议对内网里可信的网关这样设置。"
-    }
+    },
+    "reasoningEffort": "思考强度",
+    "reasoningEffortDefault": "跟随全局默认（{{level}}）",
+    "reasoningEffortUnsupported": "{{level}}（该模型不支持，实际使用{{effective}}）",
+    "reasoningEffortHint": "档位越高思考越充分，耗时和 Token 也越多。保存后对之后发出的请求生效。",
+    "reasoningEffortOff": "推理已关闭，思考强度不生效。",
+    "reasoningEffortOffStillApplies": "推理已关闭，但该模型仍会按这里的档位请求。",
+    "reasoningEffortPinned": "该模型的 extra_body 把 reasoning_effort 固定为{{level}}，请求都按它发，这里改不了。要改请编辑 flocks.json 里该模型的 extra_body。",
+    "reasoningEffortPinnedEmpty": "该模型的 extra_body 把 reasoning_effort 设成了空值，请求都按空值发，这里改不了。要改请编辑 flocks.json 里该模型的 extra_body。"
   },
   "wizard": {
     "providerSaved": "Provider 已保存",
@@ -463,5 +471,13 @@
       "tls_handshake_failed": "TLS 握手失败：网关的 TLS 版本或加密套件较旧，或者地址的 http/https 写错了。确认地址无误后，可以关闭「校验 SSL 证书」来兼容旧版 TLS。",
       "invalid_ca_cert": "CA 证书无法加载，请检查证书内容或路径。"
     }
+  },
+  "reasoningLevels": {
+    "minimal": "极低",
+    "low": "低",
+    "medium": "中",
+    "high": "高",
+    "xhigh": "超高",
+    "max": "最高"
   }
 }
