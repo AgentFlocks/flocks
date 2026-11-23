@@ -787,6 +787,7 @@ describe('ModelPage configure provider dialog', () => {
     const user = userEvent.setup(); await openConfigureDialog(user);
     await screen.findByRole('switch', { name: 'compact.enableModel gpt-4o' });
     expect(screen.getByLabelText('API Key')).toHaveValue('');
+    expect(screen.getByLabelText('API Key')).toHaveAttribute('placeholder', 'sk-***1234');
     await user.click(screen.getByRole('button', { name: 'compact.save' }));
     await waitFor(() => expect(mocks.setCredentials).toHaveBeenCalledTimes(1));
     expect(mocks.setCredentials.mock.calls[0][1].api_key).toBeUndefined();

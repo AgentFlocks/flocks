@@ -1942,7 +1942,11 @@ def _load_llm_provider_credentials(
     return ProviderCredentialResponse(
         secret_id=secret_id if api_key else None,
         api_key=None,
-        api_key_masked="********" if ui_api_key else None,
+        api_key_masked=(
+            f"{ui_api_key[:4]}****{ui_api_key[-4:]}"
+            if ui_api_key and len(ui_api_key) > 8
+            else "********" if ui_api_key else None
+        ),
         base_url=base_url,
         has_credential=bool(api_key),
         verify_ssl=resolve_verify_ssl(options),

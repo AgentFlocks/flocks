@@ -339,7 +339,7 @@ def test_admin_llm_credentials_stay_masked_and_service_reveal_keeps_audit(
     assert llm_payload["api_key"] is None
     assert llm_payload["api_key_masked"]
     assert reveal_payload["api_key"] is None
-    assert reveal_payload["api_key_masked"] == "********"
+    assert reveal_payload["api_key_masked"] == "sk-r****1234"
     assert raw_llm_key not in reveal_response.text
     assert reveal_response.headers["Cache-Control"] == "no-store"
     assert reveal_response.headers["Pragma"] == "no-cache"
