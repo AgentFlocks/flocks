@@ -179,6 +179,8 @@ PAGE_REQUESTS = [
     ("GET", f"/api/contracts/webui/pages/{PAGE}"),
     ("GET", f"/api/contracts/webui/pages/{PAGE}/api"),
     ("GET", f"/api/contracts/webui/pages/{PAGE}/api/stats"),
+    ("GET", f"/api/contracts/webui/pages/{PAGE}/server-code"),
+    ("POST", f"/api/contracts/webui/pages/{PAGE}/server-code/seen"),
 ]
 
 

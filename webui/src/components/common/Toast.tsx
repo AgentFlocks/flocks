@@ -5,12 +5,18 @@ import { useTranslation } from 'react-i18next';
 // Toast 类型
 export type ToastType = 'success' | 'error' | 'warning' | 'info';
 
+// 出现的位置：默认右上；不该挡住页面顶部操作区的提示放右下
+export type ToastPlacement = 'top-right' | 'bottom-right';
+
 export interface ToastMessage {
   id: string;
   type: ToastType;
   title: string;
   description?: string;
   duration?: number;
+  placement?: ToastPlacement;
+  // 点击穿透：卡片不拦截下面页面的点击和拖动，只有关闭按钮可点
+  passThrough?: boolean;
 }
 
 interface ToastContextType {
@@ -82,6 +88,7 @@ export function useToast() {
 }
 
 const silentToast = {
+  addToast() {},
   success() {},
   error() {},
   warning() {},
@@ -93,14 +100,16 @@ export function useOptionalToast() {
 }
 
 // Toast 配置
+// 深色主题的全局映射（styles/index.css）不含 text-red-800 / text-green-800，
+// 这里补上和映射同色的深色文字，否则深色背景上是暗红/暗绿字，看不清。
 const toastConfig: Record<ToastType, { icon: typeof CheckCircle; className: string }> = {
   success: {
     icon: CheckCircle,
-    className: 'bg-green-50 border-green-200 text-green-800',
+    className: 'bg-green-50 border-green-200 text-green-800 dark:text-green-300',
   },
   error: {
     icon: AlertCircle,
-    className: 'bg-red-50 border-red-200 text-red-800',
+    className: 'bg-red-50 border-red-200 text-red-800 dark:text-rose-300',
   },
   warning: {
     icon: AlertTriangle,
@@ -108,7 +117,7 @@ const toastConfig: Record<ToastType, { icon: typeof CheckCircle; className: stri
   },
   info: {
     icon: Info,
-    className: 'bg-red-50 border-red-200 text-red-800',
+    className: 'bg-red-50 border-red-200 text-red-800 dark:text-rose-300',
   },
 };
 
@@ -139,7 +148,7 @@ function Toast({ toast, onRemove }: { toast: ToastMessage; onRemove: () => void 
       </div>
       <button
         onClick={onRemove}
-        className="flex-shrink-0 p-1 rounded hover:bg-black/10 transition-colors"
+        className="pointer-events-auto flex-shrink-0 p-1 rounded hover:bg-black/10 transition-colors"
         aria-label={t('button.close')}
       >
         <X className="w-4 h-4" />
@@ -157,18 +166,27 @@ function ToastContainer({
   removeToast: (id: string) => void;
 }) {
   if (toasts.length === 0) return null;
+  const top = toasts.filter((toast) => toast.placement !== 'bottom-right');
+  const bottom = toasts.filter((toast) => toast.placement === 'bottom-right');
 
-  return (
-    <div className="fixed right-4 top-[4.25rem] z-[100] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 pointer-events-none" aria-live="polite">
-      {toasts.map((toast) => (
+  const stack = (items: ToastMessage[], position: string) => (
+    <div className={`fixed right-4 ${position} z-[100] flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 pointer-events-none`} aria-live="polite">
+      {items.map((toast) => (
         // The tints of bg-*-50 are translucent in dark mode (styles/index.css),
         // which suits inline panels; a toast floats over content, so give it
         // an opaque base there.
-        <div key={toast.id} className="pointer-events-auto rounded-lg dark:bg-zinc-900">
+        <div key={toast.id} className={`${toast.passThrough ? 'pointer-events-none' : 'pointer-events-auto'} rounded-lg dark:bg-zinc-900`}>
           <Toast toast={toast} onRemove={() => removeToast(toast.id)} />
         </div>
       ))}
     </div>
+  );
+
+  return (
+    <>
+      {top.length > 0 && stack(top, 'top-[4.25rem]')}
+      {bottom.length > 0 && stack(bottom, 'bottom-4')}
+    </>
   );
 }
 

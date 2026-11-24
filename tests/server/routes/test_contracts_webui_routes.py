@@ -537,3 +537,190 @@ async def test_import_rejects_archives_with_too_many_files(
 
     assert import_resp.status_code == 400
     assert "too many files" in import_resp.text
+
+
+# INC-B9A11FE3: the page host tells a user, once per version, that a page's server code changed.
+
+
+def _server_code_url(page_id: str) -> str:
+    return f"/api/contracts/webui/pages/{page_id}/server-code"
+
+
+@pytest.mark.asyncio
+async def test_page_server_code_version_follows_every_file_under_api(
+    client: AsyncClient,
+    webui_pages_env: WebUIPagesStore,
+):
+    from flocks.contracts.webui.api_code import api_code_digest
+
+    store = webui_pages_env
+    store.create_page(page_id="versioned", title="版本页")
+    no_api = await client.get(_server_code_url("versioned"))
+    assert no_api.status_code == 200, no_api.text
+    assert no_api.json() == {"pageId": "versioned", "codeSha256": None}
+
+    store.save_source_file(
+        "versioned", "api/routes.yaml",
+        "routes:\n  - method: GET\n    path: /ping\n    handler: handlers.ping\n",
+    )
+    store.save_source_file("versioned", "api/handlers.py", "def ping(ctx, request):\n    return {'ok': True}\n")
+    first = (await client.get(_server_code_url("versioned"))).json()["codeSha256"]
+    assert first == api_code_digest(store.routes_path("versioned").parent)
+    assert (await client.get(_server_code_url("Versioned"))).json() == {"pageId": "versioned", "codeSha256": first}
+
+    # Any file under api/ is server code: the same digest a policy over page code is asked about.
+    store.save_source_file("versioned", "api/helper.py", "X = 1\n")
+    second = (await client.get(_server_code_url("versioned"))).json()["codeSha256"]
+    assert second != first
+    assert second == api_code_digest(store.routes_path("versioned").parent)
+    # Front-end source is not server code.
+    store.save_source_file("versioned", "src/index.tsx", "export default function Page(){return <div>v2</div>;}")
+    assert (await client.get(_server_code_url("versioned"))).json()["codeSha256"] == second
+
+
+@pytest.mark.asyncio
+async def test_page_server_code_version_tells_missing_bad_and_unreadable_pages_apart(
+    client: AsyncClient,
+    webui_pages_env: WebUIPagesStore,
+    monkeypatch,
+):
+    missing = await client.get(_server_code_url("no-such-page"))
+    assert missing.status_code == 404
+    assert missing.json() == {"error": "HTTPException", "message": "page not found: no-such-page"}
+    bad = await client.get(_server_code_url("bad_id!"))
+    assert bad.status_code == 400
+    assert bad.json()["error"] == "HTTPException" and "invalid page id" in bad.json()["message"]
+
+    # A leftover directory without a manifest, or with one that does not parse, is no page,
+    # as for the detail route; nothing is recorded for it.
+    store = webui_pages_env
+    store.create_page(page_id="leftover", title="残留")
+    (store.page_dir("leftover") / "manifest.json").unlink()
+    store.create_page(page_id="broken", title="坏清单")
+    (store.page_dir("broken") / "manifest.json").write_text("{not json", encoding="utf-8")
+    for page_id in ("leftover", "broken"):
+        assert (await client.get(f"/api/contracts/webui/pages/{page_id}")).status_code == 404
+        assert (await client.get(_server_code_url(page_id))).status_code == 404
+        assert (await client.post(_server_code_url(page_id) + "/seen")).status_code == 404
+
+    # Files that cannot be read are not "no server code": nothing is answered for them.
+    store.create_page(page_id="unreadable", title="读不了")
+    store.save_source_file("unreadable", "api/routes.yaml", "routes: []\n")
+
+    def _denied(*_args, **_kwargs):
+        raise PermissionError("denied")
+
+    digest = webui_routes.api_code_digest
+    monkeypatch.setattr(webui_routes, "api_code_digest", _denied)
+    resp = await client.get(_server_code_url("unreadable"))
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {"error": "HTTPException", "message": "the page's server code could not be read"}
+    seen = await client.post(_server_code_url("unreadable") + "/seen")
+    assert seen.status_code == 503
+    monkeypatch.setattr(webui_routes, "api_code_digest", digest)
+    monkeypatch.setattr(webui_routes._store, "page_dir", _denied)  # a directory that cannot be listed
+    assert (await client.get(_server_code_url("unreadable"))).status_code == 503
+    assert "Traceback" not in resp.text
+
+
+async def _seen(client: AsyncClient, page_id: str) -> dict:
+    resp = await client.post(_server_code_url(page_id) + "/seen")
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+@pytest.mark.asyncio
+async def test_a_user_is_told_once_per_version_of_a_pages_server_code(
+    client: AsyncClient,
+    webui_pages_env: WebUIPagesStore,
+):
+    store = webui_pages_env
+    store.create_page(page_id="noticed", title="提示页")
+    store.save_source_file("noticed", "api/routes.yaml", "routes: []\n")
+    store.save_source_file("noticed", "api/handlers.py", "V = 1\n")
+
+    first = await _seen(client, "noticed")
+    assert first["updated"] is False, "a first visit only learns the version"
+    v1 = first["codeSha256"]
+    assert v1 and (await _seen(client, "noticed"))["updated"] is False
+
+    store.save_source_file("noticed", "api/handlers.py", "V = 2\n")
+    changed = await _seen(client, "noticed")
+    assert changed["updated"] is True and changed["codeSha256"] != v1
+    assert (await _seen(client, "noticed"))["updated"] is False, "told once per version"
+
+    store.save_source_file("noticed", "api/handlers.py", "V = 1\n")
+    rolled_back = await _seen(client, "noticed")
+    assert rolled_back["codeSha256"] == v1 and rolled_back["updated"] is False, "a version already met is not news"
+
+
+@pytest.mark.asyncio
+async def test_server_code_added_to_a_page_already_opened_is_news(
+    client: AsyncClient,
+    webui_pages_env: WebUIPagesStore,
+):
+    store = webui_pages_env
+    store.create_page(page_id="grows-api", title="后来加接口")
+    assert await _seen(client, "grows-api") == {"pageId": "grows-api", "codeSha256": None, "updated": False}
+
+    store.save_source_file("grows-api", "api/routes.yaml", "routes: []\n")
+    store.save_source_file("grows-api", "api/handlers.py", "V = 1\n")
+    added = await _seen(client, "grows-api")
+    assert added["codeSha256"] and added["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_server_code_seen_is_kept_per_user_and_told_once_to_tabs_opening_together(
+    webui_pages_env: WebUIPagesStore,
+):
+    import asyncio
+
+    record = webui_routes._record_server_code_seen
+    assert await record("usr-a", "shared", "a" * 64) is False
+    assert await record("usr-b", "shared", "a" * 64) is False, "another account has its own first visit"
+    assert await record("usr-a", "shared", "b" * 64) is True
+    # Four tabs of one account open on a new version at once: one of them is told.
+    told = await asyncio.gather(*(record("usr-b", "shared", "b" * 64) for _ in range(4)))
+    assert sorted(told) == [False, False, False, True]
+    # A rollback to a version met long ago is not news, however many came since.
+    for n in range(30):
+        assert await record("usr-c", "shared", f"{n:064x}") is (n > 0)
+    assert await record("usr-c", "shared", f"{0:064x}") is False
+
+
+@pytest.mark.asyncio
+async def test_an_api_directory_that_cannot_be_listed_is_unreadable_not_empty(
+    client: AsyncClient,
+    webui_pages_env: WebUIPagesStore,
+):
+    """Listing the files for the digest skips a directory it cannot open; the version query does not."""
+    import os
+    import sys
+
+    if sys.platform == "win32" or os.geteuid() == 0:
+        pytest.skip("directory permissions do not stop this user from listing")
+    store = webui_pages_env
+    store.create_page(page_id="locked-api", title="锁住的目录")
+    store.save_source_file("locked-api", "api/routes.yaml", "routes: []\n")
+    store.save_source_file("locked-api", "api/lib/helper.py", "X = 1\n")
+    api_dir = store.page_dir("locked-api") / "api"
+    locked = api_dir / "lib"
+    locked.chmod(0)
+    try:
+        assert (await client.get(_server_code_url("locked-api"))).status_code == 503
+        assert (await client.post(_server_code_url("locked-api") + "/seen")).status_code == 503
+    finally:
+        locked.chmod(0o755)
+    first = await _seen(client, "locked-api")
+    assert first["updated"] is False, "the unreadable answers recorded nothing: this is the first visit"
+
+    # Directories the digest does not cover (caches, hidden ones) may be unreadable: the version stands.
+    for name in ("__pycache__", ".cache"):
+        (api_dir / name).mkdir()
+        (api_dir / name).chmod(0)
+    try:
+        resp = await client.get(_server_code_url("locked-api"))
+        assert resp.status_code == 200 and resp.json()["codeSha256"] == first["codeSha256"]
+    finally:
+        for name in ("__pycache__", ".cache"):
+            (api_dir / name).chmod(0o755)
