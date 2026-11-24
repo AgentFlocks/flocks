@@ -20,6 +20,7 @@ from flocks.config.api_versioning import (
 )
 from flocks.hub import catalog as hub_catalog
 from flocks.hub import local as hub_local
+from flocks.plugin.shipped import is_shipped
 from flocks.tool.device.models import CustomDeviceTemplateCreate, DeviceTemplate
 from flocks.tool.registry import ToolRegistry, is_shipped_tool_path, normalize_tool_group
 from flocks.tool.schema.api_service_schema import _build_api_service_credential_schema
@@ -139,6 +140,11 @@ def _build_device_templates() -> list[DeviceTemplate]:
         )
 
     return sorted(by_key.values(), key=_sort_key)
+
+
+def is_shipped_device_template(template: DeviceTemplate) -> bool:
+    """Whether *template* is at the user level because a managed release put it there (``flocks.plugin.shipped``)."""
+    return is_shipped(get_user_plugins_root() / "tools" / TOOL_TYPE_DEVICE / template.plugin_id / "_provider.yaml")
 
 
 def create_custom_device_template(body: CustomDeviceTemplateCreate) -> DeviceTemplate:

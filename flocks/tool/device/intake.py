@@ -93,12 +93,12 @@ async def _forget_auto_instance_ignore(storage_key: str) -> None:
 
 
 def _user_device_template_storage_keys(*, refresh_templates: bool = False) -> set[str]:
-    from flocks.tool.device.plugin_index import list_device_templates
+    from flocks.tool.device.plugin_index import is_shipped_device_template, list_device_templates
 
     return {
         template.storage_key
         for template in list_device_templates(refresh=refresh_templates)
-        if template.source == "global" and template.installed
+        if template.source == "global" and template.installed and not is_shipped_device_template(template)
     }
 
 
@@ -120,7 +120,9 @@ async def ensure_user_device_instances(*, refresh_templates: bool = False) -> in
     concrete ``device_integrations`` rows, so a user-created local template
     would otherwise appear only in the right-side picker until the user manually
     added an instance. Auto-provision one editable instance per user-level
-    template when no instance for the same storage_key exists yet.
+    template when no instance for the same storage_key exists yet. A template
+    the installation ships gets none, also where a release has copied it to the
+    user level: an upgrade must not bring up devices nobody connected.
     """
     if refresh_templates:
         from flocks.tool.device.plugin_index import list_device_templates
