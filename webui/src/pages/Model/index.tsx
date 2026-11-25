@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Brain, Cog, TestTube, Trash2, Search,
-  Zap, Eye, EyeOff, Wrench, MessageSquare,
+  Zap, Eye, Wrench, MessageSquare,
   Link2, Link2Off, DollarSign, Cpu,
   Plus, ToggleLeft, ToggleRight,
   ChevronDown, Check, AlertCircle, Loader2,
@@ -47,7 +47,7 @@ import type {
   ProviderCredentials, ModelDefinitionV2, UsageStats,
   CatalogProvider, CatalogCredentialField, ModelSettingV2,
   CustomModelCreate, ProviderCredentialInput, FallbackModelRef,
-  DiscoveredModel, ModelImportResult, ModelInventoryDraft, PriceConfigV2,
+  DiscoveredModel, ModelImportResult, ModelInventoryDraft, PriceConfigV2, ReasoningEffortOptions,
 } from '@/types';
 
 // ==================== Provider Auth Helpers ====================
@@ -641,7 +641,7 @@ export default function ModelPage() {
                     await handleSelectProvider(provider);
                     if (selectedProviderRef.current?.id === provider.id) {
                       try {
-                        const res = await providerAPI.revealCredentials(provider.id);
+                        const res = await providerAPI.getCredentials(provider.id);
                         if (selectedProviderRef.current?.id === provider.id) {
                           setCredentials(res.data);
                           setShowConfigDialog(true);
@@ -1354,7 +1354,6 @@ function AddProviderDialog({ connectedIds, onClose, onAdded }: {
   // Shared form fields
   const [displayName, setDisplayName] = useState('');
   const [apiKey, setApiKey] = useState('');
-  const [showApiKey, setShowApiKey] = useState(false);
   const [baseUrl, setBaseUrl] = useState('');
   const [description, setDescription] = useState('');
   const [providerName, setProviderName] = useState('');
@@ -1747,7 +1746,8 @@ function AddProviderDialog({ connectedIds, onClose, onAdded }: {
                   </label>
                   <div className="relative">
                     <input
-                      type={showApiKey ? 'text' : 'password'}
+                      type="password"
+                      autoComplete="new-password"
                       value={apiKey}
                       onChange={e => setApiKey(e.target.value)}
                       className="w-full px-3 py-2 pr-10 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-slate-400 text-sm"
@@ -1757,14 +1757,6 @@ function AddProviderDialog({ connectedIds, onClose, onAdded }: {
                           : (credentialFields.find(f => f.name === 'api_key')?.placeholder || 'sk-...')
                       }
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowApiKey(!showApiKey)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600 rounded"
-                      title={showApiKey ? t('form.hide') : t('form.show')}
-                    >
-                      {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
                   </div>
                   {isThreatBookLLMProviderId(selectedCatalogId) && (
                     <a
@@ -2295,6 +2287,21 @@ function ToggleField({ label, checked, onChange, disabled, disabledHint }: {
   );
 }
 
+/** The reasoning-effort levels requests know (_REASONING_EFFORT_LEVELS). */
+const REASONING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** enable_thinking read the way requests read it (_coerce_optional_bool): booleans, numbers, on/off words. */
+function readReasoningSwitch(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  if (typeof value === 'string') {
+    const lowered = value.trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(lowered)) return true;
+    if (['0', 'false', 'no', 'off'].includes(lowered)) return false;
+  }
+  return undefined;
+}
+
 function getDefaultReasoningToggleValue(providerId: string, modelId: string): boolean {
   const lowered = modelId.toLowerCase();
 
@@ -2345,16 +2352,13 @@ function ConfigureProviderDialog({ provider, existingCredentials, loadingModels,
 }) {
   const { t } = useTranslation('model');
   const toast = useToast();
-  const [apiKey, setApiKey] = useState(existingCredentials?.api_key ?? '');
-  // The key shown when the dialog opened. Saving sends a key only when it differs:
-  // sending this one back would undo a rotation made elsewhere in the meantime.
-  const [openedApiKey] = useState(() => (existingCredentials?.api_key ?? '').trim());
+  // Saved keys never enter the form; an empty draft preserves the current key.
+  const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState(existingCredentials?.base_url ?? '');
   const tlsConfigurable = !!existingCredentials?.tls_configurable;
   const [savedTls] = useState(() => savedProviderTls(existingCredentials));
   const [tls, setTls] = useState<ProviderTlsValue>(savedTls);
   const [name, setName] = useState(provider.name);
-  const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [ready, setReady] = useState(true);
   const [inventory, setInventory] = useState<ModelInventoryDraft>({ models: [], deleted: [] });
@@ -2376,7 +2380,6 @@ function ConfigureProviderDialog({ provider, existingCredentials, loadingModels,
     try {
       await providerAPI.setCredentials(provider.id, {
         ...credentials,
-        api_key: credentials.api_key !== openedApiKey ? credentials.api_key : undefined,
         provider_name: custom ? name.trim() || undefined : undefined,
         skip_catalog_bootstrap: true,
       });
@@ -2393,7 +2396,7 @@ function ConfigureProviderDialog({ provider, existingCredentials, loadingModels,
     <div className="space-y-6">
       <div className="space-y-4">
         {custom && <label className="block space-y-1.5 text-sm font-medium text-gray-700">{t('configuration.providerName')}<input value={name} disabled={saving} onChange={e => setName(e.target.value)} className="w-full rounded-lg border border-gray-300 px-3 py-2.5 font-normal" /></label>}
-        <div><label className="mb-1.5 block text-sm font-medium text-gray-700" htmlFor="provider-api-key">API Key</label><div className="relative"><input id="provider-api-key" type={showKey ? 'text' : 'password'} value={apiKey} disabled={saving} onChange={e => setApiKey(e.target.value)} placeholder={existingCredentials?.has_credential ? t('form.apiKeyKeepExisting') : 'sk-...'} className="w-full rounded-lg border border-gray-300 px-3 py-2.5 pr-10 text-sm" /><button type="button" onClick={() => setShowKey(value => !value)} title={t(showKey ? 'form.hide' : 'form.show')} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400">{showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button></div></div>
+        <div><label className="mb-1.5 block text-sm font-medium text-gray-700" htmlFor="provider-api-key">API Key</label><div className="relative"><input id="provider-api-key" type="password" autoComplete="new-password" value={apiKey} disabled={saving} onChange={e => setApiKey(e.target.value)} placeholder={existingCredentials?.api_key_masked || (existingCredentials?.has_credential ? t('form.apiKeyKeepExisting') : 'sk-...')} className="w-full rounded-lg border border-gray-300 px-3 py-2.5 pr-10 text-sm" /></div>{existingCredentials?.has_credential && <p className="mt-1.5 text-xs text-gray-500">{t('form.apiKeyKeepExisting')}</p>}</div>
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
             <label htmlFor="provider-base-url" className="text-sm font-medium text-gray-700">{t('configuration.proxyUrl')}<span className="ml-1 font-normal text-gray-400">{custom || isAzureProviderId(provider.id) ? '*' : t('form.baseUrlOptional')}</span></label>
@@ -2459,6 +2462,16 @@ function ModelDetailSheet({
   const saveFixedPricing = hasTieredPricing ? overrideTieredPricing : pricingEdited;
   const [enabled, setEnabled] = useState(true);
   const [defaultParameters, setDefaultParameters] = useState<Record<string, any>>({});
+  // 思考强度 (INC-A6754F06): '' follows the global default.
+  const [effortOptions, setEffortOptions] = useState<ReasoningEffortOptions | null>(null);
+  const [reasoningEffort, setReasoningEffort] = useState('');
+  // Only a choice made here is saved: an untouched sheet keeps whatever the configuration has.
+  const [effortTouched, setEffortTouched] = useState(false);
+  const [reasoningTouched, setReasoningTouched] = useState(false);
+  // Levels by name; anything else (a value written by hand in extra_body) exactly as it is.
+  const effortLabel = (level?: string | null) => (
+    !level ? '' : REASONING_LEVELS.includes(level) ? t(`reasoningLevels.${level}`) : level
+  );
   const [loading, setLoading] = useState(false);
   const [loadingSettings, setLoadingSettings] = useState(true);
   const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
@@ -2477,16 +2490,17 @@ function ModelDetailSheet({
     setLoadingSettings(true);
     setSettingsLoadError(null);
     try {
-      const r = await modelSettingsAPI.get(provider.id, model.id);
+      const r = await modelSettingsAPI.get(provider.id, model.id, { reasoning: true });
       setEnabled(r.data.enabled !== false);
       setDefaultParameters(r.data.default_parameters || {});
+      const options = r.data.reasoning_effort_options ?? null;
+      setEffortOptions(options);
+      setReasoningEffort(options?.configured ?? '');
+      setEffortTouched(false);
+      setReasoningTouched(false);
       if (modelSupportsReasoning) {
-        const configured = r.data.default_parameters?.enable_thinking;
-        setSupportsReasoning(
-          typeof configured === 'boolean'
-            ? configured
-            : getDefaultReasoningToggleValue(provider.id, model.id)
-        );
+        const configured = readReasoningSwitch(r.data.default_parameters?.enable_thinking);
+        setSupportsReasoning(configured ?? getDefaultReasoningToggleValue(provider.id, model.id));
       }
     } catch (settingsError) {
       setSettingsLoadError(extractErrorMessage(settingsError));
@@ -2496,6 +2510,23 @@ function ModelDetailSheet({
   }, [model.id, modelSupportsReasoning, provider.id]);
 
   useEffect(() => { void loadModelSettings(); }, [loadModelSettings]);
+
+  /**
+   * The parameters to save: the reasoning toggle, and the effort where the model offers a choice.
+   * None when neither was touched, so saving another field (the name) leaves the stored parameters
+   * as they are, even if another window changed them meanwhile.
+   */
+  const nextDefaultParameters = (): Record<string, any> | undefined => {
+    if (!reasoningTouched && !effortTouched) return undefined;
+    if (!modelSupportsReasoning && !effortOptions) return undefined;
+    const next: Record<string, any> = { ...defaultParameters };
+    if (modelSupportsReasoning) next.enable_thinking = supportsReasoning;
+    if (effortOptions && effortTouched) {
+      if (reasoningEffort) next.reasoning_effort = reasoningEffort;
+      else delete next.reasoning_effort;
+    }
+    return next;
+  };
 
   const handleSave = async () => {
     if (readOnly || loading || loadingSettings || settingsLoadError) return;
@@ -2527,12 +2558,7 @@ function ModelDetailSheet({
         }),
         modelSettingsAPI.update(provider.id, model.id, {
           enabled,
-          default_parameters: modelSupportsReasoning
-            ? {
-              ...defaultParameters,
-              enable_thinking: supportsReasoning,
-            }
-            : undefined,
+          default_parameters: nextDefaultParameters(),
         }),
       ]);
       toast.success(t('credentialsSaved'));
@@ -2648,12 +2674,54 @@ function ModelDetailSheet({
                 <ToggleField
                   label={t('form.reasoning')}
                   checked={supportsReasoning}
-                  onChange={setSupportsReasoning}
+                  onChange={(value) => { setSupportsReasoning(value); setReasoningTouched(true); }}
                   disabled={readOnly}
                   disabledHint={readOnlyHint}
                 />
               </div>
             </div>
+
+            {/* 思考强度：只给有多档可选的模型；推理关闭时不生效 */}
+            {effortOptions && (
+              <div>
+                {effortOptions.pinned_by_extra_body ? (
+                  <>
+                    <p className="block text-sm font-medium text-gray-700 mb-1">{t('form.reasoningEffort')}</p>
+                    <p className="text-sm text-amber-700">
+                      {effortOptions.extra_body_effort
+                        ? t('form.reasoningEffortPinned', { level: effortLabel(effortOptions.extra_body_effort) })
+                        : t('form.reasoningEffortPinnedEmpty')}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <label htmlFor="model-reasoning-effort" className="block text-sm font-medium text-gray-700 mb-1">{t('form.reasoningEffort')}</label>
+                    <select
+                      id="model-reasoning-effort"
+                      value={reasoningEffort}
+                      onChange={event => { setReasoningEffort(event.target.value); setEffortTouched(true); }}
+                      disabled={readOnly}
+                      className={fieldCls}
+                    >
+                      <option value="">{t('form.reasoningEffortDefault', { level: effortLabel(effortOptions.default) })}</option>
+                      {effortOptions.levels.map(level => (
+                        <option key={level} value={level}>{effortLabel(level)}</option>
+                      ))}
+                      {reasoningEffort && !effortOptions.levels.includes(reasoningEffort) && (
+                        <option value={reasoningEffort}>
+                          {t('form.reasoningEffortUnsupported', { level: effortLabel(reasoningEffort), effective: effortLabel(effortOptions.effective) })}
+                        </option>
+                      )}
+                    </select>
+                    <p className="mt-1 text-xs text-gray-500">
+                      {t(supportsReasoning
+                        ? 'form.reasoningEffortHint'
+                        : effortOptions.applies_when_off ? 'form.reasoningEffortOffStillApplies' : 'form.reasoningEffortOff')}
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
 
             {/* 价格 — 可编辑 */}
             <div>

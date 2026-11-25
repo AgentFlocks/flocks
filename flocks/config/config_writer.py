@@ -560,6 +560,18 @@ class ConfigWriter:
         return data.get("model_settings", {})
 
     @classmethod
+    def get_global_default_parameters(cls) -> Dict[str, Any]:
+        """The parameters every model inherits (default_models.default_parameters)."""
+        data = cls._read_raw()
+        default_models = data.get("default_models")
+        parameters = (
+            default_models.get("default_parameters", {})
+            if isinstance(default_models, dict)
+            else {}
+        )
+        return dict(parameters) if isinstance(parameters, dict) else {}
+
+    @classmethod
     def get_effective_model_default_parameters(
         cls,
         provider_id: str,

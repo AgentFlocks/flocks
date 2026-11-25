@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, ConfigDict, field_validator
 from pydantic_core import PydanticCustomError
 import uuid
 
+from flocks.workflow import kept_triggers
 from flocks.workflow.models import Workflow, Node, Edge
 from flocks.workflow.service_port import resolve_service_port
 from flocks.workflow._async_runtime import register_primary_loop
@@ -513,7 +514,7 @@ def _write_workflow_to_fs(
     wf_dir.mkdir(parents=True, exist_ok=not create_only)
 
     # The local group authority is meta.json, never the execution definition.
-    workflow_json = dict(workflow_json)
+    saved_json, workflow_json = workflow_json, dict(kept_triggers.for_file(wf_dir, workflow_json))
     if isinstance(workflow_json.get("metadata"), dict):
         workflow_json["metadata"] = dict(workflow_json["metadata"])
         workflow_json["metadata"].pop("group", None)
@@ -527,7 +528,8 @@ def _write_workflow_to_fs(
     # Validate both candidates before either file is replaced.
     parse_definition(definition_text, "workflow.json")
     parse_definition(metadata_text, "meta.json")
-    write_definition(wf_dir / "workflow.json", definition_text, create_only=create_only)
+    with kept_triggers.saving(wf_dir, workflow_id, saved_json):
+        write_definition(wf_dir / "workflow.json", definition_text, create_only=create_only)
     write_definition(wf_dir / "meta.json", metadata_text, create_only=create_only)
 
     if markdown_content is None and edit_markdown_content is not None:
@@ -665,12 +667,13 @@ def _delete_workflow_from_fs(workflow_id: str) -> bool:
         # ``<root>/..`` would be the parent of the workflow root; never rmtree it.
         log.warning("workflow.fs.delete_rejected", {"id": workflow_id, "reason": "unsafe_workflow_id"})
         return False
-    for root, _source in _all_scan_dirs():
-        wf_dir = root / workflow_id
-        if wf_dir.is_dir():
-            shutil.rmtree(wf_dir)
-            log.info("workflow.fs.deleted", {"id": workflow_id, "dir": str(wf_dir)})
-            deleted = True
+    wf_dirs = [root / workflow_id for root, _source in _all_scan_dirs()]
+    with kept_triggers.removing(workflow_id, wf_dirs):
+        for wf_dir in wf_dirs:
+            if wf_dir.is_dir():
+                shutil.rmtree(wf_dir)
+                log.info("workflow.fs.deleted", {"id": workflow_id, "dir": str(wf_dir)})
+                deleted = True
     return deleted
 
 
@@ -1280,19 +1283,22 @@ def _disable_legacy_trigger_of_type(
 async def _sync_trigger_legacy_state(workflow_id: str, trigger: TriggerDefinition) -> Optional[Dict[str, Any]]:
     if trigger.type == "kafka":
         config = kafka_trigger_to_legacy_config(workflow_id, trigger)
-        await WorkflowStore.put_config(workflow_id, config, kind="workflow_kafka_config")
+        async with default_trigger_runtime.sync_lock(workflow_id):
+            await WorkflowStore.put_config(workflow_id, config, kind="workflow_kafka_config")
         from flocks.ingest.kafka.manager import default_manager as _kafka_default_manager
 
         return await _kafka_default_manager.restart_workflow(workflow_id)
     if trigger.type == "schedule":
         config = schedule_trigger_to_legacy_config(workflow_id, trigger)
-        await WorkflowStore.put_config(workflow_id, config, kind="workflow_poller_config")
+        async with default_trigger_runtime.sync_lock(workflow_id):
+            await WorkflowStore.put_config(workflow_id, config, kind="workflow_poller_config")
         from flocks.workflow.poller_manager import default_manager as _poller_default_manager
 
         return await _poller_default_manager.restart_workflow(workflow_id)
     if trigger.type == "syslog":
         config = syslog_trigger_to_legacy_config(workflow_id, trigger)
-        await WorkflowStore.put_config(workflow_id, config, kind="workflow_syslog_config")
+        async with default_trigger_runtime.sync_lock(workflow_id):
+            await WorkflowStore.put_config(workflow_id, config, kind="workflow_syslog_config")
         from flocks.ingest.syslog.manager import default_manager as _syslog_default_manager
 
         return await _syslog_default_manager.restart_workflow(workflow_id)
@@ -1344,6 +1350,10 @@ async def _persist_workflow_triggers(
     data = dict(workflow_data)
     data["workflowJson"] = updated_json
     data["updatedAt"] = int(time.time() * 1000)
+    refuse_managed_workflow_write(workflow_id)
+    wf_dir = _existing_workflow_dir(workflow_id)
+    if wf_dir is not None and kept_triggers.keep(wf_dir, workflow_id, updated_json["triggers"]):
+        return data
     is_global = data.get("source") == "global"
     _write_workflow_to_fs(
         workflow_id,

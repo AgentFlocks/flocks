@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import time
+import weakref
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from flocks.server.auth import require_admin, require_user
 from flocks.contracts.webui.builder import WebUIPageBuilder
+from flocks.contracts.webui.api_code import api_code_digest
 from flocks.contracts.webui.api_runtime import WebUIPageApiRuntime
 from flocks.contracts.webui.models import (
     WebUIPageBuildMeta,
@@ -607,6 +609,115 @@ async def list_webui_page_api_routes(page_id: str):
     page_id = _page_id_or_400(page_id)
     await _require_page_access(page_id)
     return await _api_runtime.list_routes(page_id)
+
+
+class _ServerCodeUnreadable(Exception):
+    """The page's server code could not be read: neither its version nor its absence is known."""
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _server_code_version(page_id: str) -> tuple[bool, Optional[str]]:
+    """Whether the page exists, and the digest of its server code as it is now (None: it has none).
+
+    A page exists as the detail route has it (its directory with a valid
+    manifest), found once and read only.  Finding it reads the pages'
+    directories and manifests: run this off the event loop.  Raises
+    _ServerCodeUnreadable when the files cannot be read.
+    """
+    try:
+        page_dir, manifest = _store.read_page_manifest(page_id)
+        if manifest is None:
+            return False, None
+        api_dir = page_dir / "api"
+        if not (api_dir / "routes.yaml").is_file():
+            return True, None
+        # The digest's file listing skips a directory it cannot list: walk what
+        # it covers once first, so an unreadable one fails instead of passing
+        # for empty.  Hidden directories and caches are not page code.
+        for _root, dirs, _files in os.walk(api_dir, onerror=_raise_walk_error):
+            dirs[:] = [name for name in dirs if not name.startswith(".") and name != "__pycache__"]
+        return True, api_code_digest(api_dir)
+    except (OSError, ValueError) as exc:
+        log.warning("webui_pages.server_code.unreadable", {"pageId": page_id, "error": str(exc)})
+        raise _ServerCodeUnreadable(str(exc)) from exc
+
+
+async def _server_code_version_or_error(page_id: str) -> Optional[str]:
+    try:
+        found, version = await asyncio.to_thread(_server_code_version, page_id)
+    except _ServerCodeUnreadable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="the page's server code could not be read",
+        ) from None
+    if not found:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"page not found: {page_id}")
+    return version
+
+
+@router.get("/contracts/webui/pages/{page_id}/server-code")
+async def get_webui_page_server_code_version(page_id: str):
+    """Which version of the page's server code (``api/``) is in place, named by its digest.
+
+    The digest is the one a policy over page code is asked about
+    (flocks.contracts.webui.api_code), so any change to a file under ``api/``
+    gives a new one.  ``codeSha256`` is null for a page without server code;
+    files that cannot be read answer 503 rather than passing for "none".
+    """
+    page_id = _page_id_or_400(page_id)
+    await _require_page_access(page_id)
+    return {"pageId": page_id, "codeSha256": await _server_code_version_or_error(page_id)}
+
+
+#: What a user met on a page without server code, so that code added later counts as a change.
+_NO_SERVER_CODE = "none"
+_server_code_seen_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+
+
+async def _record_server_code_seen(user_id: str, page_id: str, version: Optional[str]) -> bool:
+    """Remember that this user met this version of the page's server code.
+
+    True when it is news to them: server code (not its absence) in a version
+    they have not met, on a page they had opened before; the first visit only
+    learns the version.  Every version met is kept under a key of its own, so a
+    rollback to one, however long ago, is not news again.  Decided under a lock
+    and only once the records are written (one transaction), so two tabs of
+    this process opening at once are told once, and nothing is told that is not
+    remembered.
+    """
+    from flocks.storage.storage import Storage
+
+    page_key = f"webui_pages/server_code_seen/{user_id}/{page_id}"
+    version_key = f"{page_key}/{version or _NO_SERVER_CODE}"
+    lock = _server_code_seen_locks.get(page_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _server_code_seen_locks[page_key] = lock
+    async with lock:
+        if await Storage.get(version_key) is not None:
+            return False
+        first_visit = await Storage.get(page_key) is None
+        now = int(time.time() * 1000)
+        entries = [(version_key, {"metAt": now}, "json")]
+        if first_visit:
+            entries.append((page_key, {"firstVisitAt": now}, "json"))
+        await Storage.set_many(entries)
+    return not first_visit and version is not None
+
+
+@router.post("/contracts/webui/pages/{page_id}/server-code/seen")
+async def mark_webui_page_server_code_seen(page_id: str, request: Request):
+    """The caller opened the page: remember the version of its server code for them,
+    and say whether it changed since they last saw it (once per user, page and version)."""
+    user = require_user(request)
+    page_id = _page_id_or_400(page_id)
+    await _require_page_access(page_id)
+    version = await _server_code_version_or_error(page_id)
+    updated = await _record_server_code_seen(str(user.id), page_id, version)
+    return {"pageId": page_id, "codeSha256": version, "updated": updated}
 
 
 @router.post("/contracts/webui/pages/{page_id}/api/reload")
