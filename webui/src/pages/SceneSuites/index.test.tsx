@@ -66,14 +66,19 @@ vi.mock('@/components/common/Toast', async () => {
   };
 });
 vi.mock('@/components/common/ConfirmDialog', () => ({ useConfirm: () => confirm }));
-function ChatProbe({ welcomeContent }: { welcomeContent?: unknown }) {
+function ChatProbe({ welcomeContent, composerPrefill }: { welcomeContent?: unknown; composerPrefill?: { text: string } | null }) {
   // Each mount is a new conversation.
   useEffect(() => { chatMounts.push('mount'); }, []);
-  return <div data-testid="session-chat">{welcomeContent as never}</div>;
+  return (
+    <div data-testid="session-chat">
+      {welcomeContent as never}
+      <output data-testid="chat-prefill">{composerPrefill?.text}</output>
+    </div>
+  );
 }
 vi.mock('@/components/common/SessionChat', () => ({
   __esModule: true,
-  default: (props: { welcomeContent?: unknown }) => <ChatProbe {...props} />,
+  default: (props: { welcomeContent?: unknown; composerPrefill?: { text: string } | null }) => <ChatProbe {...props} />,
 }));
 vi.mock('@/components/common/useRexComposerControls', () => ({
   useRexComposerControls: () => ({ rexAgentName: 'rex', rexModelAuto: false, rexModel: null }),
@@ -316,6 +321,20 @@ describe('SceneSuitesPage', () => {
     await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('tab=workbench'));
     const chat = await screen.findByTestId('session-chat');
     expect(await within(chat).findByText('workbench.configure')).toBeInTheDocument();
+  });
+
+  it('offers the configuration guide once the scene\'s own fields are read', async () => {
+    let answer: (value: unknown) => void = () => {};
+    sceneSuitesAPI.config.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    renderPage('/scenes/suites?scene=vuln-exposure&tab=workbench&detail=overview');
+    const chat = await screen.findByTestId('session-chat');
+    expect(within(chat).queryByText('workbench.configure')).toBeNull();
+    answer({ data: {
+      suiteId: 'vuln-exposure', declared: true, values: {}, version: 0, missing: ['region'], problems: {}, versions: [], state: 'unconfigured',
+      fields: [{ key: 'region', label: '区域', type: 'string', required: true }],
+    } });
+    await userEvent.click(await within(chat).findByText('workbench.configure'));
+    await waitFor(() => expect(screen.getByTestId('chat-prefill').textContent).toContain('区域'));
   });
 
   it('updates from the versions tab with the update stream', async () => {

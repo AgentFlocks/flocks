@@ -8,7 +8,7 @@ import re
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from flocks.contracts.webui.models import (
     WebUIPageApiMeta,
@@ -119,6 +119,41 @@ def _replace_with_retry(src: Path, dst: Path, attempts: int = 4) -> None:
             if attempt == attempts - 1:
                 raise
             time.sleep(0.05 * (attempt + 1))
+
+
+class WebUIPageIdMismatch(ValueError):
+    """The folder named after a page holds a manifest of another id."""
+
+    def __init__(self, page_id: str, found: str) -> None:
+        super().__init__(f"id is {found!r}, not {page_id!r}")
+        self.found = found
+
+
+class WebUIPageFolderTaken(ValueError):
+    """A folder named after the page's id is not the page's: looked up by its id, that folder is found."""
+
+
+class WebUIWorkspacePackage(NamedTuple):
+    """A page package with a workspace, read the way the store lists it once it is in place."""
+
+    workspace: WebUIWorkspaceManifest
+    # The pages it lists, by id (a page is found by the id in its manifest, whatever its folder is called).
+    pages: dict[str, Path]
+    # Pages its workspace names that are there but cannot be listed, and why.
+    unreadable: dict[str, Exception]
+    # Pages its workspace names that are nowhere in it.
+    missing: list[str]
+
+    def shows(self, page_id: str) -> bool:
+        """Whether opening the workspace can land on that page: one its sections name, any when it has none."""
+        if not self.workspace.sections:
+            return page_id in self.pages
+        return page_id in self.pages and any(page_id in section.pageIds for section in self.workspace.sections)
+
+    @property
+    def opens(self) -> bool:
+        """Whether opening the workspace lands on a page."""
+        return any(self.shows(page_id) for page_id in self.pages)
 
 
 class WebUIPagesStore:
@@ -554,19 +589,23 @@ class WebUIPagesStore:
         return self._read_manifest_at(self.page_dir(page_id), page_id)
 
     def _read_manifest_at(self, page_dir: Path, page_id: str) -> Optional[WebUIPageManifest]:
-        path = page_dir / "manifest.json"
-        if not path.is_file():
+        if not (page_dir / "manifest.json").is_file():
             return None
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            manifest = WebUIPageManifest.model_validate(raw)
-            expected_route = webui_contract_page_route(page_id)
-            if manifest.id != page_id or manifest.route != expected_route:
-                return manifest.model_copy(update={"id": page_id, "route": expected_route})
-            return manifest
+            return self.parse_page_manifest(page_dir, page_id)
         except Exception as exc:
             log.warning("webui_pages.manifest.invalid", {"pageId": page_id, "error": str(exc)})
             return None
+
+    @staticmethod
+    def parse_page_manifest(page_dir: Path, page_id: str) -> WebUIPageManifest:
+        """The page's manifest as it is served; raises when there is none or it cannot be read."""
+        raw = json.loads((page_dir / "manifest.json").read_text(encoding="utf-8"))
+        manifest = WebUIPageManifest.model_validate(raw)
+        expected_route = webui_contract_page_route(page_id)
+        if manifest.id != page_id or manifest.route != expected_route:
+            return manifest.model_copy(update={"id": page_id, "route": expected_route})
+        return manifest
 
     def _write_manifest(self, page_id: str, manifest: WebUIPageManifest) -> None:
         self._write_manifest_at(self.writable_page_dir(page_id), manifest)
@@ -757,21 +796,23 @@ class WebUIPagesStore:
                 probe = probe.parent
         return None
 
+    def _iter_page_manifests(self, root: Path) -> list[Path]:
+        return [
+            manifest_path
+            for manifest_path in sorted(
+                root.rglob("manifest.json"),
+                key=lambda path: (len(path.relative_to(root).parts), str(path.relative_to(root))),
+            )
+            if manifest_path.parent != root and not self._is_hidden_relative(manifest_path.parent, root)
+        ]
+
     def _iter_page_dirs(self, root: Path) -> list[tuple[Path, str]]:
         page_dirs: list[tuple[Path, str]] = []
-        for manifest_path in sorted(
-            root.rglob("manifest.json"),
-            key=lambda path: (len(path.relative_to(root).parts), str(path.relative_to(root))),
-        ):
-            page_dir = manifest_path.parent
-            if page_dir == root:
-                continue
-            if self._is_hidden_relative(page_dir, root):
-                continue
+        for manifest_path in self._iter_page_manifests(root):
             page_id = self._manifest_page_id_at(manifest_path)
             if page_id is None:
                 continue
-            page_dirs.append((page_dir, page_id))
+            page_dirs.append((manifest_path.parent, page_id))
         return page_dirs
 
     def _manifest_page_id_at(self, manifest_path: Path) -> Optional[str]:
@@ -820,37 +861,100 @@ class WebUIPagesStore:
         if not path.is_file():
             return None
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            manifest = WebUIWorkspaceManifest.model_validate(raw)
-            workspace_id = self.validate_workspace_id(manifest.id)
-            default_page_id = self.validate_page_id(manifest.defaultPageId) if manifest.defaultPageId else None
-            sections = []
-            sections_changed = False
-            for section in manifest.sections:
-                section_id = self.validate_workspace_id(section.id)
-                page_ids = []
-                for page_id in section.pageIds:
-                    normalized_page_id = self.validate_page_id(page_id)
-                    if normalized_page_id not in page_ids:
-                        page_ids.append(normalized_page_id)
-                section_default_page_id = self.validate_page_id(section.defaultPageId) if section.defaultPageId else None
-                if section_default_page_id and section_default_page_id not in page_ids:
-                    page_ids.insert(0, section_default_page_id)
-                updated_section = section.model_copy(
-                    update={
-                        "id": section_id,
-                        "pageIds": page_ids,
-                        "defaultPageId": section_default_page_id,
-                    }
-                )
-                sections.append(updated_section)
-                sections_changed = sections_changed or updated_section != section
-            if manifest.id != workspace_id or manifest.defaultPageId != default_page_id or sections_changed:
-                return manifest.model_copy(update={"id": workspace_id, "defaultPageId": default_page_id, "sections": sections})
-            return manifest
+            return self.parse_workspace_manifest(workspace_dir)
         except Exception as exc:
             log.warning("webui_pages.workspace_manifest.invalid", {"path": str(path), "error": str(exc)})
             return None
+
+    @classmethod
+    def parse_workspace_manifest(cls, workspace_dir: Path) -> WebUIWorkspaceManifest:
+        """The workspace's manifest as it is listed; raises when there is none or it cannot be read."""
+        raw = json.loads((workspace_dir / WORKSPACE_MANIFEST_FILE).read_text(encoding="utf-8"))
+        manifest = WebUIWorkspaceManifest.model_validate(raw)
+        workspace_id = cls.validate_workspace_id(manifest.id)
+        default_page_id = cls.validate_page_id(manifest.defaultPageId) if manifest.defaultPageId else None
+        sections = []
+        sections_changed = False
+        for section in manifest.sections:
+            section_id = cls.validate_workspace_id(section.id)
+            page_ids = []
+            for page_id in section.pageIds:
+                normalized_page_id = cls.validate_page_id(page_id)
+                if normalized_page_id not in page_ids:
+                    page_ids.append(normalized_page_id)
+            section_default_page_id = cls.validate_page_id(section.defaultPageId) if section.defaultPageId else None
+            if section_default_page_id and section_default_page_id not in page_ids:
+                page_ids.insert(0, section_default_page_id)
+            updated_section = section.model_copy(
+                update={
+                    "id": section_id,
+                    "pageIds": page_ids,
+                    "defaultPageId": section_default_page_id,
+                }
+            )
+            sections.append(updated_section)
+            sections_changed = sections_changed or updated_section != section
+        if manifest.id != workspace_id or manifest.defaultPageId != default_page_id or sections_changed:
+            return manifest.model_copy(update={"id": workspace_id, "defaultPageId": default_page_id, "sections": sections})
+        return manifest
+
+    @classmethod
+    def read_workspace_package(cls, package: Path) -> WebUIWorkspacePackage:
+        """Read a page package with a workspace; raises when its workspace.json is absent or cannot be read."""
+        package = package.resolve()
+        workspace = cls.parse_workspace_manifest(package)
+        store = cls(root=package, project_root=None, legacy_root=None)
+        pages: dict[str, Path] = {}
+        broken: dict[str, Exception] = {}
+        # Folders of pages that are never found (no usable id), by the page they are named after.
+        strays: dict[str, Path] = {}
+        for manifest_path in store._iter_page_manifests(package):
+            page_id = store._manifest_page_id_at(manifest_path)
+            if page_id is None:
+                strays.setdefault(manifest_path.parent.name.lower().replace("_", "-"), manifest_path)
+            elif page_id not in pages:
+                try:
+                    cls.parse_page_manifest(manifest_path.parent, page_id)
+                    if store._find_page_dir_in_root(package, page_id) != manifest_path.parent:
+                        raise WebUIPageFolderTaken(f"another folder is named {page_id!r}")
+                except Exception as exc:
+                    broken.setdefault(page_id, exc)
+                else:
+                    pages[page_id] = manifest_path.parent
+        named = [page_id for section in workspace.sections for page_id in section.pageIds]
+        if workspace.defaultPageId:
+            named.append(workspace.defaultPageId)
+        unreadable: dict[str, Exception] = {}
+        missing: list[str] = []
+        for page_id in dict.fromkeys(named):
+            if page_id in pages:
+                continue
+            if page_id in broken:
+                unreadable[page_id] = broken[page_id]
+            elif page_id in strays:
+                unreadable[page_id] = cls._stray_page_problem(strays[page_id], page_id)
+            else:
+                missing.append(page_id)
+        return WebUIWorkspacePackage(workspace=workspace, pages=pages, unreadable=unreadable, missing=missing)
+
+    @staticmethod
+    def _stray_page_problem(manifest_path: Path, page_id: str) -> Exception:
+        """Why the page a folder is named after is not found by its id."""
+        try:
+            found = WebUIPageManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8"))).id
+        except Exception as exc:
+            return exc
+        return WebUIPageIdMismatch(page_id, found)
+
+    def workspace_dir(self, workspace_id: str) -> Optional[Path]:
+        """The folder of the workspace listed under that id, or None (reads only)."""
+        for root in self._read_roots:
+            if not root.is_dir():
+                continue
+            for workspace_dir, manifest in self._iter_workspace_dirs(root):
+                if manifest.id == workspace_id:
+                    return workspace_dir
+        return None
 
     def _page_dir_in_root(self, root: Path, page_id: str) -> Path:
         page_path = (root / page_id).resolve()

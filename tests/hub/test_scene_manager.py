@@ -32,6 +32,8 @@ Case list (编号 | 场景):
   SM22 立即使用 needs a complete install; a scene workspace opens once its configuration is checked
   SM23 Rex saves only proposed values, confirmed by the user's next message exactly, once
   SM30 switching a scene on checks it again: a check failed only for being off does not keep it closed
+  SM46 a suite whose WebUI workspace (or a page it lists) cannot be read is never reported installed:
+       a first install leaves nothing, an update keeps the installed version
 """
 
 from __future__ import annotations
@@ -2914,3 +2916,345 @@ async def test_sm45_a_restore_that_fails_still_takes_out_the_new_children(scene_
     assert failed.status_code >= 400 and "NameError" not in failed.text, failed.text
     assert local.get_record("skill", second) is None, "the child installed new was left in place"
     assert local.get_record("skill", third) is None
+
+
+WORKSPACE = "demo_ui"
+PAGE = "demo-home"
+_WORKSPACE_FILE = {"id": WORKSPACE, "version": "1.0.0", "title": "演示", "placement": "sceneWorkspace",
+                   "sections": [{"id": "main", "label": "演示", "pageIds": [PAGE]}]}
+_PAGE_FILE = {"id": PAGE, "title": "首页", "route": f"/contracts/webui/{PAGE}"}
+
+
+def _add_workspace(
+    root: Path, workspace: dict | None = _WORKSPACE_FILE, page: dict = _PAGE_FILE, *,
+    plugin_id: str = WORKSPACE, pages: dict[str, dict | str] | None = None, beside: tuple[str, ...] = (), optional: bool = False,
+) -> None:
+    """The test suite with a WebUI part: its workspace.json (None: none) and the manifest of its page
+    (*pages*: of each page folder instead).  *beside*: the WebUI parts the suite already has, before this one."""
+    webui = _manifest("webui", plugin_id, entrypoints=[])
+    folder = root / webui["source"]["path"]
+    for name, content in (pages if pages is not None else {PAGE: page}).items():
+        (folder / name / "src").mkdir(parents=True, exist_ok=True)
+        (folder / name / "manifest.json").write_text(
+            content if isinstance(content, str) else json.dumps(content, ensure_ascii=False), encoding="utf-8")
+        (folder / name / "src" / "index.tsx").write_text("export default () => null;\n", encoding="utf-8")
+    (folder / "manifest.json").write_text(json.dumps(webui, ensure_ascii=False), encoding="utf-8")
+    if workspace is not None:
+        (folder / "workspace.json").write_text(json.dumps(workspace, ensure_ascii=False), encoding="utf-8")
+    elif (folder / "workspace.json").exists():
+        (folder / "workspace.json").unlink()
+    index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+    if not any(entry["id"] == plugin_id for entry in index["plugins"]):
+        index["plugins"].append({
+            "id": plugin_id, "type": "webui", "name": plugin_id, "nameCn": webui["nameCn"], "version": webui["version"],
+            "category": webui["category"], "tags": webui["tags"], "useCases": webui["useCases"], "trust": "official",
+            "edition": "oss", "manifestPath": f"{webui['source']['path']}/manifest.json",
+        })
+        (root / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    suite_dir = root / "plugins/components" / SUITE
+    components = [{"type": "skill", "id": SKILL}, *({"type": "webui", "id": other} for other in beside),
+                  {"type": "webui", "id": plugin_id, **({"optional": True} if optional else {})}]
+    manifest = json.loads((suite_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["components"] = components
+    (suite_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    (suite_dir / "component.json").write_text(json.dumps({
+        "schemaVersion": "hub.component.v1", "id": SUITE, "components": components,
+    }), encoding="utf-8")
+    clear_catalog_caches()
+
+
+_NO_TITLE = {key: value for key, value in _WORKSPACE_FILE.items() if key != "title"}
+
+
+_SECOND_PAGE = {"id": "demo-second", "title": "第二页", "route": "/contracts/webui/demo-second"}
+_NO_PAGE_TITLE = {key: value for key, value in _PAGE_FILE.items() if key != "title"}
+
+
+@pytest.mark.parametrize(("workspace", "pages", "reason"), [
+    (None, {PAGE: _PAGE_FILE}, "has no workspace.json"),
+    (_NO_TITLE, {PAGE: _PAGE_FILE}, "title"),
+    ({**_WORKSPACE_FILE, "sections": [{"id": "main", "pageIds": [PAGE]}]}, {PAGE: _PAGE_FILE}, "label"),
+    ({**_WORKSPACE_FILE, "id": "other_ui"}, {PAGE: _PAGE_FILE}, "another id"),
+    (_WORKSPACE_FILE, {PAGE: {"id": PAGE, "title": "首页"}}, "route"),
+    # A page is found by the id in its manifest: its folder may be named otherwise (the SOC suite's are).
+    (_WORKSPACE_FILE, {"demo_home": _NO_PAGE_TITLE, "demo-second": _SECOND_PAGE}, f"{PAGE} has an invalid manifest.json: title"),
+    # Named only as the default page.
+    ({**_WORKSPACE_FILE, "defaultPageId": PAGE, "sections": [{"id": "main", "label": "演示", "pageIds": ["demo-second"]}]},
+     {PAGE: _NO_PAGE_TITLE, "demo-second": _SECOND_PAGE}, f"{PAGE} has an invalid manifest.json: title"),
+    # Its manifest holds an id no page can have, so it is not found.
+    (_WORKSPACE_FILE, {PAGE: {**_PAGE_FILE, "id": "demo_home"}, "demo-second": _SECOND_PAGE}, "id is 'demo_home'"),
+    # Not at the top of the package, and not even JSON.
+    (_WORKSPACE_FILE, {"group/demo_home": "{broken", "demo-second": _SECOND_PAGE}, f"{PAGE} has an invalid manifest.json"),
+    # Looked up by its id, the folder of that name is found, not the page.
+    (_WORKSPACE_FILE, {"first": _PAGE_FILE, PAGE: _SECOND_PAGE}, f"{PAGE} has an invalid manifest.json: another folder"),
+    # What the sections name is nowhere: opened, the workspace is empty.
+    ({**_WORKSPACE_FILE, "sections": [{"id": "main", "label": "演示", "pageIds": ["nowhere"]}]}, {PAGE: _PAGE_FILE}, "without a page to open"),
+], ids=["no-workspace", "no-title", "no-label", "another-id", "page-without-route", "folder-named-otherwise", "default-page-only",
+        "page-of-another-id", "nested-not-json", "folder-taken", "nothing-to-open"])
+async def test_sm46_a_suite_whose_workspace_cannot_be_listed_is_not_installed(
+    scene_root, secrets, monkeypatch, workspace, pages, reason,
+):
+    """BUG-006 (PRD 5.5, AC49): its WebUI resource invalid, the install is refused before anything
+    moves: no files, no records, no instance, no copy kept aside, the record says failed."""
+    from flocks.hub import installer, local
+    from flocks.hub.scenes import store as scene_store
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root, workspace, pages=pages)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        suite = await _suite(client)
+        records = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]
+    assert failed.status_code == 422 and reason in failed.text, failed.text
+    assert "backup preserved" not in failed.text, failed.text
+    assert suite["state"] == "available" and suite["workspaceRoute"] is None and suite["navPlacement"] is None
+    for kind, plugin_id in (("component", SUITE), ("webui", WORKSPACE), ("skill", SKILL)):
+        assert local.get_record(kind, plugin_id) is None, f"{kind}/{plugin_id} kept its record"
+        assert local.infer_local_install(kind, plugin_id) is None, f"{kind}/{plugin_id} kept its files"
+    assert await scene_store.get_instance(SUITE) is None
+    assert [(item["type"], item["status"]) for item in records] == [("install", "failed")]
+
+
+async def test_sm46_the_streamed_install_ends_with_the_error(scene_root, secrets, monkeypatch):
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root, None)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        stream = await client.post(f"/hub/plugins/component/{SUITE}/install/stream", json={})
+    events = [json.loads(line[6:]) for line in stream.text.splitlines() if line.startswith("data: ")]
+    assert events[-1]["event"] == "error" and "has no workspace.json" in events[-1]["message"]
+    assert [event["event"] for event in events] == ["start", "error"]
+    failed = [(item["type"], item["id"]) for item in events[0]["items"] if item["status"] == "failed"]
+    assert failed == [("webui", WORKSPACE)], "the reason is next to its part"
+    assert not any(event["event"] == "complete" for event in events)
+    assert local.get_record("component", SUITE) is None
+
+
+async def test_sm46_an_update_with_a_broken_workspace_keeps_the_installed_version(scene_root, secrets, monkeypatch):
+    """The entry in use stays as it is when the new version's cannot be listed."""
+    from flocks.contracts.webui.store import WebUIPagesStore
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        installed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert installed.status_code == 200, installed.text
+        assert (await _suite(client))["workspaceRoute"] == f"/contracts/webui/workspaces/{WORKSPACE}"
+        for broken, reason in ((_NO_TITLE, "title"), ({**_WORKSPACE_FILE, "id": "other_ui"}, "another id")):
+            _add_workspace(scene_root, {**broken, "version": "1.1.0"})
+            _bump(scene_root, "webui", WORKSPACE, "1.1.0")
+            _bump(scene_root, "component", SUITE, "1.1.0")
+            failed = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+            assert failed.status_code == 422 and reason in failed.text, failed.text
+            suite = await _suite(client)
+            assert suite["installedVersion"] == "1.0.0" and suite["state"] == "updateAvailable"
+            assert suite["workspaceRoute"] == f"/contracts/webui/workspaces/{WORKSPACE}"
+            assert local.get_record("webui", WORKSPACE).version == "1.0.0"
+            assert [item.version for item in WebUIPagesStore().list_workspaces() if item.id == WORKSPACE] == ["1.0.0"]
+
+
+def _break_workspace(copy: Path) -> None:
+    (copy / "workspace.json").write_text(json.dumps(_NO_TITLE, ensure_ascii=False), encoding="utf-8")
+
+
+def _break_page(copy: Path) -> None:
+    (copy / PAGE / "manifest.json").write_text(json.dumps(_NO_PAGE_TITLE, ensure_ascii=False), encoding="utf-8")
+
+
+def _drop_source(copy: Path) -> None:
+    (copy / PAGE / "src" / "index.tsx").unlink()
+    (copy / PAGE / "dist" / "page.js").unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(("spoil", "reason"), [
+    (_break_workspace, "title"), (_break_page, "title"), (_drop_source, "ships no source, and its bundle is missing"),
+], ids=["workspace", "page", "no-source-no-bundle"])
+@pytest.mark.parametrize("scope", ["global", "project"])
+async def test_sm46_a_kept_copy_that_does_not_open_fails_the_install_too(scene_root, secrets, monkeypatch, tmp_path, scope, spoil, reason):
+    """A workspace already there is kept as it is: broken, the suite is not installed around it (wherever
+    it is installed), and nothing the suite would bring is put in place."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    await installer.install_plugin("webui", WORKSPACE, scope=scope)
+    spoil(local.infer_local_install("webui", WORKSPACE))
+    async with _client() as client:
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={"scope": scope})
+    assert failed.status_code == 422 and reason in failed.text, failed.text
+    assert local.get_record("component", SUITE) is None
+    assert local.get_record("webui", WORKSPACE).installedBy != f"component:{SUITE}", "the kept copy is not the suite's"
+    assert local.get_record("skill", SKILL) is None and local.infer_local_install("skill", SKILL) is None
+    assert "backup preserved" not in failed.text, failed.text
+
+
+async def test_sm46_the_workspace_listed_is_the_one_installed(scene_root, secrets, monkeypatch, tmp_path):
+    """Another copy of the same id is what this server shows: the install did not give the suite its way in."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    elsewhere = tmp_path / "pages" / WORKSPACE
+    (elsewhere / PAGE / "src").mkdir(parents=True)
+    (elsewhere / "workspace.json").write_text(json.dumps(_WORKSPACE_FILE, ensure_ascii=False), encoding="utf-8")
+    (elsewhere / PAGE / "manifest.json").write_text(json.dumps(_PAGE_FILE, ensure_ascii=False), encoding="utf-8")
+    (elsewhere / PAGE / "src" / "index.tsx").write_text("export default () => null;\n", encoding="utf-8")
+    monkeypatch.setenv("FLOCKS_CONTRACTS_WEBUI_ROOT", str(tmp_path / "pages"))
+    async with _client() as client:
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+    assert failed.status_code == 422 and "not the one listed" in failed.text, failed.text
+    assert local.get_record("component", SUITE) is None and (elsewhere / "workspace.json").is_file()
+
+
+async def test_sm46_another_webui_part_that_cannot_be_read_is_refused(scene_root, secrets, monkeypatch):
+    """Not only the workspace the suite opens: no WebUI part is put in place that cannot be listed."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root)
+    second = {"id": "second_ui", "version": "1.0.0", "placement": "sceneWorkspace",
+              "sections": [{"id": "main", "label": "二", "pageIds": ["second-home"]}]}
+    _add_workspace(scene_root, second, plugin_id="second_ui", beside=(WORKSPACE,),
+                   pages={"second-home": {"id": "second-home", "title": "二", "route": "/contracts/webui/second-home"}})
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+    assert failed.status_code == 422 and "second_ui has an invalid workspace.json: title" in failed.text, failed.text
+    for kind, plugin_id in (("component", SUITE), ("webui", WORKSPACE), ("webui", "second_ui"), ("skill", SKILL)):
+        assert local.get_record(kind, plugin_id) is None and local.infer_local_install(kind, plugin_id) is None
+
+
+async def test_sm46_an_optional_workspace_that_cannot_be_read_is_skipped_and_the_scene_stays_closed(scene_root, secrets, monkeypatch):
+    """An optional part that fails is skipped (spec 3.4); the scene is no scene without a WebUI for it."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root, _NO_TITLE, optional=True)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        installed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        checked = (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()
+        suite = await _suite(client)
+    assert installed.status_code == 200, installed.text
+    assert local.get_record("webui", WORKSPACE) is None and local.infer_local_install("webui", WORKSPACE) is None
+    assert suite["hasWebui"] and suite["workspaceRoute"] is None
+    assert not checked["ok"] and suite["configState"] != "validated"
+
+
+async def test_sm46_folders_named_otherwise_and_unnamed_pages_install(scene_root, secrets, monkeypatch):
+    """What opens is not refused: page folders named otherwise, a dead reference beside a page that opens,
+    a broken page nothing names."""
+    from flocks.hub import installer
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root, {**_WORKSPACE_FILE, "sections": [{"id": "main", "label": "演示", "pageIds": [PAGE, "gone-page", "old-home"]}]},
+                   pages={"demo_home": _PAGE_FILE, "unnamed": {"id": "unnamed"},
+                          # Its id changed, its folder did not: the old id is a dead reference, the page is fine.
+                          "old-home": _SECOND_PAGE})
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        installed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert installed.status_code == 200, installed.text
+        assert (await _suite(client))["workspaceRoute"] == f"/contracts/webui/workspaces/{WORKSPACE}"
+
+
+async def test_sm46_a_refused_update_leaves_no_backup(scene_root, secrets, monkeypatch):
+    """A protected suite's update backs its files up once confirmed: not for one that is refused anyway."""
+    from flocks.hub import installer, update_protection
+    from flocks.hub.update_protection import Config
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    monkeypatch.setattr(update_protection, "_soc_keys", lambda: {("component", SUITE), ("webui", WORKSPACE)})
+    backups = Config.get_data_path() / "hub" / "backups"
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        before = sorted(path.name for path in backups.iterdir()) if backups.is_dir() else []
+        _add_workspace(scene_root, {**_NO_TITLE, "version": "1.1.0"})
+        _bump(scene_root, "webui", WORKSPACE, "1.1.0")
+        _bump(scene_root, "component", SUITE, "1.1.0")
+        plan = (await client.post(f"/hub/plugins/component/{SUITE}/update/preview", json={})).json()
+        assert plan["requiresConfirmation"], plan
+        failed = await client.post(f"/hub/plugins/component/{SUITE}/update",
+                                   json={"confirmChanges": True, "confirmationToken": plan["token"]})
+    assert failed.status_code == 422 and "title" in failed.text, failed.text
+    assert (sorted(path.name for path in backups.iterdir()) if backups.is_dir() else []) == before
+
+
+async def test_sm46_a_project_install_is_not_looked_for_in_the_servers_own_project(scene_root, secrets, monkeypatch, tmp_path):
+    """A project-scope install lands in that project: the server that runs there lists its pages, not this one."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    monkeypatch.setattr(local, "_project_plugins_root", lambda: tmp_path / "elsewhere" / ".flocks" / "plugins")
+    await installer.install_plugin("component", SUITE, scope="project")
+    assert local.get_record("component", SUITE).scope == "project"
+    assert (tmp_path / "elsewhere/.flocks/plugins/contracts/webui" / WORKSPACE / "workspace.json").is_file()
+
+
+async def test_sm46_uninstalling_leaves_a_copy_of_an_optional_part_it_skipped(scene_root, secrets, monkeypatch):
+    """BUG-007: what the suite skipped it did not install -- a copy someone put there later is theirs."""
+    from flocks.hub import local
+
+    _write_root(scene_root, declaration=None)
+    suite_dir = scene_root / "plugins/components" / SUITE
+    components = [{"type": "skill", "id": SKILL}, {"type": "skill", "id": "later-skill", "optional": True}]
+    manifest = json.loads((suite_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["components"] = components
+    (suite_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    clear_catalog_caches()
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        theirs = local.install_root("skill") / "later-skill"
+        theirs.mkdir(parents=True)
+        (theirs / "SKILL.md").write_text("---\nname: later-skill\ndescription: put there by hand\n---\n", encoding="utf-8")
+        removed = await client.delete(f"/hub/plugins/component/{SUITE}")
+    assert removed.status_code == 200, removed.text
+    assert local.get_record("component", SUITE) is None and local.infer_local_install("skill", SKILL) is None
+    assert (theirs / "SKILL.md").is_file(), "a copy the suite never installed was deleted"
+
+
+async def test_sm46_uninstalling_leaves_an_optional_part_installed_on_its_own(scene_root, secrets, monkeypatch):
+    """BUG-007: installed later from the same source, it is not the suite's -- adoptExisting or not; one the
+    suite took over when it was installed is."""
+    from flocks.hub import installer, local
+
+    _write_root(scene_root, declaration=None)
+    later, taken = "later-skill", "taken-skill"
+    _add_skill(scene_root, later)
+    _add_skill(scene_root, taken)
+    suite_dir = scene_root / "plugins/components" / SUITE
+    components = [{"type": "skill", "id": SKILL}, *({"type": "skill", "id": part, "optional": True, "adoptExisting": True} for part in (later, taken))]
+    manifest = json.loads((suite_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["components"] = components
+    (suite_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    clear_catalog_caches()
+    await installer.install_plugin("skill", taken)
+    original = installer._install_plugin
+
+    async def unavailable(plugin_type, plugin_id, **kwargs):
+        if plugin_id == later:
+            raise FileNotFoundError("not available now")
+        return await original(plugin_type, plugin_id, **kwargs)
+
+    monkeypatch.setattr(installer, "_install_plugin", unavailable)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        monkeypatch.setattr(installer, "_install_plugin", original)
+        assert local.get_record("skill", taken).installedBy == f"component:{SUITE}"
+        await installer.install_plugin("skill", later)
+        assert local.get_record("skill", later).installedBy is None
+        removed = await client.delete(f"/hub/plugins/component/{SUITE}")
+    assert removed.status_code == 200, removed.text
+    assert local.get_record("skill", later) is not None and local.infer_local_install("skill", later) is not None
+    assert local.get_record("skill", taken) is None

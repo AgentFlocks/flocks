@@ -78,6 +78,8 @@ export default function SceneWorkbench({ suite, zh, onConfigChanged }: {
   const name = displayName(suite, zh);
   const controls = useRexComposerControls();
   const [config, setConfig] = useState<SceneConfigView | null>(null);
+  // The first read ended, either way: a prompt offered before it would not name the scene's own fields.
+  const [configRead, setConfigRead] = useState(false);
   const [prefill, setPrefill] = useState<ComposerPrefill | null>(null);
   const installed = isInstalled(suite);
   const allowed = installed && suite.canMaintain !== false;
@@ -96,6 +98,8 @@ export default function SceneWorkbench({ suite, zh, onConfigChanged }: {
       setConfig(data);
     } catch {
       setConfig(null);
+    } finally {
+      setConfigRead(true);
     }
   }, [allowed, suite.id]);
 
@@ -111,7 +115,10 @@ export default function SceneWorkbench({ suite, zh, onConfigChanged }: {
     return () => window.clearInterval(timer);
   }, [chat.sessionId, loadConfig, onConfigChanged]);
 
-  const actions = useMemo(() => guideActions(name, config, suite.configState, t), [config, name, suite.configState, t]);
+  const actions = useMemo(
+    () => (configRead ? guideActions(name, config, suite.configState, t) : []),
+    [config, configRead, name, suite.configState, t],
+  );
   const fill = useCallback((prompt: string) => {
     setPrefill({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, text: prompt, append: true });
   }, []);

@@ -12,7 +12,9 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
+
+from pydantic import ValidationError
 
 from flocks.config.config import Config
 from flocks.hub import local, providers
@@ -39,6 +41,9 @@ from flocks.hub.update_protection import (
 )
 from flocks.utils.file_modes import ensure_owner_writable, remove_tree
 from flocks.utils.log import Log
+
+if TYPE_CHECKING:
+    from flocks.contracts.webui.store import WebUIWorkspacePackage
 
 log = Log.create(service="hub.installer")
 
@@ -558,6 +563,111 @@ def _remove_attached_access_contracts(
     return True
 
 
+def _manifest_problem(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        return "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors())
+    return str(exc) or type(exc).__name__
+
+
+def _check_webui_workspace(plugin_id: str, package: Path, *, required: bool = False) -> None:
+    """Refuse a package whose workspace, or a page it names, the page store could not list.
+
+    Such a package installs without a word and then has no way in, or one with
+    a page gone: the store skips what it cannot read.  *required* (the
+    workspace a suite opens): it has to be there under its own id, with a page
+    to open.
+    """
+    from flocks.contracts.webui.store import WORKSPACE_MANIFEST_FILE, WebUIPagesStore
+
+    if not (package / WORKSPACE_MANIFEST_FILE).is_file():
+        if required:
+            raise RuntimeError(f"WebUI package {plugin_id} has no {WORKSPACE_MANIFEST_FILE}: its suite would have no way in")
+        return
+    try:
+        found = WebUIPagesStore.read_workspace_package(package)
+    except Exception as exc:
+        raise RuntimeError(f"WebUI package {plugin_id} has an invalid {WORKSPACE_MANIFEST_FILE}: {_manifest_problem(exc)}") from exc
+    for page_id, problem in found.unreadable.items():
+        raise RuntimeError(f"WebUI page {plugin_id}/{page_id} has an invalid manifest.json: {_manifest_problem(problem)}") from problem
+    if required and found.workspace.id != plugin_id:
+        raise RuntimeError(
+            f"WebUI package {plugin_id} has a {WORKSPACE_MANIFEST_FILE} of another id ({found.workspace.id}): its suite would have no way in"
+        )
+    if required:
+        _require_page_to_open(plugin_id, package, found)
+
+
+def _require_page_to_open(plugin_id: str, package: Path, found: WebUIWorkspacePackage) -> None:
+    """One of the pages the workspace shows can be served: it has its source, or a bundle to use as it is."""
+    from flocks.contracts.webui.builder import prebuilt_bundle_problem
+    from flocks.contracts.webui.store import WebUIPagesStore
+
+    store = WebUIPagesStore(root=package, project_root=None, legacy_root=None)
+    unserved = None
+    for page_id, page_dir in found.pages.items():
+        if not found.shows(page_id):
+            continue
+        if (page_dir / WebUIPagesStore.parse_page_manifest(page_dir, page_id).entry).is_file():
+            return
+        problem = prebuilt_bundle_problem(store, page_id)
+        if problem is None:
+            return
+        unserved = unserved or f"WebUI page {plugin_id}/{page_id} ships no source, and its bundle {problem}"
+    raise RuntimeError(
+        unserved or f"WebUI package {plugin_id} has a workspace without a page to open: its suite would have no way in"
+    )
+
+
+def _suite_workspace(manifest: HubPluginManifest) -> HubComponentRef | None:
+    """The workspace a suite opens: its first WebUI part (an optional one is skipped like any optional part)."""
+    ref = next((ref for ref in manifest.components if ref.type == "webui"), None)
+    return None if ref is None or ref.optional else ref
+
+
+def _check_workspace_opens(ref: HubComponentRef) -> None:
+    """Before anything moves: the workspace a suite will open -- the one it is about to bring, or a
+    copy already there that it keeps -- opens."""
+    existing = local.infer_local_install(ref.type, ref.id)
+    if existing is None or _component_ref_is_outdated(ref, existing, local.get_record(ref.type, ref.id)):
+        existing = plugin_root(ref.type, ref.id, prefer_bundled=True)
+    _check_webui_workspace(ref.id, existing, required=True)
+
+
+def _check_workspace_listed(ref: HubComponentRef) -> None:
+    """Once everything is in place: it is the one this server lists under its id."""
+    from flocks.contracts.webui.store import WebUIPagesStore
+
+    copy, listed = local.infer_local_install(ref.type, ref.id), WebUIPagesStore().workspace_dir(ref.id)
+    if copy is None or listed is None or listed.resolve() != copy.resolve():
+        raise RuntimeError(f"WebUI workspace {ref.id} is not the one listed after the install: its suite would have no way in")
+
+
+async def _check_suite_workspace(
+    check: Callable[[HubComponentRef], None], manifest: HubPluginManifest, progress: InstallProgressCallback | None,
+    items: list[HubInstallProgressItem] | None = None,
+) -> None:
+    """Run *check* on the workspace a suite opens; what it finds is told next to that part.
+
+    *items*: the progress already started (None: not yet).
+    """
+    ref = _suite_workspace(manifest)
+    if ref is None:
+        return
+    try:
+        await asyncio.to_thread(check, ref)
+    except Exception as exc:
+        shown = component_install_items(manifest) if items is None else items
+        item = next((item for item in shown if (item.type, item.id) == (ref.type, ref.id)), None)
+        if item is not None:
+            item.status = "failed"
+            item.message = str(exc)
+        if items is None:
+            await _emit_component_progress(progress, manifest, "start", items=shown)
+        elif item is not None:
+            await _emit_component_progress(progress, manifest, "item", item=item)
+        raise
+
+
 def _build_webui_pages(plugin_id: str, install_dir: Path) -> None:
     from flocks.contracts.webui.builder import WebUIPageBuilder, prebuilt_bundle_problem
     from flocks.contracts.webui.store import WebUIPagesStore
@@ -605,6 +715,7 @@ def _copy_webui_package_with_build(
     tmp = Path(tempfile.mkdtemp(prefix=f".{dst.name}.", dir=str(parent)))
     try:
         _copy_package_contents(src, tmp)
+        _check_webui_workspace(plugin_id, tmp)
         _build_webui_pages(plugin_id, tmp)
         # Pages admins added keep their own build output: a broken one must
         # not block the release, and the page store rebuilds stale bundles.
@@ -1086,6 +1197,9 @@ async def _install_component_refs(
                 raise
             item.status = "installed"
             await _emit_component_progress(progress, manifest, "item", item=item)
+        if scope == "global":
+            # A project's own pages are listed by the server that runs there.
+            await _check_suite_workspace(_check_workspace_listed, manifest, progress, progress_items)
     except BaseException:
         # Cancelled too (the operation interrupted): what was changed for the suite goes back -- each
         # part on its own, one that cannot be put back does not keep the others from it.
@@ -1116,9 +1230,13 @@ async def _uninstall_component_refs(manifest: HubPluginManifest) -> bool:
             install_path = local.infer_local_install(ref.type, ref.id)
             if install_path is None or _is_project_install_path(ref.type, install_path):
                 continue
+            if ref.optional:
+                # Skipped when the suite was installed (an installed part is recorded): this copy came later, from elsewhere.
+                continue
         elif record.installedBy != component_key:
             install_path = Path(record.installPath) if record.installPath else local.infer_local_install(ref.type, ref.id)
-            if not _can_adopt_existing_ref(ref, record, component_key, install_path):
+            # Nor is an optional part taken over now that the suite did not take over when it was installed.
+            if ref.optional or not _can_adopt_existing_ref(ref, record, component_key, install_path):
                 continue
         removed = True
         try:
@@ -1188,6 +1306,9 @@ async def install_plugin(
             await before_files(
                 load_manifest(plugin_type, plugin_id), plugin_root(plugin_type, plugin_id, prefer_bundled=True),
             )
+        if plugin_type == "component":
+            # Nor does anything move for a suite whose workspace could not be opened (no backup either).
+            await _check_suite_workspace(_check_workspace_opens, load_manifest(plugin_type, plugin_id), progress)
         # Block the whole operation before replacing any suite child when an
         # earlier failure left an unresolved original in a temporary backup.
         for item in plan["items"]:
