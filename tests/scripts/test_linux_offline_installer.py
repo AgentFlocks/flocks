@@ -39,7 +39,13 @@ INTRANET_SCRIPT = PACKAGING_DIR / "intranet-sim.sh"
 INTRANET_ALLOWLIST = PACKAGING_DIR / "intranet-allowlist.txt"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "linux-offline-run.yml"
 
-SHELL_SCRIPTS = [BUILD_SCRIPT, INSTALL_SCRIPT, WRAPPER_SCRIPT, SMOKE_SCRIPT, VERIFY_SCRIPT, DOCKER_BUILD_SCRIPT, EXPORT_SCRIPT, INTRANET_SCRIPT]
+SANDBOX_DIR = PACKAGING_DIR / "sandbox"
+SANDBOX_BUNDLE_SCRIPT = SANDBOX_DIR / "build-sandbox-bundle.sh"
+SANDBOX_INSTALL_SCRIPT = SANDBOX_DIR / "install-docker.sh"
+SANDBOX_TEST_SCRIPT = SANDBOX_DIR / "test-install-docker.sh"
+
+SHELL_SCRIPTS = [BUILD_SCRIPT, INSTALL_SCRIPT, WRAPPER_SCRIPT, SMOKE_SCRIPT, VERIFY_SCRIPT, DOCKER_BUILD_SCRIPT, EXPORT_SCRIPT, INTRANET_SCRIPT,
+                 SANDBOX_BUNDLE_SCRIPT, SANDBOX_TEST_SCRIPT]
 GIT = shutil.which("git")
 BASH = shutil.which("bash")
 
@@ -3174,3 +3180,141 @@ def test_op3_on_postgresql_the_way_that_keeps_the_data_is_given(tmp_path: Path) 
     assert result.returncode != 0
     assert "老企业版切过库" in result.stderr and "bash flockspro-<版本>-<平台>.run" in result.stderr
     assert "本次未做任何改动" in result.stderr and "stop" not in events
+
+
+# ---- sandbox mode offline: packaging/linux/sandbox ----
+
+def test_versions_manifest_pins_the_sandbox_docker_and_image() -> None:
+    sandbox = json.loads(MANIFEST.read_text(encoding="utf-8"))["sandbox"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+", sandbox["docker"]["version"])
+    assert sandbox["docker"]["base_url"].startswith("https://")
+    assert sandbox["image"]["ref"] == "python:slim"  # flocks.sandbox.defaults.DEFAULT_SANDBOX_IMAGE
+    for arch in ("x86_64", "aarch64"):
+        assert re.fullmatch(r"[0-9a-f]{64}", sandbox["docker"]["sha256"][arch])
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", sandbox["image"]["digest"][arch])
+    assert sandbox["image"]["digest"]["x86_64"] != sandbox["image"]["digest"]["aarch64"]
+
+
+def test_the_packaged_image_is_the_sandboxs_default() -> None:
+    from flocks.sandbox.defaults import DEFAULT_SANDBOX_IMAGE
+
+    assert json.loads(MANIFEST.read_text(encoding="utf-8"))["sandbox"]["image"]["ref"] == DEFAULT_SANDBOX_IMAGE
+
+
+def test_the_package_carries_the_sandbox_directory_unless_told_not_to() -> None:
+    build = BUILD_SCRIPT.read_text(encoding="utf-8")
+    assert 'bash "$SCRIPT_DIR/sandbox/build-sandbox-bundle.sh" --arch "$ARCH" --out "$INSTALL_ROOT/sandbox"' in build
+    assert "--no-sandbox) SANDBOX=0" in build
+    # A staging root reused with --repack: the old directory is set aside, never deleted.
+    assert 'mv "$INSTALL_ROOT/sandbox" "$CACHE_DIR/sandbox.previous-' in build
+    assert "--no-sandbox) NO_SANDBOX=1" in DOCKER_BUILD_SCRIPT.read_text(encoding="utf-8")
+    install = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    # Parked with the other program directories on an upgrade, and put in place with them.
+    assert "for dir in flocks tools bundle cache installer sandbox; do" in install
+    assert "for dir in tools flocks cache sandbox; do" in install
+
+
+def test_the_installer_prepares_docker_only_when_asked_and_never_fails_on_it() -> None:
+    install = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    assert 'if [[ "${FLOCKS_OFFLINE_SANDBOX:-0}" == "1" ]]; then' in install
+    asked = install.index('if [[ "${FLOCKS_OFFLINE_SANDBOX:-0}" == "1" ]]; then')
+    # Before the service starts: the service user is in the docker group from its first start.
+    assert asked < install.index('systemctl restart flocks || fail')
+    block = install[asked:install.index('if [[ "${FLOCKS_OFFLINE_SKIP_START:-0}" == "1" ]]; then', asked)]
+    assert 'sh "$SANDBOX_INSTALLER" --user "$SERVICE_USER"' in block
+    assert "fail " not in block
+
+
+def test_the_docker_installer_is_plain_sh_and_never_deletes() -> None:
+    """It runs on the customer's machine as root, with whatever /bin/sh is there."""
+    text = SANDBOX_INSTALL_SCRIPT.read_text(encoding="utf-8")
+    assert SANDBOX_INSTALL_SCRIPT.stat().st_mode & stat.S_IXUSR
+    assert text.startswith("#!/bin/sh\n")
+    assert re.search(r"^set -eu$", text, re.MULTILINE)
+    assert subprocess.run(["sh", "-n", str(SANDBOX_INSTALL_SCRIPT)], capture_output=True, text=True).returncode == 0
+    # No rm of its own at all ("docker run --rm" is Docker's), and no find -delete.
+    assert re.search(r"(?<![-\w])rm\s", text) is None
+    assert "-delete" not in text
+    glued = re.compile(r"\\?\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])")
+    for number, line in enumerate(text.splitlines(), start=1):
+        assert glued.search(line) is None, f"install-docker.sh:{number}"
+    # What it installs is what the bundle builder puts in docker/.
+    programs = re.search(r'^programs="([^"]+)"$', text, re.MULTILINE).group(1).split()
+    built = re.search(r"^PROGRAMS=\(([^)]+)\)$", SANDBOX_BUNDLE_SCRIPT.read_text(encoding="utf-8"), re.MULTILINE).group(1).split()
+    assert programs == built
+
+
+class SandboxMachine:
+    """install-docker.sh in a bundle directory, on a stand-in machine: uname, id and docker are stubs."""
+
+    def __init__(self, tmp_path: Path, *, arch: str = "aarch64", uid: int = 1000) -> None:
+        self.bundle = tmp_path / "sandbox"
+        (self.bundle / "docker").mkdir(parents=True)
+        (self.bundle / "images").mkdir()
+        shutil.copy(SANDBOX_INSTALL_SCRIPT, self.bundle / "install-docker.sh")
+        (self.bundle / "engine.txt").write_text("29.9.3 aarch64\n", encoding="utf-8")
+        (self.bundle / "images.txt").write_text("python:slim images/python-slim.tar.gz\n", encoding="utf-8")
+        self.bin = tmp_path / "bin"
+        self.bin.mkdir()
+        self.calls = tmp_path / "docker-calls"
+        self.stub("uname", f'case "$1" in -s) echo Linux ;; -m) echo {arch} ;; *) echo Linux ;; esac')
+        self.stub("id", f'case "$1" in -u) echo {uid} ;; *) echo tester ;; esac')
+
+    def stub(self, name: str, body: str) -> None:
+        program = self.bin / name
+        program.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        program.chmod(0o755)
+
+    def docker(self, *, answers: bool, image: bool = True) -> None:
+        version = "echo 29.9.3" if answers else "echo 'Cannot connect to the Docker daemon' >&2; exit 1"
+        inspect = "exit 0" if image else "exit 1"
+        self.stub("docker", f'echo "$*" >> "{self.calls}"\ncase "$1" in version) {version} ;; image) {inspect} ;; *) exit 0 ;; esac')
+
+    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.bundle.parent)}
+        return subprocess.run(["sh", str(self.bundle / "install-docker.sh"), *args], capture_output=True, text=True, env=env)
+
+    def docker_calls(self) -> list[str]:
+        return self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
+
+
+def test_docker_installer_check_only_looks(tmp_path: Path) -> None:
+    machine = SandboxMachine(tmp_path)
+    machine.docker(answers=True)
+    ready = machine.run("--check")
+    assert ready.returncode == 0, ready.stderr
+    assert "Docker 29.9.3" in ready.stdout and "python:slim" in ready.stdout
+    # Nothing but questions: no load, no run.
+    assert {call.split()[0] for call in machine.docker_calls()} == {"version", "image"}
+
+    machine.docker(answers=True, image=False)
+    assert machine.run("--check").returncode == 1
+
+    machine.docker(answers=False)
+    down = machine.run("--check")
+    assert down.returncode == 1 and "Docker 现在不可用" in down.stdout
+
+
+def test_docker_installer_changes_nothing_without_root(tmp_path: Path) -> None:
+    machine = SandboxMachine(tmp_path, uid=1000)
+    machine.docker(answers=False)
+    result = machine.run("--user", "flocks")
+    assert result.returncode == 1
+    assert "要用 root 运行" in result.stderr
+    assert [call.split()[0] for call in machine.docker_calls()] == []
+
+
+def test_docker_installer_refuses_another_architecture_and_unknown_options(tmp_path: Path) -> None:
+    machine = SandboxMachine(tmp_path, arch="x86_64", uid=0)
+    other = machine.run()
+    assert other.returncode == 1 and "这个安装包是 aarch64 的，这台机器是 x86_64" in other.stderr
+
+    machine = SandboxMachine(tmp_path / "second", uid=0)
+    unknown = machine.run("--force")
+    assert unknown.returncode == 1 and "不认识的参数 --force" in unknown.stderr
+    helped = machine.run("--help")
+    assert helped.returncode == 0 and "--user" in helped.stdout and "--check" in helped.stdout
+
+    (machine.bundle / "engine.txt").unlink()
+    broken = machine.run("--check")
+    assert broken.returncode == 1 and "不是安装包里的 sandbox 目录" in broken.stderr

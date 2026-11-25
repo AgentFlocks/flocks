@@ -41,9 +41,100 @@ def _build_processor(config_data: dict) -> StreamProcessor:
     )
 
 
+def _sandbox_context(tools=None):
+    from flocks.sandbox.types import SandboxContext, SandboxDockerConfig, SandboxToolPolicy
+
+    return SandboxContext(
+        enabled=True,
+        session_key="session-sandbox-test",  # secret-guard: allow (a session id of this test, not a credential)
+        workspace_dir="/tmp/.flocks/sandboxes/session-sandbox-test",
+        agent_workspace_dir="/tmp",
+        workspace_access="none",
+        container_name="flocks-sbx-test",
+        container_workdir="/workspace",
+        docker=SandboxDockerConfig(env={"FOO": "BAR"}),
+        tools=SandboxToolPolicy(allow=tools or ["bash"], deny=[]),
+    )
+
+
 @pytest.mark.asyncio
-async def test_sandbox_tool_policy_is_opaque_metadata_not_an_oss_decision() -> None:
+@pytest.mark.parametrize("tool_name", ["bash", "read", "write", "edit", "run_workflow"])
+async def test_sandbox_that_cannot_be_prepared_refuses_the_tool(monkeypatch, tool_name) -> None:
+    """Sandbox mode on and no sandbox (Docker stopped): the tool is refused, not run on the host."""
+    processor = _build_processor({"sandbox": {"mode": "on", "tools": {"allow": ["read"]}}})
+    attempts = []
+
+    async def failing_resolve_sandbox_context(**_kwargs):
+        attempts.append(1)
+        raise RuntimeError("Cannot connect to the Docker daemon at unix:///var/run/docker.sock.")
+
+    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", failing_resolve_sandbox_context)
+
+    meta = await processor._resolve_sandbox_meta(tool_name)
+
+    assert meta["blocked"] is True
+    assert "not run on the host" in meta["error"]
+    assert "Cannot connect to the Docker daemon" in meta["error"]
+    assert "sandbox" not in meta["extra"]
+    # The policy extension still sees the constraints of the refused call.
+    assert meta["extra"]["sandbox_tool_policy"]["global"] == {"allow": ["read"]}
+
+    # Not remembered: once Docker is back the next call gets its sandbox.
+    async def working_resolve_sandbox_context(**_kwargs):
+        return _sandbox_context()
+
+    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", working_resolve_sandbox_context)
+    meta = await processor._resolve_sandbox_meta(tool_name)
+    assert meta["blocked"] is False
+    assert meta["extra"]["sandbox"]["container_name"] == "flocks-sbx-test"
+    assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_sandbox_mode_without_a_context_refuses_the_tool(monkeypatch) -> None:
+    processor = _build_processor({"sandbox": {"mode": "on"}})
+
+    async def empty_resolve_sandbox_context(**_kwargs):
+        return None
+
+    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", empty_resolve_sandbox_context)
+
+    meta = await processor._resolve_sandbox_meta("bash")
+
+    assert meta["blocked"] is True
+    assert "not run on the host" in meta["error"]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_sandbox_leaves_other_tools_and_sandbox_off_alone(monkeypatch) -> None:
+    calls = []
+
+    async def failing_resolve_sandbox_context(**_kwargs):
+        calls.append(1)
+        raise RuntimeError("docker is not here")
+
+    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", failing_resolve_sandbox_context)
+
+    # A tool that does not work on files or run code needs no sandbox.
+    on = _build_processor({"sandbox": {"mode": "on"}})
+    assert (await on._resolve_sandbox_meta("websearch"))["blocked"] is False
+
+    # Sandbox mode off: nothing is prepared and nothing is refused.
+    off = _build_processor({"sandbox": {"mode": "off"}})
+    meta = await off._resolve_sandbox_meta("bash")
+    assert meta == {"blocked": False, "error": None, "extra": {}}
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_sandbox_tool_policy_is_opaque_metadata_not_an_oss_decision(monkeypatch) -> None:
     """OSS transports raw constraints and never allows or denies a tool."""
+
+    async def fake_resolve_sandbox_context(**_kwargs):
+        return _sandbox_context()
+
+    # This is about the policy metadata, not about Docker being on the machine.
+    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", fake_resolve_sandbox_context)
     processor = _build_processor(
         {
             "sandbox": {

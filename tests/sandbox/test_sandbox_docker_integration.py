@@ -109,6 +109,8 @@ async def test_real_docker_sandbox_bash_execution() -> None:
             assert os.path.exists(marker_path)
             with open(marker_path, "r", encoding="utf-8") as f:
                 assert f.read().strip() == "from_sandbox"
+            # Not group- or world-writable, whatever umask the Docker daemon runs with.
+            assert os.stat(marker_path).st_mode & 0o022 == 0
         finally:
             if container_name:
                 await remove_container(container_name)
