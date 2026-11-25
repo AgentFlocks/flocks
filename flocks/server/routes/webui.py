@@ -214,20 +214,24 @@ def _page_place(page_id: str) -> tuple[bool, Optional[str]]:
 
 
 async def _unowned_scene_workspaces(workspace_ids: set[str]) -> set[str]:
-    """Scene workspaces among *workspace_ids* no readable suite owns while some suite cannot be read:
-    their owner is unknown, so they stay closed (otherwise one is a leftover, as before)."""
-    from flocks.hub.catalog import unreadable_suites
+    """Scene workspaces among *workspace_ids* (those no readable suite owns) that stay closed: all
+    of them while some suite cannot be read -- their owner is unknown --, and at any time the ones a
+    suite installed that is installed here no longer (what is left of it: its scene cannot be
+    asked).  Any other one is on its own, as before."""
+    from flocks.hub.catalog import leftover_suite_workspaces, unreadable_suites
 
     if not workspace_ids:
         return set()
     try:
-        if not await asyncio.to_thread(unreadable_suites):
+        every = bool(await asyncio.to_thread(unreadable_suites))
+        left = set() if every else await asyncio.to_thread(leftover_suite_workspaces) & workspace_ids
+        if not every and not left:
             return set()
         scenes = {item.id for item in await asyncio.to_thread(_store.list_workspaces) if item.placement == "sceneWorkspace"}
     except Exception as exc:
         log.warning("webui.workspaces.ownership_unreadable", {"error": str(exc)})
         return set(workspace_ids)
-    return {workspace_id for workspace_id in workspace_ids if workspace_id in scenes}
+    return {workspace_id for workspace_id in workspace_ids if workspace_id in scenes and (every or workspace_id in left)}
 
 
 async def _closed_scene_workspaces(workspace_ids: set[str], owners: Optional[dict[str, str]]) -> dict[str, tuple[int, str, str]]:

@@ -5,14 +5,18 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from flocks.config.config import Config
 from flocks.hub.models import InstalledPluginRecord, PluginType
 from flocks.project.instance import Instance
 from flocks.config.config import get_user_plugins_root
+from flocks.utils.log import Log
+
+log = Log.create(service="hub.local")
 
 
 _payload_cache = ContextVar("hub_payload_snapshot", default=None)
@@ -97,26 +101,99 @@ def load_installed_records() -> dict[str, InstalledPluginRecord]:
     return result
 
 
-def save_installed_record(record: InstalledPluginRecord) -> None:
-    import json
+_RECORDS_WRITER = threading.Lock()
+_RECORDS_LOCK_SECONDS = 10
+
+
+@contextmanager
+def _writing_records() -> Iterator[None]:
+    """One writer of the install records at a time, in this process and across processes: each
+    reads all the records, changes one and writes them all back, and two at once would lose the
+    other's.  Not to be entered again by its holder.
+
+    The lock across processes is taken for a while at most: when it cannot be had (another
+    process holds it that long, or its file cannot be made) the write goes on without it, as it
+    did before there was one -- a record left unwritten parts files and records, which is worse
+    than what the lock is there for.
+    """
+    from filelock import FileLock, Timeout
 
     path = _record_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    records = load_installed_records()
-    records[f"{record.type}:{record.id}"] = record
+    with _RECORDS_WRITER:
+        lock = FileLock(str(path.with_name(f".{path.name}.lock")), timeout=_RECORDS_LOCK_SECONDS)
+        try:
+            lock.acquire()
+        except (Timeout, OSError) as exc:
+            log.warning("hub.records.lock_unavailable", {"error": str(exc) or type(exc).__name__})
+            yield
+            return
+        try:
+            yield
+        finally:
+            lock.release()
+
+
+def _write_records(records: dict[str, InstalledPluginRecord]) -> None:
+    """All the records or none: written beside the file, then moved over it.  A write that stops
+    half way (a full disk) leaves the records as they were, not a file nobody can read -- which
+    would read as nothing being installed.  Caller holds ``_writing_records``.
+
+    Where the whole cannot be moved in -- the directory takes no new file, or (Windows) a reader
+    holds the records open -- they are written in place, as they always were: that never failed
+    there, and must not start to.
+    """
+    import json
+    import os
+    import stat
+    import sys
+    import time
+    import uuid
+
+    path = _record_path()
     payload = {"plugins": {key: value.model_dump(mode="json") for key, value in records.items()}}
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        # Made with the mode the records have (the umask's for the first ones) before anything is in it.
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o666
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode))
+    except PermissionError:
+        path.write_text(text, encoding="utf-8")
+        return
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if sys.platform != "win32":
+                    raise
+                # Someone is reading the file this very moment (a read takes far less than the
+                # 10 ms waited; five tries, 50 ms at most).
+                if attempt < 4:
+                    time.sleep(0.01)
+        path.write_text(text, encoding="utf-8")
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def save_installed_record(record: InstalledPluginRecord) -> None:
+    with _writing_records():
+        records = load_installed_records()
+        records[f"{record.type}:{record.id}"] = record
+        _write_records(records)
 
 
 def remove_installed_record(plugin_type: PluginType, plugin_id: str) -> None:
-    import json
-
-    path = _record_path()
-    records = load_installed_records()
-    records.pop(f"{plugin_type}:{plugin_id}", None)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"plugins": {key: value.model_dump(mode="json") for key, value in records.items()}}
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with _writing_records():
+        records = load_installed_records()
+        records.pop(f"{plugin_type}:{plugin_id}", None)
+        _write_records(records)
 
 
 def has_install_payload(plugin_type: PluginType, path: Path) -> bool:

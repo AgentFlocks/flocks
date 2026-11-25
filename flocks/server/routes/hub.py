@@ -555,6 +555,9 @@ class _SceneOperation:
         self.record = None
         # (version, declaration) of the staged package package_check read: what commit keeps.
         self.staged_snapshot = None
+        # The same version staged again declares something else than the copy in place (found
+        # before any file moves): committed as an update, its configuration checked again.
+        self.declaration_changed = False
         # Who owned what when the operation began (hub_access.generation): what it reads later is
         # checked against it before anything read is named (package_check, _redacted, plans).
         self.visibility: Any = None
@@ -636,11 +639,17 @@ class _SceneOperation:
             from flocks.hub.scenes import store as scene_store
 
             current = await scene_store.get_instance(self.plugin_id)
-            changes = bool(
-                current is not None and current.installedDeclared is not None
-                and (current.installedDeclared, current.installedDeclaration) != snapshot
-                and current.configState in {"validated", "failed", "pending"}
-            )
+            if current is not None and current.configState in {"validated", "failed", "pending"}:
+                # An instance that kept no declaration (made before they were kept, or for a copy
+                # found installed) has nothing to compare with, and the copy in place cannot say
+                # what its package declared (an install keeps the package's files, not its manifest,
+                # and which of them held the declaration is the manifest's to tell): taken to
+                # differ.  The staged declaration is checked against the saved configuration before
+                # any file moves, and the configuration again once the files are in.
+                changes = self.declaration_changed = (
+                    current.installedDeclared is None
+                    or (current.installedDeclared, current.installedDeclaration) != snapshot
+                )
         if changes:
             check = await scene_service.update_check_core(self.plugin_id, installed=True, staged=(manifest, src))
             if not check.ok:
@@ -662,6 +671,7 @@ class _SceneOperation:
                 # A copy nobody knew the version of was replaced: an update, as its check was.
                 replaced_unknown=self.before.installed and self.before.version is None,
                 staged_snapshot=self.staged_snapshot,
+                declaration_changed=self.declaration_changed,
             )
         elif self.commit_kind == "update":
             await scene_service.after_update(self.plugin_id, self.staged_snapshot)

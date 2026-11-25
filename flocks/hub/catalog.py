@@ -1215,6 +1215,7 @@ def _resolve_install_path(
             and (local.install_root("webui", record.scope).parent / "access" / plugin_id).exists()
         )
         if not retained_access:
+            # (What a suite installed keeps saying so in its own record: leftover_suite_workspaces.)
             local.remove_installed_record(plugin_type, plugin_id)
         record = None
     if inferred_installs is not None:
@@ -1471,8 +1472,9 @@ def unreadable_suites() -> set[str]:
     installed copy can be read): a scene workspace no other suite owns may be one of theirs.
 
     Installed by the install record as well as by the files: a copy whose ``component.json`` is
-    gone keeps its record until it is uninstalled, and what it shipped may still be on disk.  One
-    only listed (announced, not installed here) ships nothing that is installed.
+    gone keeps its record until the catalog is listed (or it is uninstalled), and what it shipped
+    may still be on disk -- see ``leftover_suite_workspaces`` for after that.  One only listed
+    (announced, not installed here) ships nothing that is installed.
     """
     try:
         records = local.load_installed_records()
@@ -1489,6 +1491,24 @@ def unreadable_suites() -> set[str]:
             unreadable.add(entry.id)
     # Installed here and no longer in the catalog at all: what it ships cannot be told either.
     return unreadable | (recorded - listed)
+
+
+def leftover_suite_workspaces() -> set[str]:
+    """WebUI packages a suite installed here that is itself installed no longer (its record went
+    with its copy, see ``_resolve_install_path``; an uninstall takes its parts along).  Their own
+    install records still name the suite: whose they are is known, and that scene cannot be asked
+    whether it is checked and switched on."""
+    records = local.load_installed_records()
+    suites = {record.id for record in records.values() if record.type == "component"}
+    left: set[str] = set()
+    for record in records.values():
+        owner = record.installedBy or ""
+        if record.type != "webui" or not owner.startswith("component:"):
+            continue
+        suite_id = owner.split(":", 1)[1]
+        if suite_id not in suites and local.infer_local_install("component", suite_id) is None:
+            left.add(record.id)
+    return left
 
 
 def _contains_any(values: Iterable[str], selected: Optional[list[str]]) -> bool:

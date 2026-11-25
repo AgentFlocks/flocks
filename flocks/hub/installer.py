@@ -998,6 +998,14 @@ def _undo_restore(target: Path, original: Path | None, aside: Path) -> None:
         _replace_with_retry(preserved, target)
 
 
+def _undo_stopped_restore(target: Path, aside: Path) -> None:
+    """A root whose ``_rollback_replacement`` stopped half way -- its new content set aside under
+    *aside*, the original not put back: the new content goes back in place."""
+    preserved = next(iter(sorted(aside.glob("tree-*/content"))), None)
+    if preserved is not None and not (target.exists() or target.is_symlink()):
+        _replace_with_retry(preserved, target)
+
+
 async def _restore_updated_refs(
     updated: list[tuple[PluginType, str, InstalledPluginRecord | None]],
     protection_plan: dict | None,
@@ -1050,23 +1058,34 @@ async def _restore_updated_refs(
                 errors.append(f"{plugin_type}/{plugin_id}: the original {', '.join(unkept)} was not kept; left as it is")
                 continue
             done: list[tuple[Path, Path | None, Path]] = []
+            under_way: tuple[Path, Path] | None = None
             try:
                 for label, target, original in moves:
                     aside = recovery_root / "restored" / plugin_type / plugin_id / label
+                    under_way = (target, aside)
                     _rollback_replacement(target, original, recovery_root=aside)
                     done.append((target, original, aside))
+                    under_way = None
+                # The record goes back with the files: one that cannot be written takes them along.
+                if previous is None:
+                    local.remove_installed_record(plugin_type, plugin_id)
+                else:
+                    local.save_installed_record(previous)
             except Exception:
-                # One root could not go back: those already back take the new version again.
+                # One root could not go back (or the record could not be written): the root that was
+                # being moved gets its new content back, and those already back take the new version
+                # again -- the part stays whole, at the version its record tells.
+                if under_way is not None:
+                    try:
+                        _undo_stopped_restore(*under_way)
+                    except Exception as undo_error:
+                        errors.append(f"{plugin_type}/{plugin_id}: {under_way[0]} could not take the new version again ({undo_error})")
                 for target, original, aside in reversed(done):
                     try:
                         _undo_restore(target, original, aside)
                     except Exception as undo_error:
                         errors.append(f"{plugin_type}/{plugin_id}: {target} could not take the new version again ({undo_error})")
                 raise
-            if previous is None:
-                local.remove_installed_record(plugin_type, plugin_id)
-            else:
-                local.save_installed_record(previous)
             clear_catalog_caches()
             try:
                 await _refresh_runtime(plugin_type, Path(item["_roots"]["package"]))

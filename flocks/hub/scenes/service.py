@@ -648,7 +648,10 @@ def _declaration_snapshot(suite_id: str) -> Optional[tuple[bool, Optional[dict[s
     if record is None or manifest.version != record.version:
         # The catalog moved on meanwhile: its manifest is not the installed one's.
         return None
-    result = scene_meta_mod.read_declaration(manifest, scene_root(suite_id, installed=True))
+    return _snapshot_of(scene_meta_mod.read_declaration(manifest, scene_root(suite_id, installed=True)))
+
+
+def _snapshot_of(result: scene_meta_mod.DeclarationResult) -> Optional[tuple[bool, Optional[dict[str, Any]]]]:
     if result.error:
         return None
     if not result.declared or result.declaration is None:
@@ -681,6 +684,7 @@ async def after_install(
     previous_version: Optional[str] = None,
     replaced_unknown: bool = False,
     staged_snapshot: Optional[tuple[str, Snapshot]] = None,
+    declaration_changed: bool = False,
 ) -> None:
     """An install of the suite succeeded: start (or keep) its instance.
 
@@ -701,6 +705,10 @@ async def after_install(
                 (current.installedDeclared, current.installedDeclaration) != picked_now[0]
             ):
                 changed = True  # the same version brought another declaration: checked again
+        if was_installed_before and declaration_changed:
+            # Found before the files moved, against the copy that was in place then (an instance
+            # that kept no declaration of its own has nothing left to compare with by now).
+            changed = True
         if was_installed_before and (changed or replaced_unknown):
             # Another version in place of the installed one (or of a copy whose version nobody
             # knew): committed as an update -- prepared values join, the configuration is checked.

@@ -2304,6 +2304,114 @@ async def test_sm37_a_reinstall_with_another_declaration_is_checked_again(scene_
         assert local.get_record("component", SUITE).installedAt == installed_at
 
 
+async def test_sm37_a_reinstall_over_an_instance_that_kept_no_declaration_is_checked_too(scene_root, secrets):
+    """#7 (round 7): an instance made before declarations were kept with it (or for a copy found
+    installed) has nothing recorded to compare with: the copy in place speaks for it, by its own
+    files, before they are replaced."""
+    from flocks.hub import local
+    from flocks.hub.scenes import store as scene_store
+
+    def forget(instance):
+        return instance.model_copy(update={"installedDeclared": None, "installedDeclaration": None})
+
+    more = {"schemaVersion": "scene.config.v1", "fields": [
+        {"key": "region", "label": "区域", "type": "string"},
+        {"key": "owner", "label": "负责人", "type": "string", "required": True},
+    ]}
+    _write_root(scene_root, declaration=_REGION_ONLY)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}, "validate": True})
+        assert saved.status_code == 200 and (await _suite(client))["configState"] == "validated"
+        await scene_store.update_instance(SUITE, forget)
+        installed_at = local.get_record("component", SUITE).installedAt
+
+        # The same declaration again: a repair, the checked state stays, and the declaration is kept from now on.
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        instance = await scene_store.get_instance(SUITE)
+        assert instance.configState == "validated" and instance.installedDeclared is True
+        await scene_store.update_instance(SUITE, forget)
+        installed_at = local.get_record("component", SUITE).installedAt
+
+        # Another one, with a required field nobody filled in: refused before any file moves.
+        _write_root(scene_root, declaration=more)
+        refused = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_update_config_required", refused.text
+        assert local.get_record("component", SUITE).installedAt == installed_at
+        assert (await _suite(client))["configState"] == "validated"
+
+        # The copy in place can no longer say what it declares: taken to differ, so the staged
+        # declaration is checked (it adds nothing required here) and the configuration with it.
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "note", "label": "备注", "type": "string"},
+        ]})
+        installed = Path(local.get_record("component", SUITE).installPath)
+        (installed / "config.schema.json").write_text("{not json", encoding="utf-8")
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        instance = await scene_store.get_instance(SUITE)
+        assert instance.installedDeclared is True
+        assert {field["key"] for field in instance.installedDeclaration["fields"]} == {"region", "note"}
+        assert instance.configState == "validated"
+
+
+async def test_sm37_a_reinstall_whose_old_declaration_nothing_tells_is_checked_and_checked_again(scene_root, secrets):
+    """#7 (rounds 11-12): the copy in place keeps the package's files and not its manifest, so what
+    an instance without a kept declaration was checked against is told by nothing certain.  Such a
+    reinstall is taken for a change: the staged declaration is checked against the saved
+    configuration first -- with what the catalog's way of declaring finds in the copy, as before:
+    a field retyped from one declaration file to the next is refused -- and the configuration is
+    checked again once the files are in.  The same package over again is never refused for what a
+    file it does not use says."""
+    from flocks.hub import local
+    from flocks.hub.scenes import store as scene_store
+
+    def forget(instance):
+        return instance.model_copy(update={"installedDeclared": None, "installedDeclaration": None})
+
+    zone_text = {"schemaVersion": "scene.config.v1", "fields": [{"key": "zone", "label": "区域", "type": "string"}]}
+    zone_enum = {"schemaVersion": "scene.config.v1", "fields": [
+        {"key": "zone", "label": "区域", "type": "enum",
+         "options": [{"value": "east", "label": "东"}, {"value": "west", "label": "西"}]},
+    ]}
+    suite_dir = scene_root / "plugins" / "components" / SUITE
+    _write_root(scene_root, declaration=zone_text)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"zone": "east"}, "validate": True})
+        assert saved.status_code == 200 and (await _suite(client))["configState"] == "validated"
+        await scene_store.update_instance(SUITE, forget)
+        installed_at = local.get_record("component", SUITE).installedAt
+        # One declaration file to the next, the field retyped: refused, no file moved.
+        _write_root(scene_root, declaration=zone_enum)
+        refused = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_update_config_incompatible", refused.text
+        assert local.get_record("component", SUITE).installedAt == installed_at
+        assert (await _suite(client))["configState"] == "validated"
+
+        # The package declares in its manifest and also carries a declaration file it does not use:
+        # installed over itself, that file is not what "was installed".
+        _write_root(scene_root, declaration=zone_text, inline=True)
+        (suite_dir / "config.schema.json").write_text(json.dumps(zone_enum, ensure_ascii=False), encoding="utf-8")
+        clear_catalog_caches()
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        await scene_store.update_instance(SUITE, forget)
+        again = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert again.status_code == 200, again.text
+        instance = await scene_store.get_instance(SUITE)
+        assert instance.installedDeclared is True and instance.installedDeclaration["fields"][0]["type"] == "string"
+        assert instance.configState == "validated"
+
+        # Written in the manifest both times, the old one is nowhere any more: the saved values are
+        # checked against the new one, and the configuration again once it is in.
+        await scene_store.update_instance(SUITE, forget)
+        _write_root(scene_root, declaration=zone_enum, inline=True)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        instance = await scene_store.get_instance(SUITE)
+        assert instance.installedDeclared is True and instance.installedDeclaration["fields"][0]["type"] == "enum"
+        assert instance.configState == "validated"
+
+
 def test_definitions_refuse_a_skills_folder_they_cannot_read(tmp_path, monkeypatch):
     """Strict listing: a folder of skills that cannot be read stops it (a partial list would let a
     name through unchecked); the loader itself goes on without it."""
@@ -2795,6 +2903,167 @@ def test_sm44_an_installed_suite_without_its_manifest_or_copy_keeps_its_workspac
     assert "unlisted-suite" in catalog.unreadable_suites()
 
 
+async def test_sm44_what_is_left_of_a_suite_that_is_gone_stays_closed_and_nothing_else(scene_root, secrets, monkeypatch, tmp_path):
+    """#12 (rounds 7, 11): listing the catalog drops the install record of a suite whose copy is gone
+    -- before the page gate asks whose a workspace is.  The WebUI package that suite installed still
+    says so in its own record: it stays closed until the suite is installed again.  A workspace no
+    suite installed is on its own, as before, however many suites are gone."""
+    import shutil
+    from types import SimpleNamespace
+
+    from flocks.hub import catalog, local
+    from flocks.server.routes import webui as webui_routes
+
+    _write_root(scene_root, declaration=None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        local.save_installed_record(local.make_record(
+            plugin_type="webui", plugin_id="left_ui", version="1.0.0", source="bundled:plugins/webuis/left_ui",
+            install_path=tmp_path / "left_ui", installed_by=f"component:{SUITE}",
+        ))
+        assert catalog.leftover_suite_workspaces() == set()
+        manifest_file = scene_root / "plugins" / "components" / SUITE / "manifest.json"
+        good = manifest_file.read_text(encoding="utf-8")
+        shutil.rmtree(local.get_record("component", SUITE).installPath)
+        manifest_file.write_text("{not json", encoding="utf-8")
+        clear_catalog_caches()
+
+        class _Store:
+            def list_workspaces(self, enabled_only: bool = False):
+                return [SimpleNamespace(id="left_ui", placement="sceneWorkspace"), SimpleNamespace(id="project_ui", placement="sceneWorkspace")]
+
+        monkeypatch.setattr(webui_routes, "_store", _Store())
+        catalog.list_catalog()  # what any reader of the catalog does before the gate
+        assert local.get_record("component", SUITE) is None and catalog.unreadable_suites() == set()
+        assert catalog.leftover_suite_workspaces() == {"left_ui"}
+        closed = await webui_routes._closed_scene_workspaces({"left_ui", "project_ui"}, {})
+        assert set(closed) == {"left_ui"} and closed["left_ui"][0] == 503, closed
+        catalog.list_catalog()
+        assert set(await webui_routes._closed_scene_workspaces({"left_ui", "project_ui"}, {})) == {"left_ui"}
+
+        # Readable and installed again: the suite can be asked, nothing of it is "left".
+        manifest_file.write_text(good, encoding="utf-8")
+        clear_catalog_caches()
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert catalog.leftover_suite_workspaces() == set()
+
+
+def test_sm45_install_records_are_written_whole_or_not_at_all(scene_root, monkeypatch):
+    """BUG-005 (round 11): a write of the install records that stops half way (a full disk) leaves
+    every record as it was -- not a file nobody can read, which reads as nothing being installed."""
+    from flocks.hub import local
+
+    def record(plugin_id: str):
+        return local.make_record(plugin_type="skill", plugin_id=plugin_id, version="1.0.0",
+                                 source=f"bundled:plugins/skills/{plugin_id}", install_path=scene_root / plugin_id)
+
+    local.save_installed_record(record("kept-one"))
+    local.save_installed_record(record("kept-two"))
+    whole = Path.write_text
+
+    def half(self, data, *args, **kwargs):
+        if self.name == "installed.json" or self.name.startswith(".installed.json."):
+            whole(self, data[: len(data) // 2], *args, **kwargs)
+            raise OSError("no space left on device")
+        return whole(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", half)
+    with pytest.raises(OSError):
+        local.save_installed_record(record("new-one"))
+    with pytest.raises(OSError):
+        local.remove_installed_record("skill", "kept-one")
+    monkeypatch.setattr(Path, "write_text", whole)
+    assert set(local.load_installed_records()) == {"skill:kept-one", "skill:kept-two"}
+    assert [path.name for path in local._record_path().parent.iterdir() if path.name.endswith(".tmp")] == []
+
+
+def test_sm45_two_writers_of_the_install_records_lose_nothing(scene_root, monkeypatch):
+    """BUG-005 (round 12): each writer reads all the records, changes one and writes them all back
+    (a device template saved in a worker thread, a hub install under its own lock): one at a time."""
+    import threading
+    import time
+
+    from flocks.hub import local
+
+    def record(plugin_id: str):
+        return local.make_record(plugin_type="skill", plugin_id=plugin_id, version="1.0.0",
+                                 source=f"bundled:plugins/skills/{plugin_id}", install_path=scene_root / plugin_id)
+
+    local.save_installed_record(record("there-before"))
+    read = local.load_installed_records
+    first = threading.Event()
+
+    def slow_first_read():
+        records = read()
+        if not first.is_set():
+            first.set()
+            time.sleep(0.3)  # the other writer reads meanwhile, were it let in
+        return records
+
+    monkeypatch.setattr(local, "load_installed_records", slow_first_read)
+    one = threading.Thread(target=local.save_installed_record, args=(record("writer-one"),))
+    one.start()
+    assert first.wait(5)
+    local.save_installed_record(record("writer-two"))
+    one.join(10)
+    monkeypatch.setattr(local, "load_installed_records", read)
+    assert set(local.load_installed_records()) == {"skill:there-before", "skill:writer-one", "skill:writer-two"}
+
+
+def test_sm45_a_record_is_written_even_where_the_whole_cannot_be_moved_in(scene_root, monkeypatch):
+    """BUG-005 (round 13): the lock across processes and the move over the file are what makes the
+    records safe, not a new way for an install or an uninstall to fail half way: a lock that cannot
+    be had, or (Windows) a reader holding the file open, and the record is written as it always was."""
+    import os
+    import sys
+
+    import filelock
+
+    from flocks.hub import local
+
+    def record(plugin_id: str):
+        return local.make_record(plugin_type="skill", plugin_id=plugin_id, version="1.0.0",
+                                 source=f"bundled:plugins/skills/{plugin_id}", install_path=scene_root / plugin_id)
+
+    local.save_installed_record(record("there-before"))
+
+    def held(self, *args, **kwargs):
+        raise filelock.Timeout(self.lock_file)
+
+    monkeypatch.setattr(filelock.FileLock, "acquire", held)
+    local.save_installed_record(record("without-the-lock"))
+    monkeypatch.undo()
+
+    def reader_holds(_src, _dst):
+        raise PermissionError(13, "the file is open in another process")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "replace", reader_holds)
+    local.save_installed_record(record("in-place"))
+    local.remove_installed_record("skill", "there-before")
+    monkeypatch.undo()
+    assert set(local.load_installed_records()) == {"skill:without-the-lock", "skill:in-place"}
+    assert [path.name for path in local._record_path().parent.iterdir() if path.name.endswith(".tmp")] == []
+
+
+def test_sm45_the_install_records_keep_their_mode(scene_root):
+    """Written beside and moved over, the records keep the mode they had."""
+    import os
+    import stat
+    import sys
+
+    from flocks.hub import local
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX modes")
+    local.save_installed_record(local.make_record(plugin_type="skill", plugin_id="one", version="1.0.0",
+                                                  source="bundled:plugins/skills/one", install_path=scene_root / "one"))
+    os.chmod(local._record_path(), 0o600)
+    local.save_installed_record(local.make_record(plugin_type="skill", plugin_id="two", version="1.0.0",
+                                                  source="bundled:plugins/skills/two", install_path=scene_root / "two"))
+    assert stat.S_IMODE(local._record_path().stat().st_mode) == 0o600
+
+
 def _webui_pair(tmp_path: Path, *, keep_access: bool) -> tuple[dict, Path, Path]:
     package, access = tmp_path / "webui" / "pkg", tmp_path / "access" / "pkg"
     for folder, text in ((package, "new page"), (access, "new contract")):
@@ -2841,6 +3110,47 @@ async def test_sm45_a_webui_part_goes_back_whole_or_not_at_all(scene_root, tmp_p
     with pytest.raises(RuntimeError, match="contract folder busy"):
         await installer._restore_updated_refs([("webui", "pkg", newer.model_copy(update={"version": "1.0.0"}))], plan,
                                               recovery_root=tmp_path / "b" / "recovery")
+    assert (package / "content.txt").read_text(encoding="utf-8") == "new page"
+    assert (access / "content.txt").read_text(encoding="utf-8") == "new contract"
+    assert local.get_record("webui", "pkg").version == "1.1.0"
+
+
+async def test_sm45_a_root_stopped_half_way_back_gets_its_new_content_again(scene_root, tmp_path, monkeypatch):
+    """BUG-005 (round 7): the contract's new content was already set aside when its original could
+    not be moved back -- that root is put right too, not only the ones that went back before it; and
+    a record that cannot be written takes the files along."""
+    from flocks.hub import installer, local
+
+    newer = local.make_record(plugin_type="webui", plugin_id="pkg", version="1.1.0", source="bundled:plugins/webuis/pkg",
+                              install_path=tmp_path / "webui" / "pkg")
+    older = newer.model_copy(update={"version": "1.0.0"})
+    plan, package, access = _webui_pair(tmp_path / "a", keep_access=True)
+    kept_access = plan["items"][0]["_retainedRoots"]["access"]
+    local.save_installed_record(newer)
+    original_replace = installer._replace_with_retry
+
+    def original_stuck(src, dst):
+        if Path(src) == kept_access:
+            raise OSError("the original contract cannot be moved back")
+        return original_replace(src, dst)
+
+    monkeypatch.setattr(installer, "_replace_with_retry", original_stuck)
+    with pytest.raises(RuntimeError, match="Rollback restore failed"):
+        await installer._restore_updated_refs([("webui", "pkg", older)], plan, recovery_root=tmp_path / "a" / "recovery")
+    assert (package / "content.txt").read_text(encoding="utf-8") == "new page"
+    assert (access / "content.txt").read_text(encoding="utf-8") == "new contract"
+    assert (kept_access / "content.txt").read_text(encoding="utf-8") == "old contract"  # still kept for a later try
+    assert local.get_record("webui", "pkg").version == "1.1.0"
+    monkeypatch.setattr(installer, "_replace_with_retry", original_replace)
+
+    plan, package, access = _webui_pair(tmp_path / "b", keep_access=True)
+
+    def unwritable(_record):
+        raise OSError("the install records cannot be written")
+
+    monkeypatch.setattr(local, "save_installed_record", unwritable)
+    with pytest.raises(RuntimeError, match="cannot be written"):
+        await installer._restore_updated_refs([("webui", "pkg", older)], plan, recovery_root=tmp_path / "b" / "recovery")
     assert (package / "content.txt").read_text(encoding="utf-8") == "new page"
     assert (access / "content.txt").read_text(encoding="utf-8") == "new contract"
     assert local.get_record("webui", "pkg").version == "1.1.0"
