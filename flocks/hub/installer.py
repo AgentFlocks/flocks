@@ -320,6 +320,8 @@ def _copy_package(
     try:
         _copy_package_contents(src, tmp)
         _preserve_native_group_metadata(plugin_type, dst, tmp, scope=scope)
+        if plugin_type == "workflow":
+            _preserve_workflow_triggers(dst, tmp)
         if before_replace is not None:
             before_replace()
         backup = _replace_prepared_path(tmp, dst, backup_destination=backup_destination)
@@ -458,6 +460,23 @@ def _preserve_native_group_metadata(
             raise ValueError(f"System tool '{name}' group is read-only")
         new_data["group"] = value
         new_file.write_text(yaml.safe_dump(new_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+
+def _preserve_workflow_triggers(previous: Path, prepared: Path) -> None:
+    """Carry the triggers set up on the installed workflow over: they are in the file being replaced."""
+    from flocks.workflow.kept_triggers import carry_over
+
+    old, new = previous / "workflow.json", prepared / "workflow.json"
+    if previous.is_symlink() or old.is_symlink() or not old.is_file() or not new.is_file():
+        return
+    try:
+        installed = json.loads(old.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return  # a definition nobody can read has no triggers running
+    incoming = json.loads(new.read_text(encoding="utf-8-sig"))
+    carried = carry_over(installed, incoming)
+    if carried != incoming:
+        new.write_text(json.dumps(carried, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _native_yaml_tools(package: Path, destination: Path, *, scope: str) -> dict[str, tuple[Path, dict]]:

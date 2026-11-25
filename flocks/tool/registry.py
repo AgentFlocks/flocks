@@ -2027,6 +2027,9 @@ class ToolRegistry:
           - provider is set
           - native is False (user-level plugin)
           - enabled is True (tool-level default)
+          - it is not one a managed release put at the user level
+            (``flocks.plugin.shipped``): nobody installed that one, its service
+            stays off until somebody turns it on
 
         Ensures the corresponding api_services entry in flocks.json has
         ``enabled: true`` so that ``_sync_api_service_states()`` won't
@@ -2039,11 +2042,13 @@ class ToolRegistry:
             return
         try:
             from flocks.config.config_writer import ConfigWriter
+            from flocks.plugin.shipped import is_shipped
             from flocks.tool.tool_loader import API_LIKE_SOURCES
         except Exception:
             return
 
         seen_providers: set = set()
+        shipped: Dict[Path, bool] = {}
         for tool in cls._tools.values():
             info = tool.info
             if (
@@ -2056,6 +2061,13 @@ class ToolRegistry:
             provider = _api_service_storage_key(info.provider)
             if provider in seen_providers:
                 continue
+            definition = getattr(tool, "_yaml_path", None) or getattr(tool, "_definition_path", None)
+            if definition is not None:
+                package = Path(definition).parent
+                if package not in shipped:
+                    shipped[package] = is_shipped(package)
+                if shipped[package]:
+                    continue
             seen_providers.add(provider)
 
             existing = ConfigWriter.get_api_service_raw(provider)
