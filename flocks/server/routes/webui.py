@@ -303,12 +303,15 @@ async def _require_page_access(page_id: str, *, existing: bool = True) -> None:
     async def place() -> tuple[bool, Optional[str]]:
         present, workspace = await asyncio.to_thread(_page_place, page_id)
         if workspace and workspace.casefold() in await _hidden_workspaces():
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="page not found")
+            raise missing
         return present, workspace
 
+    # One answer for a page that is not there and for one hidden from this user -- the one the
+    # routes themselves give for a page they do not find.
+    missing = HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"page not found: {page_id}")
     present, workspace_id = await _consistent(place)
     if existing and not present:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="page not found")
+        raise missing
     refusal = await hub_access.page_refusal(page_id, _store)
     if refusal is not None:
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail)
