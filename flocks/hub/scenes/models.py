@@ -193,6 +193,12 @@ class SceneGroups(BaseModel):
     members: dict[str, str] = Field(default_factory=dict)
 
 
+class ScenePins(BaseModel):
+    """The scenes one user pinned to the top navigation, in the order of their tabs."""
+
+    ids: list[str] = Field(default_factory=list)
+
+
 class SceneCapability(BaseModel):
     """A part of the suite as its package lists it."""
 

@@ -36,6 +36,8 @@ const { hubAPI, sceneSuitesAPI, extensionRegistry, toast, confirm, chatMounts } 
     moveToGroup: vi.fn(),
     use: vi.fn(),
     attachSession: vi.fn(),
+    pin: vi.fn(),
+    unpin: vi.fn(),
   },
   extensionRegistry: {
     routes: [],
@@ -435,6 +437,90 @@ describe('SceneSuitesPage', () => {
     await userEvent.click(screen.getByTestId('go-other-workbench'));
     await waitFor(() => expect(screen.getByTestId('location').textContent).toContain('scene=device-inspection'));
     await waitFor(() => expect(chatMounts.length).toBe(2));
+  });
+
+  describe('pinning to the top navigation', () => {
+    const ready = { installed: true, state: 'installed' as const, installedVersion: '1.0.0', enabled: true, configured: true, configState: 'validated' as const };
+    const BOARD = suite('board', { ...ready, workspaceId: 'board_ui', packageOrder: 0 });
+    const PINNED = suite('pinned', { ...ready, workspaceId: 'pinned_ui', pinOrder: 0, packageOrder: 1 });
+    const TODO = suite('todo', { ...ready, configured: false, configState: 'unconfigured', workspaceId: 'todo_ui', packageOrder: 2 });
+    const PLAIN = suite('plain', { ...ready, hasWebui: false, workspaceId: null, composition: ['Skill'], packageOrder: 3 });
+
+    it('pins a scene with pages of its own, and takes a pin off', async () => {
+      hubAPI.sceneSuites.mockResolvedValue({ data: [BOARD, PINNED, TODO, PLAIN] });
+      sceneSuitesAPI.pin.mockResolvedValue({ data: { ids: ['pinned', 'board'] } });
+      sceneSuitesAPI.unpin.mockResolvedValue({ data: { ids: [] } });
+      renderPage();
+      await screen.findByText('board-名称');
+      const reads = hubAPI.sceneSuites.mock.calls.length;
+      await userEvent.click(within(card('board')).getByRole('button', { name: 'actions.pin' }));
+      expect(sceneSuitesAPI.pin).toHaveBeenCalledWith('board');
+      await waitFor(() => expect(toast.success).toHaveBeenCalledWith('toast.pinned'));
+      // The list is read again: the top navigation takes the pins from it.
+      expect(hubAPI.sceneSuites.mock.calls.length).toBeGreaterThan(reads);
+      await userEvent.click(within(card('pinned')).getByRole('button', { name: 'actions.unpin' }));
+      expect(sceneSuitesAPI.unpin).toHaveBeenCalledWith('pinned');
+      await waitFor(() => expect(toast.success).toHaveBeenCalledWith('toast.unpinned'));
+      // Still to configure: no tab to show yet. No pages of its own: nothing to pin.
+      expect(within(card('todo')).getByRole('button', { name: 'actions.pinNeedsReady' })).toBeDisabled();
+      expect(within(card('plain')).queryByRole('button', { name: /^actions\.(pin|unpin)/ })).toBeNull();
+    });
+
+    it('pins from the keyboard without opening the card', async () => {
+      hubAPI.sceneSuites.mockResolvedValue({ data: [BOARD] });
+      sceneSuitesAPI.pin.mockResolvedValue({ data: { ids: ['board'] } });
+      renderPage();
+      await screen.findByText('board-名称');
+      for (const key of ['{Enter}', ' ']) {
+        within(card('board')).getByRole('button', { name: 'actions.pin' }).focus();
+        await userEvent.keyboard(key);
+      }
+      await waitFor(() => expect(sceneSuitesAPI.pin).toHaveBeenCalledTimes(2));
+      expect(screen.getByTestId('location').textContent).toBe('/scenes/suites');
+    });
+
+    it('tells where scenes are pinned from, once there is one to pin', async () => {
+      hubAPI.sceneSuites.mockResolvedValue({ data: [BOARD, PLAIN] });
+      const view = renderPage();
+      expect(await screen.findByText('pinHint')).toBeInTheDocument();
+      view.unmount();
+      __resetSceneSuiteUpdatesForTesting();
+      // No scene has pages of its own: neither the pin nor the + is there to point at.
+      hubAPI.sceneSuites.mockResolvedValue({ data: [PLAIN] });
+      renderPage();
+      await screen.findByText('plain-名称');
+      expect(screen.queryByText('pinHint')).not.toBeInTheDocument();
+    });
+
+    it('pins a fourth scene: the user decides how many', async () => {
+      hubAPI.sceneSuites.mockResolvedValue({ data: [
+        suite('one', { ...ready, workspaceId: 'one_ui', pinOrder: 0 }),
+        suite('two', { ...ready, workspaceId: 'two_ui', pinOrder: 1 }),
+        suite('three', { ...ready, workspaceId: 'three_ui', pinOrder: 2 }),
+        BOARD,
+      ] });
+      sceneSuitesAPI.pin.mockResolvedValue({ data: { ids: ['one', 'two', 'three', 'board'] } });
+      renderPage();
+      await screen.findByText('board-名称');
+      await userEvent.click(within(card('board')).getByRole('button', { name: 'actions.pin' }));
+      expect(sceneSuitesAPI.pin).toHaveBeenCalledWith('board');
+      expect(toast.warning).not.toHaveBeenCalled();
+    });
+
+    it('offers the same pin in the table', async () => {
+      window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
+      hubAPI.sceneSuites.mockResolvedValue({ data: [BOARD, PINNED] });
+      sceneSuitesAPI.unpin.mockResolvedValue({ data: { ids: [] } });
+      try {
+        renderPage();
+        const table = await screen.findByRole('table');
+        expect(within(table).getByRole('button', { name: 'actions.pin' })).toBeEnabled();
+        await userEvent.click(within(table).getByRole('button', { name: 'actions.unpin' }));
+        expect(sceneSuitesAPI.unpin).toHaveBeenCalledWith('pinned');
+      } finally {
+        window.localStorage.removeItem('flocks:plugin-view:scene-suites');
+      }
+    });
   });
 
   it('opens a scene whose workspace is waiting for its configuration and says why', async () => {

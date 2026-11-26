@@ -15,7 +15,8 @@ interface HeaderMenuProps {
   children: (close: (restoreFocus?: boolean) => void) => ReactNode;
 }
 
-const FOCUSABLE_ITEMS = '[role="menuitem"],[role="menuitemradio"]';
+// A disabled item cannot take focus: opening and the arrow keys go past it.
+const FOCUSABLE_ITEMS = ['menuitem', 'menuitemradio', 'menuitemcheckbox'].map((role) => `[role="${role}"]:not(:disabled)`).join(',');
 
 /**
  * A button that opens a menu below it. Closes on outside clicks, Escape and

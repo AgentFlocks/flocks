@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HubSceneSuite } from '@/api/hub';
-import { cardIcons, filterScenes, primaryAction, socCategories, sortScenes, statusBadges, DEFAULT_FILTERS } from './model';
+import { canPin, cardIcons, filterScenes, isPinned, opensInTab, primaryAction, sceneCategories, sortScenes, statusBadges, DEFAULT_FILTERS } from './model';
 
 function suite(id: string, overrides: Partial<HubSceneSuite> = {}): HubSceneSuite {
   return {
@@ -52,7 +52,25 @@ describe('scene manager model', () => {
     expect(statusBadges(suite('s', { availability: 'comingSoon' }), null).map((badge) => badge.key)).toEqual(['comingSoon']);
   });
 
-  it('files the SOC menu by category, uncategorized last, hiding off and locked scenes', () => {
+  it('pins only installed scenes with pages of their own, and opens their tab once they can open', () => {
+    const page = { installed: true, state: 'installed' as const, enabled: true, configured: true, hasWebui: true, workspaceId: 'x_ui' };
+    expect(canPin(suite('page', page))).toBe(true);
+    expect(opensInTab(suite('page', page))).toBe(true);
+    for (const scene of [
+      suite('plain', { ...page, hasWebui: false, workspaceId: null }),
+      suite('absent', { ...page, installed: false, state: 'available' }),
+      suite('soon', { ...page, availability: 'comingSoon', installed: false, state: 'available' }),
+      suite('locked', { ...page, locked: true }),
+    ]) expect(canPin(scene)).toBe(false);
+    // Still to configure, or switched off: pinnable, but no tab to show yet.
+    expect(opensInTab(suite('todo', { ...page, configured: false }))).toBe(false);
+    expect(opensInTab(suite('off', { ...page, enabled: false }))).toBe(false);
+    expect(isPinned(suite('first', { pinOrder: 0 }))).toBe(true);
+    expect(isPinned(suite('none', { pinOrder: null }))).toBe(false);
+    expect(isPinned(suite('unset'))).toBe(false);
+  });
+
+  it('files the scene management menu by category, uncategorized last, hiding off and locked scenes', () => {
     const scenes = [
       suite('a', { installed: true, state: 'installed', enabled: true, category: '未分类' }),
       suite('b', { installed: true, state: 'installed', enabled: true, category: '安全运营', packageOrder: 2 }),
@@ -61,7 +79,7 @@ describe('scene manager model', () => {
       suite('e', { installed: true, state: 'installed', enabled: true, locked: true, category: '风险与漏洞' }),
       suite('f', { category: '风险与漏洞' }),
     ];
-    expect(socCategories(scenes, '未分类').map(({ name, suites }) => [name, suites.map((item) => item.id)])).toEqual([
+    expect(sceneCategories(scenes, '未分类').map(({ name, suites }) => [name, suites.map((item) => item.id)])).toEqual([
       ['安全运营', ['d', 'b']],
       ['未分类', ['a']],
     ]);

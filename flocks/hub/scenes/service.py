@@ -46,6 +46,7 @@ from flocks.hub.scenes.models import (
     SceneInstance,
     SceneOperationRecord,
     SceneOrigin,
+    ScenePins,
     SceneValidationResult,
     SceneVisibility,
 )
@@ -186,6 +187,9 @@ class SceneSuiteEntry(BaseModel):
     configState: Optional[ConfigState] = None
     configured: Optional[bool] = None
     canMaintain: bool = False
+    # Place of the suite's tab among the scenes the user pinned to the top
+    # navigation (0 first); None when it is not pinned. Only the listing says.
+    pinOrder: Optional[int] = None
 
 
 # ── listing ──────────────────────────────────────────────────────────────────
@@ -1897,6 +1901,79 @@ async def move_to_group(user: Any, suite_id: str, group_id: Optional[str]) -> Gr
 
     await store.update_groups(_user_id(user), change)
     return await groups_view(user)
+
+
+# ── pins ─────────────────────────────────────────────────────────────────────
+
+# Scenes a user pins get a tab of their own in the top navigation; the others
+# are reached from scene management. The user decides how many; one who never
+# chose keeps at most this many of the tabs there were before.
+DEFAULT_PINNED = 3
+
+
+class PinsView(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+
+
+def _pinnable(entry: SceneSuiteEntry) -> bool:
+    """A tab shows a scene's own pages: only an installed scene with a WebUI has them."""
+    return entry.installed and entry.hasWebui and bool(entry.workspaceId) and entry.availability != "comingSoon"
+
+
+def _effective_pins(stored: Optional[ScenePins], entries: list[SceneSuiteEntry]) -> list[str]:
+    """The pins among *entries* (one user's listing), in tab order.
+
+    Until the user chooses (*stored* None), the scenes that had a tab before the
+    scene manager existed (navPlacement "top") keep it, at most DEFAULT_PINNED.
+    A pin whose scene is no longer pinnable (uninstalled, hidden from the user)
+    is left out.
+    """
+    if stored is None:
+        return [entry.id for entry in entries if _pinnable(entry) and entry.navPlacement == "top"][:DEFAULT_PINNED]
+    by_id = {entry.id: entry for entry in entries}
+    return [suite_id for suite_id in dict.fromkeys(stored.ids) if suite_id in by_id and _pinnable(by_id[suite_id])]
+
+
+async def with_pins(entries: list[SceneSuiteEntry], user: Any) -> list[SceneSuiteEntry]:
+    """*entries* (the user's listing) with the place of each pinned one; a caller with no account has none."""
+    user_id = getattr(user, "id", None)
+    if not user_id:
+        return entries
+    pins = _effective_pins(await store.get_pins(str(user_id)), entries)
+    order = {suite_id: index for index, suite_id in enumerate(pins)}
+    return [entry.model_copy(update={"pinOrder": order[entry.id]}) if entry.id in order else entry for entry in entries]
+
+
+async def pins_view(user: Any) -> PinsView:
+    return PinsView(ids=_effective_pins(await store.get_pins(_user_id(user)), await list_suites(user)))
+
+
+async def pin(user: Any, suite_id: str) -> PinsView:
+    """Add the scene's tab after the user's other pinned scenes."""
+    user_id = _user_id(user)
+    entries = await list_suites(user)
+    entry = next((item for item in entries if item.id == suite_id), None)
+    if entry is None:
+        raise SceneError(404, NOT_ACCESSIBLE, "scene_not_accessible")
+    if not _pinnable(entry) or entry.locked:
+        raise SceneError(409, "只有已安装、带页面的场景可以置顶。", "scene_not_pinnable")
+
+    def change(stored: Optional[ScenePins]) -> ScenePins:
+        current = _effective_pins(stored, entries)
+        if suite_id in current:
+            return ScenePins(ids=current)
+        return ScenePins(ids=[*current, suite_id])
+
+    return PinsView(ids=(await store.update_pins(user_id, change)).ids)
+
+
+async def unpin(user: Any, suite_id: str) -> PinsView:
+    user_id = _user_id(user)
+    entries = await list_suites(user)
+    pins = await store.update_pins(
+        user_id, lambda stored: ScenePins(ids=[item for item in _effective_pins(stored, entries) if item != suite_id]),
+    )
+    return PinsView(ids=pins.ids)
 
 
 # ── records ──────────────────────────────────────────────────────────────────

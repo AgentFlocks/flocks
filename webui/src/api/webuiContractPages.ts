@@ -51,7 +51,7 @@ export interface WebUIContractWorkspaceListItem {
   locked?: boolean;
   /** The extension's own reason, handed to its `workspace.lockedNotice` component. */
   lockReason?: string | null;
-  /** Where its suite's entry is listed: a top-level tab, or the workbench's SOC menu only. */
+  /** top: its suite had a top-level tab before the scene manager; soc: installed since (see HubSceneSuite). */
   navPlacement?: 'top' | 'soc' | null;
 }
 
