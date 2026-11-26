@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ContextUsageSnapshot } from '@/api/session';
 import type { Message } from '@/types';
-import type { SendWelcomePrompt } from './SessionChat';
+import type { ConversationBottomSlotActions, SendWelcomePrompt } from './SessionChat';
 
 import {
   areChatTimelineItemsRenderEqual,
@@ -2981,6 +2981,142 @@ describe('SessionChat composer controls', () => {
     });
     expect(await screen.findByText('rea_demo')).toBeInTheDocument();
     expect(screen.queryByText('chat.upload.invalidType')).not.toBeInTheDocument();
+  });
+
+  it('lets the host take the files it handles itself, whether picked, dropped or pasted', async () => {
+    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: { uploaded: [{ uploadID: 'prt-notes', name: 'notes.md', mime: 'text/markdown', size: 5, is_text_file: true }] },
+      })
+      : Promise.resolve({ data: {} })));
+    const taken: string[] = [];
+    const interceptFiles = vi.fn((files: File[]) => {
+      files.filter((file) => file.name.endsWith('.zip')).forEach((file) => taken.push(file.name));
+      return files.filter((file) => !file.name.endsWith('.zip'));
+    });
+    const { container } = render(React.createElement(SessionChat, { sessionId: 'sess-1', interceptFiles }));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const box = screen.getByPlaceholderText('请输入消息');
+    const zip = (name: string) => new File(['PK'], name, { type: 'application/zip' });
+
+    fireEvent.change(input, { target: { files: [zip('picked.zip')] } });
+    fireEvent.drop(box, {
+      dataTransfer: { files: [zip('dropped.zip'), new File(['notes'], 'notes.md', { type: 'text/markdown' })], types: ['Files'] },
+    });
+    fireEvent.paste(box, { clipboardData: { files: [zip('pasted.zip')] } });
+
+    expect(taken).toEqual(['picked.zip', 'dropped.zip', 'pasted.zip']);
+    expect(await screen.findByText('notes.md')).toBeInTheDocument();
+    const uploads = clientPostMock.mock.calls.filter(([url]) => url === '/api/workspace/upload');
+    expect(uploads).toHaveLength(1);
+    expect((uploads[0][1] as FormData).getAll('files').map((file) => (file as File).name)).toEqual(['notes.md']);
+    for (const name of ['picked.zip', 'dropped.zip', 'pasted.zip']) {
+      expect(screen.queryByText(name)).not.toBeInTheDocument();
+    }
+  });
+
+  it('sends from the bottom slot without touching the draft, and queues while Rex replies', async () => {
+    let actions!: ConversationBottomSlotActions;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      conversationBottomSlot: (slot: ConversationBottomSlotActions) => { actions = slot; return null; },
+    }));
+    const box = screen.getByPlaceholderText('请输入消息') as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: 'half typed' } });
+
+    await act(async () => {
+      expect(await actions.sendPromptKeepDraft('full result', { displayText: 'Uploaded x.zip' })).toBe(true);
+    });
+    expect(clientPostMock).toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.objectContaining({
+      parts: [{ type: 'text', text: 'full result' }],
+      displayText: 'Uploaded x.zip',
+    }));
+    expect(box.value).toBe('half typed');
+
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+      });
+    });
+    await act(async () => {
+      expect(await actions.sendPromptKeepDraft('second result', { displayText: 'Uploaded y.zip' })).toBe(true);
+    });
+    expect(sessionApiEnqueuePromptMock).toHaveBeenCalledWith('sess-1', expect.objectContaining({
+      parts: [{ type: 'text', text: 'second result' }],
+      displayText: 'Uploaded y.zip',
+    }));
+    expect(box.value).toBe('half typed');
+  });
+
+  it('puts the files a host hands over in the tray, as a drop would', async () => {
+    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: { uploaded: [{ uploadID: 'prt-brief', name: 'brief.md', mime: 'text/markdown', size: 7, is_text_file: true }] },
+      })
+      : Promise.resolve({ data: {} })));
+    let actions!: ConversationBottomSlotActions;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      conversationBottomSlot: (slot: ConversationBottomSlotActions) => { actions = slot; return null; },
+    }));
+
+    act(() => { actions.addFiles([new File(['# Brief'], 'brief.md', { type: 'text/markdown' })]); });
+
+    expect(await screen.findByText('brief.md')).toBeInTheDocument();
+    expect(clientPostMock).toHaveBeenCalledWith('/api/workspace/upload', expect.any(FormData), expect.anything());
+  });
+
+  it('keeps the text and the files of a keyed composer when its conversation is made, and only then', async () => {
+    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: { uploaded: [{ uploadID: 'prt-kept', name: 'brief.md', mime: 'text/markdown', size: 7, is_text_file: true }] },
+      })
+      : Promise.resolve({ data: {} })));
+    const view = render(React.createElement(SessionChat, { sessionId: null, draftKey: 'scene-create:new-1', onCreateAndSend: vi.fn() }));
+    const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File(['# Brief'], 'brief.md', { type: 'text/markdown' })] } });
+    expect(await screen.findByText('brief.md')).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('请输入消息'), { target: { value: 'half typed' } });
+
+    // The host made the conversation (an upload form, not a message): the same composer goes on.
+    view.rerender(React.createElement(SessionChat, { sessionId: 'sess-made', draftKey: 'scene-create:new-1', onCreateAndSend: vi.fn() }));
+    expect(screen.getByText('brief.md')).toBeInTheDocument();
+    expect(screen.getByPlaceholderText('请输入消息')).toHaveValue('half typed');
+    expect(clientDeleteMock).not.toHaveBeenCalled();
+
+    // Another composer (another key): the tray is cleared and its staged upload let go.
+    view.rerender(React.createElement(SessionChat, { sessionId: 'sess-other', draftKey: 'scene-create:other', onCreateAndSend: vi.fn() }));
+    await waitFor(() => expect(screen.queryByText('brief.md')).not.toBeInTheDocument());
+    expect(clientDeleteMock).toHaveBeenCalledWith('/api/workspace/upload/chat/prt-kept');
+  });
+
+  it('treats a new draft key as another composer, whether or not the session changes with it', async () => {
+    let next = 0;
+    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: { uploaded: [{ uploadID: `prt-key-${++next}`, name: 'brief.md', mime: 'text/markdown', size: 7, is_text_file: true }] },
+      })
+      : Promise.resolve({ data: {} })));
+    const attach = (container: HTMLElement) => fireEvent.change(container.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(['# Brief'], 'brief.md', { type: 'text/markdown' })] },
+    });
+    // Same session, another key: the tray goes with the old draft and its staged upload is let go.
+    const view = render(React.createElement(SessionChat, { sessionId: 'sess-1', draftKey: 'task-a' }));
+    attach(view.container);
+    expect(await screen.findByText('brief.md')).toBeInTheDocument();
+    view.rerender(React.createElement(SessionChat, { sessionId: 'sess-1', draftKey: 'task-b' }));
+    await waitFor(() => expect(screen.queryByText('brief.md')).not.toBeInTheDocument());
+    expect(clientDeleteMock).toHaveBeenCalledWith('/api/workspace/upload/chat/prt-key-1');
+    view.unmount();
+
+    // No session yet, the key changes, then a file is added and the conversation is made: it stays.
+    const other = render(React.createElement(SessionChat, { sessionId: null, draftKey: 'scene-create:new-a', onCreateAndSend: vi.fn() }));
+    other.rerender(React.createElement(SessionChat, { sessionId: null, draftKey: 'scene-create:new-b', onCreateAndSend: vi.fn() }));
+    attach(other.container);
+    expect(await screen.findByText('brief.md')).toBeInTheDocument();
+    other.rerender(React.createElement(SessionChat, { sessionId: 'sess-made', draftKey: 'scene-create:new-b', onCreateAndSend: vi.fn() }));
+    expect(screen.getByText('brief.md')).toBeInTheDocument();
+    expect(clientDeleteMock).not.toHaveBeenCalledWith('/api/workspace/upload/chat/prt-key-2');
   });
 
   it('deletes an abandoned staged document when the user removes it', async () => {

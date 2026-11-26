@@ -285,5 +285,6 @@
   "toolsAndModels": "Tools & models",
   "memory": "Memory",
   "socNeedsConfig": "Needs setup",
+  "socCheckFailed": "Check failed",
   "socUncategorized": "Uncategorized"
 }

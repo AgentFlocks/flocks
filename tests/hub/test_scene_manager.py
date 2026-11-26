@@ -37,6 +37,8 @@ Case list (编号 | 场景):
   SM47 pins are per user: until a user chooses, the scenes that had a tab keep it (at most three);
        the user pins as many as they like, only installed scenes with a WebUI; a pinned scene that
        goes leaves its place
+  SM48 a first install waits for its configuration (待配置) only when something is to be filled in:
+       nothing declared, no fields, or none required is checked at once and ready to use
   SM49 卸载并删除: a policy deletes a custom scene it lists deletable, only for a maintainer who may
        see it, once no copy is installed and no other operation runs on it; its refusal is answered
        as it said; with no policy nothing is deletable; a deleted private scene is not named
@@ -425,15 +427,72 @@ async def test_update_refuses_incompatible_configuration(scene_root, secrets):
 
 async def test_use_needs_configuration(scene_root, secrets):
     async with _client() as client:
-        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": []})
+        # Required fields not filled in yet: waiting for its configuration, not usable.
         assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
         refused = await client.post(f"/hub/scene-suites/{SUITE}/use")
-        assert refused.status_code == 409
-        assert (await client.post(f"/hub/scene-suites/{SUITE}/validate")).json()["ok"] is True
+    assert refused.status_code == 409
+
+
+async def test_use_gives_a_session_context(scene_root, secrets):
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": []})
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        # Nothing to fill in: checked at install, usable at once.
         use = (await client.post(f"/hub/scene-suites/{SUITE}/use")).json()
     assert use["kind"] == "session"
     assert SUITE in use["context"] and "skill:demo-skill" in use["context"]
     assert use["title"].endswith(f"{SUITE} 中文")
+
+
+@pytest.mark.parametrize("declaration", [
+    None,
+    {"schemaVersion": "scene.config.v1", "fields": []},
+    {"schemaVersion": "scene.config.v1", "fields": [{"key": "note", "label": "备注", "type": "string", "required": False}]},
+], ids=["undeclared", "no-fields", "optional-only"])
+async def test_first_install_with_nothing_to_fill_is_ready(scene_root, secrets, declaration):
+    """SM48: only a scene with something to fill in waits for its configuration (待配置)."""
+    async with _client() as client:
+        _write_root(scene_root, declaration=declaration)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        suite = await _suite(client)
+        records = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()
+    assert suite["installed"] is True and suite["navPlacement"] == "soc"
+    assert suite["configState"] == "validated" and suite["configured"] is True
+    # The check is part of the install, not an operation of its own.
+    assert [item["type"] for item in records["items"]] == ["install"]
+
+
+async def test_first_install_with_nothing_to_fill_whose_check_fails_says_so(scene_root, secrets, monkeypatch):
+    """SM48: nothing to fill in, but its check does not pass (an optional workspace that could not be
+    put in place): checked failed at once, not usable; a check that cannot run leaves it waiting."""
+    from flocks.hub import installer
+    from flocks.hub.scenes import service
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root, _NO_TITLE, optional=True)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        suite = await _suite(client)
+        refused = await client.post(f"/hub/scene-suites/{SUITE}/use")
+    assert suite["configState"] == "failed" and suite["configured"] is False
+    assert refused.status_code == 409
+
+
+@pytest.mark.parametrize("step", ["_nothing_to_fill", "_run_validation"])
+async def test_first_install_stands_when_its_check_cannot_run(scene_root, secrets, monkeypatch, step):
+    from flocks.hub.scenes import service
+
+    async def broken(*args, **kwargs):
+        raise OSError("configuration store unreadable")
+
+    _write_root(scene_root, declaration=None)
+    monkeypatch.setattr(service, step, broken)
+    async with _client() as client:
+        installed = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        suite = await _suite(client)
+    assert installed.status_code == 200, installed.text
+    assert suite["installed"] is True and suite["configState"] == "unconfigured"
 
 
 def test_changelog_and_value_checks():

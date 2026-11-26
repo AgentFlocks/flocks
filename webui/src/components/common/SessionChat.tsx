@@ -176,7 +176,16 @@ interface GoalBannerState {
 }
 
 export interface ConversationBottomSlotActions {
+  /** Sends ``text`` in place of the draft: the message box and its attachments are cleared. */
   sendPrompt: (text: string, options?: PromptDisplayOptions) => void;
+  /**
+   * Sends ``text`` as the user's message and leaves the message box as it is (what the user is
+   * typing and the files in its tray stay): at once while the conversation is idle, queued while
+   * it replies. False when nothing was accepted (no conversation yet, another send in flight).
+   */
+  sendPromptKeepDraft: SendWelcomePrompt;
+  /** Puts files in the message box's tray, as if the user had dropped them on it. */
+  addFiles: (files: File[]) => void;
   setInput: (text: string) => void;
   focusInput: () => void;
   sending: boolean;
@@ -364,6 +373,11 @@ export interface SessionChatProps {
    * samples once the REA plugin is installed; the server applies the same rule).
    */
   allowAnyUpload?: boolean;
+  /**
+   * Files the host takes itself before they become attachments (dropped on the message box,
+   * picked from its file picker or pasted): returns the ones left for the tray.
+   */
+  interceptFiles?: (files: File[]) => File[];
   /**
    * Text to put into the message box once per ``id`` (the REA entry's guide):
    * the user edits and sends it, nothing is sent here.
@@ -1985,6 +1999,7 @@ export default function SessionChat({
   onOpenContext,
   supportsVision,
   allowAnyUpload = false,
+  interceptFiles,
   composerPrefill,
   onComposerPrefillApplied,
   toolbarSlot,
@@ -2064,6 +2079,9 @@ export default function SessionChat({
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const attachmentsMountedRef = useRef(true);
   const attachmentScopeRef = useRef(0);
+  // The host's latest choice of the files it takes itself (see ``interceptFiles``).
+  const interceptFilesRef = useRef(interceptFiles);
+  interceptFilesRef.current = interceptFiles;
   const uploadOwnershipRef = useRef(new Map<string, UploadOwnership>());
   // Update the live draft synchronously, not on the next render. Upload responses,
   // cancellation and unmount can all run before React commits the tray update.
@@ -3372,11 +3390,23 @@ export default function SessionChat({
     }
   }, [agentName, sending, isStreaming]);
 
+  // The tray belongs to its composer. A stable ``draftKey`` names one composer, which stays the same
+  // when its session changes (a conversation made after the user started writing, or a task's
+  // session arriving): its text is kept under that key, and so are the files in its tray. Another
+  // key, or a session change without a key, is another composer: the tray is cleared.
+  const trayOwnerRef = useRef({ draftKey, sessionId });
+  useEffect(() => {
+    const previous = trayOwnerRef.current;
+    trayOwnerRef.current = { draftKey, sessionId };
+    if (previous.draftKey === draftKey && previous.sessionId === sessionId) return;
+    if (draftKey !== undefined && previous.draftKey === draftKey) return;
+    attachmentScopeRef.current += 1;
+    discardAttachments();
+  }, [draftKey, sessionId, discardAttachments]);
+
   // Reset state on session change
   useEffect(() => {
     setIsStreaming(false);
-    attachmentScopeRef.current += 1;
-    discardAttachments();
     setIsDragOver(false);
     setIsCompacting(false);
     setCompactingMessage('');
@@ -3647,7 +3677,8 @@ export default function SessionChat({
     }
   }, [disposeUpload, setAttachments, updateAttachment, t]);
 
-  const queueFilesForUpload = useCallback((files: File[], { imageBlocked = false }: { imageBlocked?: boolean } = {}) => {
+  const queueFilesForUpload = useCallback((picked: File[], { imageBlocked = false }: { imageBlocked?: boolean } = {}) => {
+    const files = interceptFilesRef.current ? interceptFilesRef.current(picked) : picked;
     if (files.length === 0) return;
     const validDocEntries: Array<{ id: string; file: File }> = [];
     const validImageFiles: Array<{ id: string; file: File }> = [];
@@ -5153,6 +5184,8 @@ export default function SessionChat({
                 {typeof conversationBottomSlot === 'function'
                   ? conversationBottomSlot({
                     sendPrompt: (text, options) => { void handleComposerPrompt(text, options); },
+                    sendPromptKeepDraft: sendWelcomePrompt,
+                    addFiles: (files) => { if (!transport) queueFilesForUpload(files); },
                     setInput: (text) => {
                       setInput(text);
                       requestAnimationFrame(() => textareaRef.current?.focus());

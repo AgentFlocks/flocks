@@ -194,7 +194,14 @@ export default function SceneWorkbench({ suite, zh, onConfigChanged }: {
             description={t('workbench.description')}
             groups={[{ title: t('workbench.guideGroup'), actions }]}
             onStartPrompt={(prompt) => fill(prompt)}
-          />
+          >
+            {/* The check kept from the last run (an install's own, too): why the scene cannot be used. */}
+            {suite.configState === 'failed' && config?.validation && !config.validation.ok && (
+              <p role="alert" data-testid="scene-workbench-check-failed" className="mb-3 w-full rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-left text-xs leading-5 text-amber-800">
+                {config.validation.message || config.validation.checks.filter((check) => !check.ok).map((check) => check.detail || check.label).join('；')}
+              </p>
+            )}
+          </GuidedCreatePanel>
         )}
         conversationBottomSlot={({ sending, streaming, hasMessages }) => (
           hasMessages ? (

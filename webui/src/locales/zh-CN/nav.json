@@ -282,5 +282,6 @@
   "toolsAndModels": "工具与模型",
   "memory": "记忆",
   "socNeedsConfig": "待配置",
+  "socCheckFailed": "验证未通过",
   "socUncategorized": "未分类"
 }
