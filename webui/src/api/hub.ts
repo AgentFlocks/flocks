@@ -170,6 +170,8 @@ export interface HubSceneSuite {
   /** builtin; custom: enterprise (everyone sees it) or private (only who added it). */
   visibility?: 'builtin' | 'enterprise' | 'private';
   ownerName?: string | null;
+  /** A custom scene the extension that added it can delete (卸载并删除); set by that extension. */
+  deletable?: boolean;
   tags?: string[];
   useCases?: string[];
   trust?: string;

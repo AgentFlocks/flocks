@@ -39,6 +39,9 @@ Case list (编号 | 场景):
        goes leaves its place
   SM48 a first install waits for its configuration (待配置) only when something is to be filled in:
        nothing declared, no fields, or none required is checked at once and ready to use
+  SM49 卸载并删除: a policy deletes a custom scene it lists deletable, only for a maintainer who may
+       see it, once no copy is installed and no other operation runs on it; its refusal is answered
+       as it said; with no policy nothing is deletable; a deleted private scene is not named
 """
 
 from __future__ import annotations
@@ -3630,6 +3633,145 @@ async def test_sm46_uninstalling_leaves_an_optional_part_installed_on_its_own(sc
     assert removed.status_code == 200, removed.text
     assert local.get_record("skill", later) is not None and local.infer_local_install("skill", later) is not None
     assert local.get_record("skill", taken) is None
+
+
+class _Deleting:
+    """An extension that added SUITE: lists it deletable and deletes it (optionally hiding it from others)."""
+
+    def __init__(self, *, holds: bool = True, refusal=None, private: bool = False):
+        self.calls: list[tuple[str, str]] = []
+        self.holds = holds
+        self.refusal = refusal
+        self.private = private
+
+    async def decorate_scene_suites(self, suites):
+        return [suite.model_copy(update={"origin": "custom", "deletable": True}) if suite.id == SUITE else suite for suite in suites]
+
+    async def hidden_plugins(self, user):
+        # Private to the administrator: hidden from everyone else (the change event asks as nobody).
+        return {("component", SUITE)} if self.private and getattr(user, "id", None) != ADMIN.id else set()
+
+    async def delete_scene(self, suite_id, user):
+        self.calls.append((suite_id, getattr(user, "id", None)))
+        if self.refusal is not None:
+            raise self.refusal
+        deleted = self.holds and suite_id == SUITE
+        if deleted:
+            # Deleted, a private scene is hidden from nobody any more (as the enterprise policy does).
+            self.private = False
+        return deleted
+
+
+def _registered(policy):
+    class _Scope:
+        def __enter__(self):
+            register_hub_access_policy(policy)
+            return policy
+
+        def __exit__(self, *exc):
+            unregister_hub_access_policy(policy)
+
+    return _Scope()
+
+
+async def test_sm49_a_custom_scene_is_deleted_once_it_is_uninstalled(scene_root, secrets, monkeypatch):
+    from flocks.hub.scenes import store as scene_store
+
+    events: list[dict] = []
+
+    async def record(event_type, payload):
+        if event_type == "hub.scene_suites.changed":
+            events.append(payload)
+
+    monkeypatch.setattr("flocks.server.routes.event.publish_event", record)
+    with _registered(_Deleting()) as policy:
+        async with _client() as admin, _client(MEMBER) as member:
+            listed = await _suite(admin)
+            assert listed["deletable"] is True and listed["origin"] == "custom"
+            assert (await admin.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+            installed = await admin.delete(f"/hub/scene-suites/{SUITE}")
+            assert installed.status_code == 409 and installed.json()["detail"]["code"] == "scene_still_installed"
+            refused = await member.delete(f"/hub/scene-suites/{SUITE}")
+            assert refused.status_code == 403 and refused.json()["detail"]["code"] == "scene_forbidden"
+            assert policy.calls == []
+            assert (await admin.delete(f"/hub/plugins/component/{SUITE}")).status_code == 200
+            # An instance a stopped install left behind goes with the scene.
+            await scene_store.update_instance(SUITE, lambda current: current)
+            events.clear()
+            deleted = await admin.delete(f"/hub/scene-suites/{SUITE}")
+            assert deleted.status_code == 200, deleted.text
+            assert deleted.json() == {"deleted": True}
+    assert policy.calls == [(SUITE, ADMIN.id)]
+    assert await scene_store.get_instance(SUITE) is None
+    assert events == [{"action": "delete", "suiteId": SUITE}]
+
+
+async def test_sm49_nothing_is_deletable_without_a_policy_that_lists_it(scene_root):
+    async with _client() as admin:
+        assert (await _suite(admin))["deletable"] is False
+        refused = await admin.delete(f"/hub/scene-suites/{SUITE}")
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_not_deletable"
+        assert (await admin.delete("/hub/scene-suites/no-such-scene")).status_code == 404
+    # Listed deletable by a policy that turns out not to hold it: not deleted either.
+    with _registered(_Deleting(holds=False)) as policy:
+        async with _client() as admin:
+            refused = await admin.delete(f"/hub/scene-suites/{SUITE}")
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_not_deletable"
+    assert policy.calls == [(SUITE, ADMIN.id)]
+
+
+async def test_sm49_a_refusal_is_answered_as_the_policy_said(scene_root):
+    from flocks.hub.access import SceneDeletionRefused
+
+    refusal = SceneDeletionRefused(409, "这个场景带来的能力还被其他自定义场景引用，不能删除。", "scene_parts_referenced")
+    with _registered(_Deleting(refusal=refusal)):
+        async with _client() as admin:
+            refused = await admin.delete(f"/hub/scene-suites/{SUITE}")
+    assert refused.status_code == 409
+    assert refused.json()["detail"] == {"code": "scene_parts_referenced", "message": refusal.message}
+
+
+async def test_sm49_a_delete_waits_for_the_operation_running_on_the_scene(scene_root):
+    from flocks.hub.scenes import service as scene_service
+
+    with _registered(_Deleting()) as policy:
+        async with _client() as admin:
+            operation = scene_service.claim_operation(SUITE)
+            try:
+                busy = await admin.delete(f"/hub/scene-suites/{SUITE}")
+                assert busy.status_code == 409 and busy.json()["detail"]["code"] == "scene_busy"
+            finally:
+                scene_service.release_operation(SUITE, operation)
+            assert policy.calls == []
+            assert (await admin.delete(f"/hub/scene-suites/{SUITE}")).status_code == 200
+            # The delete let go of the scene: an install may claim it now.
+            scene_service.release_operation(SUITE, scene_service.claim_operation(SUITE))
+
+
+async def test_sm49_a_deleted_private_scene_is_not_named(scene_root, monkeypatch):
+    events: list[dict] = []
+
+    async def record(event_type, payload):
+        if event_type == "hub.scene_suites.changed":
+            events.append(payload)
+
+    monkeypatch.setattr("flocks.server.routes.event.publish_event", record)
+    with _registered(_Deleting(private=True)):
+        async with _client() as admin:
+            assert (await admin.delete(f"/hub/scene-suites/{SUITE}")).status_code == 200
+    assert events == [{"action": "delete"}]
+
+
+async def test_sm49_a_scene_hidden_from_the_user_is_not_there_to_delete(scene_root):
+    class _HiddenFromAdmin(_Deleting):
+        async def hidden_plugins(self, user):
+            return {("component", SUITE)}
+
+    with _registered(_HiddenFromAdmin()) as policy:
+        async with _client() as admin:
+            refused = await admin.delete(f"/hub/scene-suites/{SUITE}")
+    assert refused.status_code == 404 and refused.json()["detail"]["code"] == "scene_not_accessible"
+    assert policy.calls == []
 
 
 async def test_sm47_pins_per_user_default_to_former_tabs(scene_root, monkeypatch):

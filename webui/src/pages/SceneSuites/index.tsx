@@ -20,8 +20,10 @@ import {
   displayName,
   filterScenes,
   groupCounts,
+  isDeletable,
   isInstalled,
   isPinned,
+  isRemoval,
   pageCount,
   pageOf,
   sourceCounts,
@@ -45,6 +47,7 @@ import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
 import SceneDrawer, { type DetailTab, type DrawerTab } from './components/SceneDrawer';
 import SceneGroupsPanel, { SCENE_DRAG_TYPE } from './components/SceneGroupsPanel';
 import SceneTable from './components/SceneTable';
+import UninstallDialog, { type UninstallMode } from './components/UninstallDialog';
 import { openSceneForUse } from './useScene';
 import { setScenePinned } from './pins';
 
@@ -76,6 +79,8 @@ export default function SceneSuitesPage() {
   const [groupDialog, setGroupDialog] = useState<GroupDialogState | null>(null);
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupError, setGroupError] = useState<string | null>(null);
+  // 卸载 of a custom scene that can be deleted: 仅卸载 or 卸载并删除, answered once.
+  const [uninstallAsk, setUninstallAsk] = useState<{ description: string; resolve: (mode: UninstallMode | null) => void } | null>(null);
   const protectedUpdate = useProtectedHubUpdate();
   // A page kept alive in a hidden tab must not move the address bar of the tab on screen.
   const paneActive = useContext(PaneActiveContext);
@@ -183,8 +188,10 @@ export default function SceneSuitesPage() {
   }, []);
 
   const startOperation = useCallback((progress: OperationProgress) => {
-    // One window per scene and kind: a new attempt replaces the finished one.
-    setOperations((current) => [...current.filter((item) => !(item.suiteId === progress.suiteId && item.kind === progress.kind && item.status !== 'running')), progress]);
+    // One window per scene and kind (the kinds that take a scene away count as one): a new attempt
+    // replaces the finished one.
+    const sameKind = (kind: OperationProgress['kind']) => kind === progress.kind || (isRemoval(kind) && isRemoval(progress.kind));
+    setOperations((current) => [...current.filter((item) => !(item.suiteId === progress.suiteId && sameKind(item.kind) && item.status !== 'running')), progress]);
   }, []);
 
   const finished = useCallback(async () => {
@@ -252,19 +259,94 @@ export default function SceneSuitesPage() {
     }
   }, [finished, patchOperation, protectedUpdate, startOperation, t, toast, zh]);
 
-  const runUninstall = useCallback(async (suite: HubSceneSuite) => {
+  const askUninstall = useCallback((description: string) => new Promise<UninstallMode | null>((resolve) => {
+    setUninstallAsk((current) => {
+      // A newer request replaces an unanswered one; the older caller gets "cancel".
+      current?.resolve(null);
+      return { description, resolve };
+    });
+  }), []);
+
+  const answerUninstall = useCallback((mode: UninstallMode | null) => {
+    setUninstallAsk((current) => {
+      current?.resolve(mode);
+      return null;
+    });
+  }, []);
+
+  // 卸载并删除: the uninstall, then the scene leaves the scene manager. Confirmed in 卸载's dialog.
+  const runUninstallDelete = useCallback(async (suite: HubSceneSuite) => {
+    const name = displayName(suite, zh);
+    if (drawerSuiteId === suite.id) setDrawer(null);
+    const progress = createOperation('uninstallDelete', suite.id, name, suite.installedVersion);
+    startOperation(progress);
+    let uninstalled = false;
+    try {
+      patchOperation(progress.key, (current) => advanceOperation(current, 'removeParts'));
+      await hubAPI.uninstall('component', suite.id);
+      uninstalled = true;
+      patchOperation(progress.key, (current) => advanceOperation(current, 'deletePackage'));
+      await sceneSuitesAPI.remove(suite.id);
+      patchOperation(progress.key, (current) => completeOperation(current));
+      toast.success(t('toast.uninstalledDeleted', { name }));
+    } catch (err) {
+      const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
+      // Uninstalled already: the scene stays listed as not installed, and 删除 (or 重试) deletes it.
+      patchOperation(progress.key, (current) => failOperation(current, uninstalled ? t('progress.deleteAfterUninstall', { message }) : message));
+      toast.error(uninstalled ? t('toast.deleteFailedUninstalled', { name }) : t('toast.uninstallFailed', { name }), message);
+    } finally {
+      await finished();
+    }
+  }, [drawerSuiteId, finished, patchOperation, setDrawer, startOperation, t, toast, zh]);
+
+  // 删除 of a custom scene that is not installed (never installed, only uninstalled, or a 卸载并删除 whose delete failed).
+  const runDelete = useCallback(async (suite: HubSceneSuite) => {
     const name = displayName(suite, zh);
     const ok = await confirm({
-      title: t('confirm.uninstallTitle'),
-      description: t('confirm.uninstallBody', {
-        name,
-        version: `v${suite.installedVersion || suite.version}`,
-        entry: suite.hasWebui ? t('confirm.uninstallEntryWebui') : '',
-      }),
-      confirmText: t('confirm.uninstallConfirm'),
+      title: t('confirm.deleteTitle'),
+      description: t('confirm.deleteBody', { name, version: `v${suite.version}` }),
+      confirmText: t('confirm.deleteConfirm'),
       variant: 'danger',
     });
     if (!ok) return;
+    if (drawerSuiteId === suite.id) setDrawer(null);
+    const progress = createOperation('delete', suite.id, name, suite.version);
+    startOperation(progress);
+    try {
+      patchOperation(progress.key, (current) => advanceOperation(current, 'deletePackage'));
+      await sceneSuitesAPI.remove(suite.id);
+      patchOperation(progress.key, (current) => completeOperation(current));
+      toast.success(t('toast.deleted', { name }));
+    } catch (err) {
+      const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
+      patchOperation(progress.key, (current) => failOperation(current, message));
+      toast.error(t('toast.deleteFailed', { name }), message);
+    } finally {
+      await finished();
+    }
+  }, [confirm, drawerSuiteId, finished, patchOperation, setDrawer, startOperation, t, toast, zh]);
+
+  const runUninstall = useCallback(async (suite: HubSceneSuite) => {
+    const name = displayName(suite, zh);
+    const description = t('confirm.uninstallBody', {
+      name,
+      version: `v${suite.installedVersion || suite.version}`,
+      entry: suite.hasWebui ? t('confirm.uninstallEntryWebui') : '',
+    });
+    // A custom scene its extension can delete offers 仅卸载 and 卸载并删除; any other, the plain confirmation.
+    const mode: UninstallMode | null = isDeletable(suite)
+      ? await askUninstall(description)
+      : (await confirm({
+        title: t('confirm.uninstallTitle'),
+        description,
+        confirmText: t('confirm.uninstallConfirm'),
+        variant: 'danger',
+      })) ? 'uninstall' : null;
+    if (mode === null) return;
+    if (mode === 'delete') {
+      await runUninstallDelete(suite);
+      return;
+    }
     if (drawerSuiteId === suite.id) setDrawer(null);
     const progress = createOperation('uninstall', suite.id, name, suite.installedVersion);
     startOperation(progress);
@@ -280,7 +362,7 @@ export default function SceneSuitesPage() {
     } finally {
       await finished();
     }
-  }, [confirm, drawerSuiteId, finished, patchOperation, setDrawer, startOperation, t, toast, zh]);
+  }, [askUninstall, confirm, drawerSuiteId, finished, patchOperation, runUninstallDelete, setDrawer, startOperation, t, toast, zh]);
 
   const toggle = useCallback(async (suite: HubSceneSuite) => {
     const name = displayName(suite, zh);
@@ -347,9 +429,10 @@ export default function SceneSuitesPage() {
     },
     onToggle: (suite) => { void toggle(suite); },
     onUninstall: (suite) => { void runUninstall(suite); },
+    onDelete: (suite) => { void runDelete(suite); },
     onGroup: (suite) => { setGroupError(null); setGroupDialog({ mode: 'move', suiteId: suite.id }); },
     onPin: (suite) => { void togglePin(suite); },
-  }), [runInstall, runUninstall, setDrawer, showProgress, toggle, togglePin]);
+  }), [runDelete, runInstall, runUninstall, setDrawer, showProgress, toggle, togglePin]);
 
   const groupAction = useCallback(async (run: () => Promise<{ data: SceneGroups }>) => {
     setGroupBusy(true);
@@ -568,11 +651,22 @@ export default function SceneSuitesPage() {
         onRetry={(progress) => {
           const suite = suites.find((item) => item.id === progress.suiteId);
           if (!suite) return;
+          // A removal is retried from the step that failed: once its uninstall is done, only the delete.
+          const failedStep = progress.steps.find((step) => step.status === 'failed')?.id;
           if (progress.kind === 'install') void runInstall(suite);
           else if (progress.kind === 'update') void runUpdate(suite);
+          else if (progress.kind === 'delete' || failedStep === 'deletePackage') void runDelete(suite);
           else if (isInstalled(suite)) void runUninstall(suite);
         }}
       />
+
+      {uninstallAsk && (
+        <UninstallDialog
+          description={uninstallAsk.description}
+          onCancel={() => answerUninstall(null)}
+          onConfirm={(mode) => answerUninstall(mode)}
+        />
+      )}
     </div>
   );
 }

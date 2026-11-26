@@ -24,7 +24,25 @@ export interface SceneFilters {
 export const DEFAULT_FILTERS: SceneFilters = { query: '', source: 'all', group: 'all', install: [], enable: [] };
 export const PAGE_SIZE_OPTIONS = [12, 24, 48] as const;
 
-export type OperationKind = 'install' | 'update' | 'uninstall';
+/** uninstallDelete: 卸载并删除 (uninstall, then delete); delete: a custom scene that is not installed. */
+export type OperationKind = 'install' | 'update' | 'uninstall' | 'uninstallDelete' | 'delete';
+
+/** The operations that take a scene away (no part list, a retry only after a failure). */
+export function isRemoval(kind: OperationKind): boolean {
+  return kind === 'uninstall' || kind === 'uninstallDelete' || kind === 'delete';
+}
+
+/** The badge (and dock status) key of a running operation. */
+export function runningKey(kind: OperationKind): 'installing' | 'updating' | 'uninstalling' | 'deleting' {
+  if (kind === 'install') return 'installing';
+  if (kind === 'update') return 'updating';
+  return kind === 'delete' ? 'deleting' : 'uninstalling';
+}
+
+/** A custom scene its extension can delete (卸载并删除, or 删除 when it is not installed). */
+export function isDeletable(suite: HubSceneSuite): boolean {
+  return suite.origin === 'custom' && suite.deletable === true;
+}
 
 export interface RunningOperation {
   suiteId: string;
@@ -192,7 +210,7 @@ export function statusBadges(suite: HubSceneSuite, running: RunningOperation | n
   if (lock) return [{ key: lock === 'edition' ? 'proRequired' : 'unlicensed', tone: 'gray' }];
   const badges: SceneBadge[] = [];
   if (running?.status === 'running') {
-    badges.push({ key: running.kind === 'install' ? 'installing' : running.kind === 'update' ? 'updating' : 'uninstalling', tone: 'blue' });
+    badges.push({ key: runningKey(running.kind), tone: 'blue' });
   } else if (!isInstalled(suite)) {
     badges.push({ key: 'notInstalled', tone: 'gray' });
   } else if (suite.state === 'partial') {
@@ -248,12 +266,19 @@ export function opensInTab(suite: HubSceneSuite): boolean {
   return canPin(suite) && suite.enabled !== false && suite.configured !== false;
 }
 
-/** Which icons the card's footer offers (the table has no uninstall: it is a card action). */
-export function cardIcons(suite: HubSceneSuite, running: RunningOperation | null): { uninstall: boolean; group: boolean; edit: boolean } {
-  if (isComingSoon(suite)) return { uninstall: false, group: false, edit: false };
+/**
+ * Which icons the card's footer offers (the table has neither uninstall nor delete: they are
+ * card actions). A custom scene that is not installed offers 删除 where an installed one offers 卸载.
+ */
+export function cardIcons(
+  suite: HubSceneSuite,
+  running: RunningOperation | null,
+): { uninstall: boolean; remove: boolean; group: boolean; edit: boolean } {
+  if (isComingSoon(suite)) return { uninstall: false, remove: false, group: false, edit: false };
   const installed = isInstalled(suite) && !suite.locked;
   return {
     uninstall: installed,
+    remove: !isInstalled(suite) && !suite.locked && isDeletable(suite),
     group: true,
     edit: installed && suite.configured === true && running?.status !== 'running',
   };

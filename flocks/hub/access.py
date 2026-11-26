@@ -2,8 +2,9 @@
 
 A registered policy may refuse to install a hub plugin, add what it knows
 about each scene suite to the suite listing, refuse to serve a WebUI page,
-leave pages out of the page listing and lock workspaces.  With no policy
-registered everything installs, opens and is listed as it is.
+leave pages out of the page listing, lock workspaces and delete the scene
+suites it added.  With no policy registered everything installs, opens and
+is listed as it is, and no scene suite is deleted.
 
 A policy implements any of these (all optional):
 
@@ -11,7 +12,8 @@ A policy implements any of these (all optional):
   plugin may not be installed or updated now;
 * ``async decorate_scene_suites(suites) -> list``: the suite listing as the
   policy sees it -- copies with ``locked``, ``lockReason`` or
-  ``annotations`` filled in;
+  ``annotations`` filled in (and ``origin``, ``deletable`` and the like for
+  the suites it added);
 * ``async page_refusal(page_id, store) -> PageRefusal | None``: why a page,
   its assets, data contracts and server code may not be served now (*store*
   is the page store the routes serve from);
@@ -27,6 +29,13 @@ A policy implements any of these (all optional):
   stands: a value that differs whenever that answer may have changed (who
   owns what was registered or revoked).  A policy that hides nothing it ever
   stops hiding need not tell it;
+* ``async delete_scene(suite_id, user) -> bool``: delete a scene suite the
+  policy added to the catalog (卸载并删除: its package and the parts it
+  brought), False when the suite is none of its own; a refusal raises
+  :class:`SceneDeletionRefused`.  The scene manager asks only for a suite
+  the user may see and maintain, that has no installed copy, with the
+  suite's operation claimed (nothing installs it meanwhile).  A policy that
+  lists suites as ``deletable`` implements it;
 * ``contents_changed()``: hub content was installed, updated, removed or
   imported, for policies that keep caches.
 
@@ -131,6 +140,24 @@ async def hidden_plugins(user: Any) -> set[tuple[str, str]]:
     return hidden
 
 
+class SceneDeletionRefused(Exception):
+    """A policy refuses to delete a scene suite it added; ``status`` is the HTTP status to answer with."""
+
+    def __init__(self, status: int, message: str, code: str = "scene_delete_refused"):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.code = code
+
+
+async def delete_scene(suite_id: str, user: Any) -> bool:
+    """Have the policy that added *suite_id* delete it; False when no policy holds it."""
+    for method in _methods("delete_scene"):
+        if await method(suite_id, user):
+            return True
+    return False
+
+
 class VisibilityChanging(Exception):
     """What the policies hide kept changing while hub content was read: nothing read is answered."""
 
@@ -179,10 +206,12 @@ def contents_changed() -> None:
 
 __all__ = [
     "PageRefusal",
+    "SceneDeletionRefused",
     "VisibilityChanging",
     "consistent",
     "contents_changed",
     "decorate_scene_suites",
+    "delete_scene",
     "generation",
     "hidden_pages",
     "hidden_plugins",
