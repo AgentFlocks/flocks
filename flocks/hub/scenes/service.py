@@ -73,6 +73,8 @@ NOT_ACCESSIBLE = "场景不可访问"
 UNLICENSED_DETAIL = "当前场景尚未获得有效授权，请先申请授权后查看详情。"
 COMING_SOON = "该场景即将上线，敬请期待。"
 BUSY = "该场景正在安装、更新或卸载，请等这次操作结束后再试。"
+NOT_DELETABLE = "只有自定义场景可以删除。"
+STILL_INSTALLED = "场景还没有卸载，请先卸载再删除。"
 
 
 # ── one change at a time per suite ───────────────────────────────────────────
@@ -168,6 +170,8 @@ class SceneSuiteEntry(BaseModel):
     origin: SceneOrigin = "builtin"
     visibility: SceneVisibility = "builtin"
     ownerName: Optional[str] = None
+    # A custom scene its policy can delete (卸载并删除, see delete_suite): set by that policy.
+    deletable: bool = False
     tags: list[str] = Field(default_factory=list)
     useCases: list[str] = Field(default_factory=list)
     trust: str = "community"
@@ -1078,6 +1082,44 @@ async def after_uninstall(suite_id: str) -> None:
         await store.delete_instance(suite_id)
 
 
+async def delete_suite(suite_id: str, user: Any) -> None:
+    """Delete a custom scene that is not installed: 卸载并删除 asks for it once the uninstall is done,
+    and a custom scene never installed (or only uninstalled) is deleted the same way.
+
+    The policy that added the scene deletes what it keeps of it (``flocks.hub.access.delete_scene``);
+    checked first: the user maintains scenes and may see this one, the policy lists it deletable,
+    and, with the suite's operation claimed and its lock held (no install, update or uninstall
+    runs on it meanwhile), no copy of it is installed.  What the scene manager keeps of it goes as
+    after an uninstall: an instance left behind is removed, its configuration archive and
+    operation records stay.
+    """
+    _require_maintainer(user)
+    entry = await get_suite(suite_id, user)
+    if not entry.deletable:
+        raise SceneError(409, NOT_DELETABLE, "scene_not_deletable")
+    # Asked before: once the scene is deleted nothing hides it, and a private scene's id stays unsaid.
+    named = await _seen_by_everyone(suite_id)
+    operation_id = claim_operation(suite_id)
+    try:
+        async with scene_lock(suite_id):
+            # Read again with the suite claimed: an install that ended meanwhile counts.
+            entry = await get_suite(suite_id, user)
+            if not entry.deletable:
+                raise SceneError(409, NOT_DELETABLE, "scene_not_deletable")
+            if entry.installed or _installed_version(suite_id) is not None:
+                raise SceneError(409, STILL_INSTALLED, "scene_still_installed")
+            try:
+                deleted = await hub_access.delete_scene(suite_id, user)
+            except hub_access.SceneDeletionRefused as exc:
+                raise SceneError(exc.status, exc.message, exc.code) from exc
+            if not deleted:
+                raise SceneError(409, NOT_DELETABLE, "scene_not_deletable")
+            await store.delete_instance(suite_id)
+    finally:
+        release_operation(suite_id, operation_id)
+    await notify_changed(suite_id, "delete", named=named)
+
+
 def _installed_version(suite_id: str) -> Optional[str]:
     record = local.get_record("component", suite_id)
     return record.version if record else None
@@ -1187,20 +1229,25 @@ async def _seen_by_everyone(suite_id: str) -> bool:
     return ("component", suite_id) not in hidden
 
 
-async def publish_changed(suite_id: str, action: str) -> None:
-    """Tell open pages a suite changed; a suite some users may not see is not named."""
+async def publish_changed(suite_id: str, action: str, *, named: Optional[bool] = None) -> None:
+    """Tell open pages a suite changed; a suite some users may not see is not named.
+
+    *named*: whether it may be named, when that was asked before the change (a deleted suite).
+    """
     from flocks.server.routes.event import publish_event
 
     payload: dict[str, Any] = {"action": action}
-    if await _seen_by_everyone(suite_id):
+    if named is None:
+        named = await _seen_by_everyone(suite_id)
+    if named:
         payload["suiteId"] = suite_id
     await publish_event("hub.scene_suites.changed", payload)
 
 
-async def notify_changed(suite_id: str, action: str) -> None:
+async def notify_changed(suite_id: str, action: str, *, named: Optional[bool] = None) -> None:
     hub_access.contents_changed()
     try:
-        await publish_changed(suite_id, action)
+        await publish_changed(suite_id, action, named=named)
     except Exception as exc:
         log.warning("hub.scenes.notify_failed", {"suiteId": suite_id, "error": str(exc)})
 

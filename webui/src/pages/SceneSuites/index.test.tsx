@@ -36,6 +36,7 @@ const { hubAPI, sceneSuitesAPI, extensionRegistry, toast, confirm, chatMounts } 
     moveToGroup: vi.fn(),
     use: vi.fn(),
     attachSession: vi.fn(),
+    remove: vi.fn(),
   },
   extensionRegistry: {
     routes: [],
@@ -175,6 +176,7 @@ describe('SceneSuitesPage', () => {
     hubAPI.installStream.mockResolvedValue(undefined);
     hubAPI.updateStream.mockResolvedValue(undefined);
     hubAPI.uninstall.mockResolvedValue({});
+    sceneSuitesAPI.remove.mockResolvedValue({ data: { deleted: true } });
     sceneSuitesAPI.groups.mockResolvedValue({ data: { groups: [], members: {} } });
     sceneSuitesAPI.setEnabled.mockResolvedValue({ data: {} });
     sceneSuitesAPI.config.mockResolvedValue({ data: { suiteId: 'x', declared: false, fields: [], values: {}, version: 0, missing: [], problems: {}, versions: [] } });
@@ -301,6 +303,125 @@ describe('SceneSuitesPage', () => {
     await userEvent.click(within(card('device-inspection')).getByRole('button', { name: 'actions.uninstall' }));
     await waitFor(() => expect(hubAPI.uninstall).toHaveBeenCalledWith('component', 'device-inspection'));
     expect(confirm).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'confirm.uninstallTitle', variant: 'danger' }));
+  });
+
+  describe('a custom scene its extension can delete', () => {
+    const DELETABLE = { ...CUSTOM_OLD, deletable: true };
+    const DELETABLE_AVAILABLE = { ...CUSTOM_AVAILABLE, deletable: true };
+
+    beforeEach(() => {
+      hubAPI.sceneSuites.mockResolvedValue({ data: [DELETABLE, DELETABLE_AVAILABLE, INSTALLED, CUSTOM_NEW] });
+    });
+
+    async function openUninstall(): Promise<HTMLElement> {
+      renderPage();
+      await screen.findByText('custom-old-名称');
+      await userEvent.click(within(card('custom-old')).getByRole('button', { name: 'actions.uninstall' }));
+      return screen.findByTestId('scene-uninstall-dialog');
+    }
+
+    it('offers 仅卸载 (preselected) and 卸载并删除 in place of the plain confirmation', async () => {
+      const dialog = await openUninstall();
+      expect(confirm).not.toHaveBeenCalled();
+      expect(within(dialog).getByRole('radio', { name: /confirm\.uninstallOnly/ })).toBeChecked();
+      expect(within(dialog).getByRole('radio', { name: /confirm\.uninstallAndDelete/ })).not.toBeChecked();
+      await userEvent.click(within(dialog).getByRole('button', { name: 'confirm.uninstallConfirm' }));
+      await waitFor(() => expect(hubAPI.uninstall).toHaveBeenCalledWith('component', 'custom-old'));
+      expect(sceneSuitesAPI.remove).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('scene-uninstall-dialog')).toBeNull();
+      expect(toast.success).toHaveBeenCalledWith('toast.uninstalled');
+    });
+
+    it('卸载并删除 uninstalls first, then deletes', async () => {
+      const dialog = await openUninstall();
+      await userEvent.click(within(dialog).getByRole('radio', { name: /confirm\.uninstallAndDelete/ }));
+      await userEvent.click(within(dialog).getByRole('button', { name: 'confirm.uninstallAndDeleteConfirm' }));
+      await waitFor(() => expect(sceneSuitesAPI.remove).toHaveBeenCalledWith('custom-old'));
+      expect(hubAPI.uninstall).toHaveBeenCalledWith('component', 'custom-old');
+      expect(hubAPI.uninstall.mock.invocationCallOrder[0]).toBeLessThan(sceneSuitesAPI.remove.mock.invocationCallOrder[0]);
+      const dock = await screen.findByRole('complementary');
+      expect(within(dock).getByText('progress.uninstallDeleteSuccess')).toBeInTheDocument();
+      expect(within(dock).getByText('progress.steps.deletePackage')).toBeInTheDocument();
+      expect(toast.success).toHaveBeenCalledWith('toast.uninstalledDeleted');
+    });
+
+    it('does nothing when the dialog is cancelled', async () => {
+      const dialog = await openUninstall();
+      await userEvent.click(within(dialog).getByRole('radio', { name: /confirm\.uninstallAndDelete/ }));
+      await userEvent.click(within(dialog).getByRole('button', { name: 'button.cancel' }));
+      expect(screen.queryByTestId('scene-uninstall-dialog')).toBeNull();
+      expect(hubAPI.uninstall).not.toHaveBeenCalled();
+      expect(sceneSuitesAPI.remove).not.toHaveBeenCalled();
+    });
+
+    it('does not delete when the uninstall fails', async () => {
+      hubAPI.uninstall.mockRejectedValueOnce(new Error('boom'));
+      const dialog = await openUninstall();
+      await userEvent.click(within(dialog).getByRole('radio', { name: /confirm\.uninstallAndDelete/ }));
+      await userEvent.click(within(dialog).getByRole('button', { name: 'confirm.uninstallAndDeleteConfirm' }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('toast.uninstallFailed', expect.anything()));
+      expect(sceneSuitesAPI.remove).not.toHaveBeenCalled();
+    });
+
+    it('a delete that failed after the uninstall is retried as a delete', async () => {
+      sceneSuitesAPI.remove.mockRejectedValueOnce(new Error('busy'));
+      const dialog = await openUninstall();
+      // Once uninstalled, the scene is listed as not installed.
+      hubAPI.sceneSuites.mockResolvedValue({ data: [{ ...DELETABLE, installed: false, state: 'available', installedVersion: null, enabled: null }, DELETABLE_AVAILABLE] });
+      await userEvent.click(within(dialog).getByRole('radio', { name: /confirm\.uninstallAndDelete/ }));
+      await userEvent.click(within(dialog).getByRole('button', { name: 'confirm.uninstallAndDeleteConfirm' }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('toast.deleteFailedUninstalled', expect.anything()));
+      const dock = await screen.findByRole('complementary');
+      expect(within(dock).getByText('progress.deleteAfterUninstall')).toBeInTheDocument();
+      await userEvent.click(within(dock).getByRole('button', { name: 'progress.retry' }));
+      await waitFor(() => expect(sceneSuitesAPI.remove).toHaveBeenCalledTimes(2));
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'confirm.deleteTitle', variant: 'danger' }));
+      expect(hubAPI.uninstall).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(toast.success).toHaveBeenCalledWith('toast.deleted'));
+      // The failed card made way for the delete's own: no stale failure, no retry left on it.
+      await waitFor(() => expect(within(dock).queryByText('progress.deleteAfterUninstall')).toBeNull());
+      expect(within(dock).queryByRole('button', { name: 'progress.retry' })).toBeNull();
+    });
+
+    it('retries only the delete once the uninstall is done, whatever the catalog says by then', async () => {
+      sceneSuitesAPI.remove.mockRejectedValueOnce(new Error('busy'));
+      const dialog = await openUninstall();
+      await userEvent.click(within(dialog).getByRole('radio', { name: /confirm\.uninstallAndDelete/ }));
+      await userEvent.click(within(dialog).getByRole('button', { name: 'confirm.uninstallAndDeleteConfirm' }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('toast.deleteFailedUninstalled', expect.anything()));
+      // The catalog still (or again) shows the scene installed: the retry is the failed step, not a new uninstall.
+      const dock = await screen.findByRole('complementary');
+      await userEvent.click(within(dock).getByRole('button', { name: 'progress.retry' }));
+      await waitFor(() => expect(sceneSuitesAPI.remove).toHaveBeenCalledTimes(2));
+      expect(screen.queryByTestId('scene-uninstall-dialog')).toBeNull();
+      expect(hubAPI.uninstall).toHaveBeenCalledTimes(1);
+    });
+
+    it('deletes a custom scene that is not installed from its card, after a confirmation', async () => {
+      renderPage();
+      await screen.findByText('custom-available-名称');
+      // Not installed: 删除 where an installed scene has 卸载.
+      expect(within(card('custom-available')).queryByRole('button', { name: 'actions.uninstall' })).toBeNull();
+      confirm.mockResolvedValueOnce(false);
+      await userEvent.click(within(card('custom-available')).getByRole('button', { name: 'actions.delete' }));
+      expect(sceneSuitesAPI.remove).not.toHaveBeenCalled();
+      await userEvent.click(within(card('custom-available')).getByRole('button', { name: 'actions.delete' }));
+      await waitFor(() => expect(sceneSuitesAPI.remove).toHaveBeenCalledWith('custom-available'));
+      expect(confirm).toHaveBeenLastCalledWith(expect.objectContaining({ title: 'confirm.deleteTitle', variant: 'danger' }));
+      expect(hubAPI.uninstall).not.toHaveBeenCalled();
+      expect(toast.success).toHaveBeenCalledWith('toast.deleted');
+    });
+
+    it('keeps the plain confirmation, and no 删除, for scenes nothing can delete', async () => {
+      renderPage();
+      await screen.findByText('custom-new-名称');
+      // A custom scene its extension does not list deletable, and a built-in one.
+      await userEvent.click(within(card('custom-new')).getByRole('button', { name: 'actions.uninstall' }));
+      await waitFor(() => expect(hubAPI.uninstall).toHaveBeenCalledWith('component', 'custom-new'));
+      expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ title: 'confirm.uninstallTitle' }));
+      expect(screen.queryByTestId('scene-uninstall-dialog')).toBeNull();
+      expect(within(card('device-inspection')).queryByRole('button', { name: 'actions.delete' })).toBeNull();
+    });
   });
 
   it('asks before switching a scene off, not before switching it on', async () => {

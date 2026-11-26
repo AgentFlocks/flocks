@@ -34,6 +34,8 @@ export interface SceneItemHandlers {
   onPrimary: (action: PrimaryAction, suite: HubSceneSuite) => void;
   onToggle: (suite: HubSceneSuite) => void;
   onUninstall: (suite: HubSceneSuite) => void;
+  /** 删除 of a custom scene that is not installed (an installed one is deleted from 卸载's dialog). */
+  onDelete: (suite: HubSceneSuite) => void;
   onGroup: (suite: HubSceneSuite) => void;
 }
 
@@ -254,6 +256,15 @@ export default function SceneCard({ suite, running, busy, zh, handlers, draggabl
                 label={t('actions.uninstall')}
                 disabled={operationRunning || !suite.canMaintain}
                 onClick={() => handlers.onUninstall(suite)}
+              >
+                <Trash2 className="h-4 w-4" aria-hidden="true" />
+              </IconAction>
+            )}
+            {icons.remove && (
+              <IconAction
+                label={t('actions.delete')}
+                disabled={operationRunning || !suite.canMaintain}
+                onClick={() => handlers.onDelete(suite)}
               >
                 <Trash2 className="h-4 w-4" aria-hidden="true" />
               </IconAction>

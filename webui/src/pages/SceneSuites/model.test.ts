@@ -46,7 +46,14 @@ describe('scene manager model', () => {
     const needsConfig = suite('x', { installed: true, state: 'updateAvailable', enabled: true, configured: false, configState: 'failed' });
     expect(statusBadges(needsConfig, null).map((badge) => badge.key)).toEqual(['enabled', 'checkFailed', 'updatable']);
     expect(primaryAction(needsConfig, null)).toBe('configure');
-    expect(cardIcons(needsConfig, null)).toEqual({ uninstall: true, group: true, edit: false });
+    expect(cardIcons(needsConfig, null)).toEqual({ uninstall: true, remove: false, group: true, edit: false });
+    // 删除 is for a custom scene its extension can delete, once it is not installed.
+    const deletable = suite('c', { origin: 'custom', deletable: true });
+    expect(cardIcons(deletable, null)).toEqual({ uninstall: false, remove: true, group: true, edit: false });
+    expect(cardIcons({ ...deletable, installed: true, state: 'installed', configured: true }, null).remove).toBe(false);
+    expect(cardIcons({ ...deletable, locked: true }, null).remove).toBe(false);
+    expect(cardIcons(suite('b', { deletable: true }), null).remove).toBe(false);
+    expect(cardIcons(suite('n', { origin: 'custom' }), null).remove).toBe(false);
     expect(primaryAction(suite('y', { locked: true, lockReason: 'edition' }), null)).toBe('applyPro');
     expect(primaryAction(suite('z'), { suiteId: 'z', kind: 'install', status: 'running' })).toBe('viewProgress');
     expect(statusBadges(suite('s', { availability: 'comingSoon' }), null).map((badge) => badge.key)).toEqual(['comingSoon']);

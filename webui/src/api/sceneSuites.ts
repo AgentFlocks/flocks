@@ -176,6 +176,8 @@ export const sceneSuitesAPI = {
   records: (suiteId: string, params?: { type?: string; status?: string; offset?: number; limit?: number }) =>
     client.get<SceneRecordsPage>(`${base(suiteId)}/records`, { params }),
   use: (suiteId: string) => client.post<SceneUse>(`${base(suiteId)}/use`),
+  /** Delete a custom scene that is not installed (卸载并删除 calls it once the uninstall is done). */
+  remove: (suiteId: string) => client.delete<{ deleted: boolean }>(base(suiteId)),
   attachSession: (suiteId: string, sessionId: string) =>
     client.post(`${base(suiteId)}/sessions/${encodeURIComponent(sessionId)}`),
   groups: () => client.get<SceneGroups>('/api/hub/scene-groups'),

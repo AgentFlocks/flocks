@@ -2,7 +2,8 @@
 
 Listing, install, update and uninstall stay with the hub routes
 (``flocks.server.routes.hub``); these add what the scene manager keeps about
-each suite (``flocks.hub.scenes``).  Every route answers a suite the user may
+each suite (``flocks.hub.scenes``), and deleting a custom scene that is not
+installed (卸载并删除, done by the extension that added it).  Every route answers a suite the user may
 not see as it answers one that does not exist.
 """
 
@@ -139,6 +140,13 @@ async def scene_suite_detail(suite_id: str, user: AuthUser = Depends(require_use
     A locked (unlicensed) suite and one still to be launched have no detail.
     """
     return await _call(service.detail(suite_id, user))
+
+
+@router.delete("/hub/scene-suites/{suite_id}")
+async def delete_scene_suite(suite_id: str, user: AuthUser = Depends(require_user)):
+    """卸载并删除 (after its uninstall) and 删除 of a custom scene that is not installed."""
+    await _call(service.delete_suite(suite_id, user))
+    return {"deleted": True}
 
 
 @router.get("/hub/scene-suites/{suite_id}/files", response_model=Optional[HubFileNode])
