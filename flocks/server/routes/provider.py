@@ -3134,9 +3134,9 @@ async def _test_provider_credentials_impl(
                     response = {
                         "success": probe.success,
                         "message": (
-                            f"✅ 连通性测试成功（声明式探针：{spec.tool}）"
+                            f"✅ 连通性测试成功（使用工具 {spec.tool}）"
                             if probe.success
-                            else f"❌ 连通性测试失败（声明式探针：{spec.tool}）：{probe.error or 'Unknown'}"
+                            else f"❌ 连通性测试失败（使用工具 {spec.tool}）：{probe.error or 'Unknown'}"
                         ),
                         "latency_ms": latency,
                         "tool_tested": spec.tool,

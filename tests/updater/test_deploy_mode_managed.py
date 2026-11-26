@@ -174,7 +174,7 @@ async def test_install_or_repair_source_raises_in_managed_mode(monkeypatch, sour
 
     monkeypatch.setattr(updater, "_run_async", _boom)
 
-    with pytest.raises(RuntimeError, match="managed release packages"):
+    with pytest.raises(RuntimeError, match="当前为受管部署"):
         await updater.install_or_repair_source(tmp_path, version="v1", uv_path="uv")
 
 
@@ -231,7 +231,7 @@ def test_flocks_update_cli_refuses_in_managed_mode(monkeypatch, source_layout) -
     result = runner.invoke(app, ["--yes"])
 
     assert result.exit_code == 0, result.output
-    assert "managed release packages" in result.output
+    assert "当前为受管部署" in result.output
     assert calls == []
     assert any("update_refused" in line for line in logged)
 
