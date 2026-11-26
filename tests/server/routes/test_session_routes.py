@@ -279,6 +279,36 @@ class TestSessionCRUD:
         assert profile["network_mode"] == "require-confirm"
 
     @pytest.mark.asyncio
+    async def test_create_session_a_program_says_it_drives(self, client: AsyncClient):
+        """A caller that says it is a program gets the api entry; that is never inferred."""
+        resp = await client.post("/api/session", json={"entry": "api"})
+        assert resp.status_code == status.HTTP_200_OK
+        from flocks.session.execution_profile import get_session_execution_profile
+
+        profile = await get_session_execution_profile(resp.json()["id"])
+        assert profile is not None
+        assert (profile["entry"], profile["source"]) == ("api", "api.session.create")
+        assert (profile["permission_mode"], profile["runtime_mode"], profile["network_mode"]) == (
+            "auto-allow-all",
+            "exe-mode",
+            "auto-deny-all",
+        )
+
+        for entry in ("webui", None):
+            stated = await client.post("/api/session", json={"entry": entry})
+            assert stated.status_code == status.HTTP_200_OK
+            profile = await get_session_execution_profile(stated.json()["id"])
+            assert profile is not None
+            assert (profile["entry"], profile["source"]) == ("webui", "webui.session.create")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("entry", ["workflow", "task", "channel", "delegate", "", 1, "API", ["api"]])
+    async def test_create_session_rejects_an_entry_a_client_cannot_state(self, client: AsyncClient, entry):
+        resp = await client.post("/api/session", json={"entry": entry})
+        assert resp.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert (await client.get("/api/session")).json() == []
+
+    @pytest.mark.asyncio
     async def test_create_session_emits_canonical_created_event(
         self,
         client: AsyncClient,
