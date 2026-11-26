@@ -188,7 +188,7 @@ export interface HubSceneSuite {
   /** null when not installed. */
   enabled?: boolean | null;
   installedAt?: number | null;
-  /** top: keeps a top-level tab; soc: listed in the workbench's SOC menu. */
+  /** top: had a top-level tab before the scene manager (pinned until the user chooses); soc: installed since. */
   navPlacement?: 'top' | 'soc' | null;
   configDeclared?: boolean | null;
   configState?: 'unconfigured' | 'pending' | 'validated' | 'failed' | null;
@@ -196,6 +196,8 @@ export interface HubSceneSuite {
   configured?: boolean | null;
   /** The current user may install, configure, update, switch and uninstall it. */
   canMaintain?: boolean;
+  /** Place of its tab among the scenes the user pinned to the top navigation (0 first); unset when not pinned. */
+  pinOrder?: number | null;
 }
 
 export interface HubUpdatePlanPage {

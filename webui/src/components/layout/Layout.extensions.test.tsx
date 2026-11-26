@@ -38,6 +38,8 @@ vi.mock('@/contexts/ProductNameContext', () => ({
 vi.mock('@/hooks/useWebUIContractPages', () => ({
   useWebUIContractPages: () => ({ pages: [], workspaces: [], loading: false, error: null, refetch: vi.fn() }),
 }));
+// The app wraps the layout in its toast provider; the scene pin menu in the header uses it.
+vi.mock('@/components/common/Toast', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() }) }));
 vi.mock('@/hooks/useSceneSuiteUpdates', () => ({ useSceneSuiteUpdates: () => ({ hasUnseenSuites: false }) }));
 vi.mock('@/hooks/useTasks', () => ({ useTaskDashboard: () => ({ counts: null }) }));
 vi.mock('@/hooks/useTokenPolicyNotice', () => ({

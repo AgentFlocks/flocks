@@ -233,6 +233,21 @@ export function primaryAction(suite: HubSceneSuite, running: RunningOperation | 
   return 'none';
 }
 
+/** Pinned: the scene has a tab of its own in the top navigation. */
+export function isPinned(suite: HubSceneSuite): boolean {
+  return typeof suite.pinOrder === 'number';
+}
+
+/** Whether the scene can be pinned: a tab shows a scene's own pages, which only an installed scene with a WebUI has. */
+export function canPin(suite: HubSceneSuite): boolean {
+  return isInstalled(suite) && Boolean(suite.hasWebui && suite.workspaceId) && !isComingSoon(suite) && !suite.locked;
+}
+
+/** Its tab would show now: switched on and configured (a pinned scene that is not keeps its pin, without a tab). */
+export function opensInTab(suite: HubSceneSuite): boolean {
+  return canPin(suite) && suite.enabled !== false && suite.configured !== false;
+}
+
 /** Which icons the card's footer offers (the table has no uninstall: it is a card action). */
 export function cardIcons(suite: HubSceneSuite, running: RunningOperation | null): { uninstall: boolean; group: boolean; edit: boolean } {
   if (isComingSoon(suite)) return { uninstall: false, group: false, edit: false };
@@ -244,8 +259,8 @@ export function cardIcons(suite: HubSceneSuite, running: RunningOperation | null
   };
 }
 
-/** The business categories of the SOC menu: installed, switched-on scenes the user may use. */
-export function socCategories(suites: HubSceneSuite[], uncategorized: string): Array<{ name: string; suites: HubSceneSuite[] }> {
+/** The business categories of the scene management menu: installed, switched-on scenes the user may use. */
+export function sceneCategories(suites: HubSceneSuite[], uncategorized: string): Array<{ name: string; suites: HubSceneSuite[] }> {
   const visible = sortScenes(suites.filter((suite) => (
     isInstalled(suite) && suite.enabled !== false && !suite.locked && !isComingSoon(suite)
   )));

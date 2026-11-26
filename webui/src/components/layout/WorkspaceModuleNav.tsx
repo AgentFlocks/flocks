@@ -1,8 +1,7 @@
 import { useEffect, useId, useRef, useState, type HTMLAttributes } from 'react';
-import { Link, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Layers, type LucideIcon } from 'lucide-react';
-import { isSceneSuitesPath, SCENE_SUITES_PATH, type NavWorkspaceId } from '@/utils/navPartitions';
+import { SCENE_MANAGEMENT, type NavWorkspaceId } from '@/utils/navPartitions';
 import { applyOrderByKey, navItemOrderStorageKey, readNavItemOrder, saveNavItemOrder } from '@/utils/workspaceNavOrder';
 
 export interface HeaderWorkspace {
@@ -17,18 +16,15 @@ interface WorkspaceModuleNavProps {
   currentWorkspace: NavWorkspaceId | null;
   onSelectWorkspace: (id: NavWorkspaceId) => void;
   hasUnseenSuites: boolean;
-  onOpenSceneManager: () => void;
 }
 
 const ORDER_SCOPE = 'header-modules';
-const SCENES_ID = 'scene-management';
 const DRAG_TYPE = 'application/x-flocks-header-module';
 
 export default function WorkspaceModuleNav({
-  workspaces, currentWorkspace, onSelectWorkspace, hasUnseenSuites, onOpenSceneManager,
+  workspaces, currentWorkspace, onSelectWorkspace, hasUnseenSuites,
 }: WorkspaceModuleNavProps) {
   const { t } = useTranslation('nav');
-  const location = useLocation();
   const hintId = useId();
   const [order, setOrder] = useState(() => readNavItemOrder(ORDER_SCOPE));
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -36,10 +32,9 @@ export default function WorkspaceModuleNav({
   const [announcement, setAnnouncement] = useState('');
   const activeDrag = useRef<string | null>(null);
   const suppressClick = useRef(false);
-  const viewingScenes = isSceneSuitesPath(location.pathname);
   const entries = applyOrderByKey<HeaderWorkspace>([
     ...workspaces,
-    { id: SCENES_ID, name: t('sceneManagement'), icon: Layers, separated: true },
+    { id: SCENE_MANAGEMENT, name: t('sceneManagement'), icon: Layers, separated: true },
   ], (entry) => entry.id, order);
 
   useEffect(() => {
@@ -130,12 +125,12 @@ export default function WorkspaceModuleNav({
   });
 
   return (
-    <nav aria-label={t('modules')} className="flex h-full min-w-0 flex-1 items-stretch overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+    <nav aria-label={t('modules')} className="flex h-full min-w-0 items-stretch overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <span id={hintId} className="sr-only">{t('reorderModulesHint')}</span>
       <span role="status" className="sr-only">{announcement}</span>
       {entries.map((entry, index) => {
-        const isScenes = entry.id === SCENES_ID;
-        const selected = isScenes ? viewingScenes : entry.id === currentWorkspace;
+        const isScenes = entry.id === SCENE_MANAGEMENT;
+        const selected = entry.id === currentWorkspace;
         const Icon = entry.icon;
         const className = `relative flex shrink-0 cursor-grab select-none items-center gap-1 border-b-2 px-3 text-sm transition-colors active:cursor-grabbing focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus ${entry.separated && index > 0 ? 'ml-3 before:absolute before:-left-1.5 before:top-4 before:h-6 before:border-l before:border-ui-border' : ''} ${selected ? 'border-red-600 font-medium text-ui-text' : 'border-transparent font-normal text-ui-text hover:bg-ui-hover hover:text-ui-text'} ${draggedId === entry.id ? 'opacity-40' : ''}`;
         const content = <>
@@ -147,16 +142,18 @@ export default function WorkspaceModuleNav({
           </>}
           {dropTarget?.id === entry.id && draggedId !== entry.id && <span aria-hidden="true" className={`pointer-events-none absolute inset-y-2 w-0.5 rounded bg-red-600 ${dropTarget.after ? 'right-0' : 'left-0'}`} />}
         </>;
-        const props = {
-          ...dragProps(entry.id),
-          'data-header-module': entry.id,
-          'aria-current': selected ? 'page' as const : undefined,
-          className,
-        };
-        return isScenes ? (
-          <Link key={entry.id} {...props} to={SCENE_SUITES_PATH} onClick={onOpenSceneManager} aria-label={entry.name}>{content}</Link>
-        ) : (
-          <button key={entry.id} {...props} type="button" onClick={() => onSelectWorkspace(entry.id)}>{content}</button>
+        return (
+          <button
+            key={entry.id}
+            {...dragProps(entry.id)}
+            data-header-module={entry.id}
+            aria-current={selected ? 'page' : undefined}
+            className={className}
+            type="button"
+            onClick={() => onSelectWorkspace(entry.id)}
+          >
+            {content}
+          </button>
         );
       })}
     </nav>

@@ -34,6 +34,9 @@ Case list (编号 | 场景):
   SM30 switching a scene on checks it again: a check failed only for being off does not keep it closed
   SM46 a suite whose WebUI workspace (or a page it lists) cannot be read is never reported installed:
        a first install leaves nothing, an update keeps the installed version
+  SM47 pins are per user: until a user chooses, the scenes that had a tab keep it (at most three);
+       the user pins as many as they like, only installed scenes with a WebUI; a pinned scene that
+       goes leaves its place
 """
 
 from __future__ import annotations
@@ -3568,3 +3571,76 @@ async def test_sm46_uninstalling_leaves_an_optional_part_installed_on_its_own(sc
     assert removed.status_code == 200, removed.text
     assert local.get_record("skill", later) is not None and local.infer_local_install("skill", later) is not None
     assert local.get_record("skill", taken) is None
+
+
+async def test_sm47_pins_per_user_default_to_former_tabs(scene_root, monkeypatch):
+    from flocks.hub.scenes import service as scene_service
+
+    def entry(suite_id: str, **over) -> "scene_service.SceneSuiteEntry":
+        values = {"id": suite_id, "name": suite_id, "installed": True, "hasWebui": True,
+                  "workspaceId": f"{suite_id}_ui", "navPlacement": "soc", "enabled": True, **over}
+        return scene_service.SceneSuiteEntry(**values)
+
+    entries = [
+        entry("legacy-a", navPlacement="top"),
+        entry("legacy-b", navPlacement="top"),
+        # Had a tab, but has no pages of its own to show in one.
+        entry("legacy-plain", navPlacement="top", hasWebui=False, workspaceId=None),
+        entry("legacy-c", navPlacement="top"),
+        # A fourth former tab: the default keeps three.
+        entry("legacy-d", navPlacement="top"),
+        entry("new-a"),
+        entry("new-b"),
+        entry("locked", locked=True),
+        entry("absent", installed=False, navPlacement=None),
+        entry("soon", installed=False, navPlacement=None, availability="comingSoon"),
+    ]
+
+    async def listing(_user):
+        return [item.model_copy() for item in entries]
+
+    monkeypatch.setattr(scene_service, "list_suites", listing)
+
+    async def pins(client: AsyncClient) -> list[str]:
+        response = await client.get("/hub/scene-pins")
+        assert response.status_code == 200, response.text
+        return response.json()["ids"]
+
+    async with _client() as admin, _client(MEMBER) as member:
+        listed = (await admin.get("/hub/scene-suites")).json()
+        assert {item["id"]: item["pinOrder"] for item in listed if item["pinOrder"] is not None} == {
+            "legacy-a": 0, "legacy-b": 1, "legacy-c": 2,
+        }
+        assert await pins(admin) == ["legacy-a", "legacy-b", "legacy-c"]
+
+        # Once the user chooses there is no limit: a fourth and a fifth pin are tabs too.
+        assert (await admin.put("/hub/scene-pins/new-a")).json() == {"ids": ["legacy-a", "legacy-b", "legacy-c", "new-a"]}
+        assert (await admin.put("/hub/scene-pins/legacy-d")).json() == {"ids": ["legacy-a", "legacy-b", "legacy-c", "new-a", "legacy-d"]}
+        for suite_id in ("legacy-a", "legacy-c", "legacy-d"):
+            assert (await admin.delete(f"/hub/scene-pins/{suite_id}")).status_code == 200
+        assert (await admin.put("/hub/scene-pins/new-b")).json() == {"ids": ["legacy-b", "new-a", "new-b"]}
+        # Pinning a pinned scene again changes nothing.
+        assert (await admin.put("/hub/scene-pins/new-a")).json() == {"ids": ["legacy-b", "new-a", "new-b"]}
+        for refused in ("legacy-plain", "locked", "absent", "soon"):
+            response = await admin.put(f"/hub/scene-pins/{refused}")
+            assert response.status_code == 409 and response.json()["detail"]["code"] == "scene_not_pinnable", refused
+        assert (await admin.put("/hub/scene-pins/missing")).status_code == 404
+        listed = (await admin.get("/hub/scene-suites")).json()
+        assert [item["id"] for item in sorted(
+            (item for item in listed if item["pinOrder"] is not None), key=lambda item: item["pinOrder"],
+        )] == ["legacy-b", "new-a", "new-b"]
+
+        # Another user keeps the former tabs until choosing.
+        assert await pins(member) == ["legacy-a", "legacy-b", "legacy-c"]
+
+        # Taking every pin off leaves no tab: the former ones do not come back.
+        for suite_id in ("legacy-b", "new-a", "new-b"):
+            assert (await admin.delete(f"/hub/scene-pins/{suite_id}")).status_code == 200
+        assert await pins(admin) == []
+
+        # A pinned scene that is uninstalled leaves its place to the others.
+        assert (await admin.put("/hub/scene-pins/new-a")).status_code == 200
+        assert (await admin.put("/hub/scene-pins/new-b")).status_code == 200
+        entries[[item.id for item in entries].index("new-a")] = entry("new-a", installed=False, navPlacement=None)
+        assert await pins(admin) == ["new-b"]
+        assert (await admin.put("/hub/scene-pins/legacy-a")).json() == {"ids": ["new-b", "legacy-a"]}
