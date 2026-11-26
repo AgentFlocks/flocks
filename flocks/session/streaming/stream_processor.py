@@ -1604,18 +1604,36 @@ class StreamProcessor:
             if tool_name not in {"bash", "read", "write", "edit", "run_workflow"}:
                 return result
 
-            if not self._sandbox_context_resolved:
-                config_data = await self._load_config_data()
-                self._sandbox_context_cache = await resolve_sandbox_context(
-                    config_data=config_data,
-                    session_key=self._session_key,
-                    agent_id=self.agent.name,
-                    main_session_key=self._main_session_key,
-                    workspace_dir=self._workspace_dir,
-                )
-                self._sandbox_context_resolved = True
-            sandbox_ctx = self._sandbox_context_cache
+            # Sandbox mode is on for this call. Without a sandbox in its
+            # context the tool would do its work on the server itself, so a
+            # sandbox that cannot be prepared (Docker stopped, the image
+            # missing on an offline machine) refuses the call instead. The
+            # failure is not cached: the next call tries again.
+            try:
+                if not self._sandbox_context_resolved:
+                    config_data = await self._load_config_data()
+                    self._sandbox_context_cache = await resolve_sandbox_context(
+                        config_data=config_data,
+                        session_key=self._session_key,
+                        agent_id=self.agent.name,
+                        main_session_key=self._main_session_key,
+                        workspace_dir=self._workspace_dir,
+                    )
+                    self._sandbox_context_resolved = True
+                sandbox_ctx = self._sandbox_context_cache
+                failure = None if sandbox_ctx else "no sandbox was prepared"
+            except Exception as e:
+                log.warn("stream.sandbox.unavailable", {"tool": tool_name, "error": str(e)})
+                sandbox_ctx = None
+                from flocks.sandbox.engine import docker_reason
+
+                failure = docker_reason(str(e)) or type(e).__name__
             if not sandbox_ctx:
+                result["blocked"] = True
+                result["error"] = (
+                    "Sandbox mode is on, but the sandbox could not be prepared; "
+                    f"the tool was not run on the host. ({failure})"
+                )
                 return result
 
             sandbox = BashSandboxConfig(

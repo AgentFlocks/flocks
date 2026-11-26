@@ -540,6 +540,7 @@ async def _execute_sandboxed(
     - 构建隔离环境变量
     """
     from flocks.sandbox.docker import build_docker_exec_args, build_sandbox_env
+    from flocks.sandbox.engine import resolve_docker_binary
 
     log.info(
         "bash.execute.sandbox",
@@ -583,7 +584,7 @@ async def _execute_sandboxed(
     # 使用 docker exec 执行
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker",
+            resolve_docker_binary(),
             *docker_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

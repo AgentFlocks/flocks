@@ -30,6 +30,9 @@
 #   FLOCKS_OFFLINE_DRY_RUN=1          print the plan and exit without changing anything
 #   FLOCKS_OFFLINE_HEALTH_TIMEOUT=180 seconds to wait for /api/health
 #   FLOCKS_OFFLINE_ALLOW_DOWNGRADE=1  install over a newer version (not needed to recover from an online upgrade that never finished)
+#   FLOCKS_OFFLINE_SANDBOX=1          also make the machine able to run sandbox mode: install the Docker the package
+#                                     carries when the machine has none, let the service user use it, load the sandbox
+#                                     image (sandbox/install-docker.sh; without this it is run by hand when wanted)
 
 set -Eeuo pipefail
 # makeself runs the installer with umask 077; everything we create must be world-readable
@@ -761,7 +764,7 @@ if [[ "$EXISTING_INSTALL" -eq 1 ]]; then
 fi
 # park whatever is already there (a previous version or the leftovers of an aborted run)
 PARKED=0
-for dir in flocks tools bundle cache installer; do
+for dir in flocks tools bundle cache installer sandbox; do
   if [[ -e "$INSTALL_ROOT/$dir" ]]; then
     mv "$INSTALL_ROOT/$dir" "$INSTALL_ROOT/$dir.bak-$STAMP"
     PARKED=1
@@ -778,7 +781,7 @@ fi
 # ---------------------------------------------------------------------------
 # place the payload
 # ---------------------------------------------------------------------------
-for dir in tools flocks cache; do
+for dir in tools flocks cache sandbox; do
   if [[ -d "$SRC_ROOT/$dir" ]]; then
     mv "$SRC_ROOT/$dir" "$INSTALL_ROOT/$dir"
   fi
@@ -1133,9 +1136,31 @@ report_migration() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# sandbox mode: Docker and the sandbox image the package carries
+# ---------------------------------------------------------------------------
+# Before the service starts, so the service user is in the docker group from its first start.
+# Sandbox mode is off until an administrator turns it on, and what it needs is not this
+# install's to decide: it is done only when asked for, and a failure does not fail the install.
+SANDBOX_INSTALLER="$INSTALL_ROOT/sandbox/install-docker.sh"
+SANDBOX_NOTE=""
+if [[ -f "$SANDBOX_INSTALLER" ]]; then
+  if [[ "${FLOCKS_OFFLINE_SANDBOX:-0}" == "1" ]]; then
+    log "准备沙箱模式要用的 Docker 和镜像（FLOCKS_OFFLINE_SANDBOX=1）"
+    if sh "$SANDBOX_INSTALLER" --user "$SERVICE_USER" 2>&1 | tee -a "$LOG_FILE"; then
+      SANDBOX_NOTE="沙箱模式可以用了：在网页的「设置 → 偏好设置 → 使用沙箱模式执行」打开"
+    else
+      SANDBOX_NOTE="沙箱模式要用的 Docker 没有准备好（原因见上面），不影响其它功能；处理后执行 sudo sh ${SANDBOX_INSTALLER} --user ${SERVICE_USER}"
+    fi
+  elif ! sh "$SANDBOX_INSTALLER" --check >/dev/null 2>&1; then
+    SANDBOX_NOTE="要用沙箱模式（智能体的命令在 Docker 容器里执行）：安装包自带 Docker 和镜像，执行 sudo sh ${SANDBOX_INSTALLER} --user ${SERVICE_USER} 装好，再重启服务"
+  fi
+fi
+
 if [[ "${FLOCKS_OFFLINE_SKIP_START:-0}" == "1" ]]; then
   finish_staging
   log "已安装，未启动服务（FLOCKS_OFFLINE_SKIP_START=1）"
+  [[ -z "$SANDBOX_NOTE" ]] || log "$SANDBOX_NOTE"
   report_migration
   exit 0
 fi
@@ -1176,4 +1201,5 @@ SERVER_IP="$( (ip -4 route get 1.1.1.1 2>/dev/null || true) | awk '/src/ {for (i
 [[ -n "$SERVER_IP" ]] || SERVER_IP="<服务器IP>"
 finish_staging
 log "安装完成：http://${SERVER_IP}:${PORT}"
+[[ -z "$SANDBOX_NOTE" ]] || log "$SANDBOX_NOTE"
 report_migration
