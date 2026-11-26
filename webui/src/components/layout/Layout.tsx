@@ -129,6 +129,8 @@ const UPDATE_CHECK_MIN_GAP_MS = 600_000;
 const UPDATE_CHECK_INITIAL_DELAY_MS = 250;
 // Pane used for routes that are not a nav entry (settings, scene manager).
 const TRANSIENT_PANE_HREF = '__current__';
+// A scene of the SOC menu starts where the name of its category does (after the header's arrow).
+const PLAIN_NAV_ITEM_CLASS = 'pl-8';
 
 interface NavItem {
   name: string;
@@ -145,6 +147,8 @@ interface NavItem {
   status?: string;
   /** A page of the scene above it in the SOC menu. */
   indent?: boolean;
+  /** A scene of the SOC menu: its name alone under its category; its icon stands for it only in the folded sidebar. */
+  plain?: boolean;
 }
 
 interface NavSection {
@@ -152,6 +156,8 @@ interface NavSection {
   name?: string;
   items: NavItem[];
   collapsible?: boolean;
+  /** How many scenes a category of the SOC menu lists, shown at the end of its header. */
+  count?: number;
 }
 
 interface LayoutProps {
@@ -829,11 +835,9 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     };
     if (categories.length === 0) return [header];
     const activeWorkspaceId = workspaceIdFromPath(location.pathname);
-    return [header, ...categories.map(({ name, suites }) => ({
-      id: `soc:${name}`,
-      name,
-      collapsible: true,
-      items: suites.flatMap((suite) => {
+    return [header, ...categories.map(({ name, suites }) => {
+      // One list per scene: its entry, and its pages while it is open; none when it cannot be opened.
+      const entries = suites.map((suite): NavItem[] => {
         const label = (i18n.language.toLowerCase().startsWith('zh') && suite.nameCn) ? suite.nameCn : suite.name;
         if (suite.configured === false) {
           return [{
@@ -841,12 +845,13 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
             href: `${SCENE_SUITES_PATH}?scene=${encodeURIComponent(suite.id)}&tab=${suite.canMaintain ? 'workbench' : 'detail'}&detail=overview`,
             icon: Layers,
             status: t('socNeedsConfig', { defaultValue: '待配置' }),
+            plain: true,
           } as NavItem];
         }
         const workspace = suite.hasWebui ? sceneWorkspaces.find((item) => item.id === suite.workspaceId) : undefined;
         if (suite.hasWebui) {
           if (!workspace || !isOpenSceneWorkspace(workspace)) return [];
-          const item: NavItem = { name: label, href: workspace.route, icon: sceneHeaderIcon(workspace) };
+          const item: NavItem = { name: label, href: workspace.route, icon: sceneHeaderIcon(workspace), plain: true };
           // A tabbed scene keeps its own sidebar; one listed here shows its pages under it while open.
           if (workspace.navPlacement !== 'soc' || activeWorkspaceId !== workspace.id) return [item];
           const pages = workspacePageOrders
@@ -861,9 +866,17 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
             } as NavItem));
           return [item, ...pages];
         }
-        return [{ name: label, href: `${SOC_OVERVIEW_PATH}?use=${encodeURIComponent(suite.id)}`, icon: Layers, action: 'scene-use', suiteId: suite.id } as NavItem];
-      }),
-    })).filter((section) => section.items.length > 0)];
+        return [{ name: label, href: `${SOC_OVERVIEW_PATH}?use=${encodeURIComponent(suite.id)}`, icon: Layers, action: 'scene-use', suiteId: suite.id, plain: true } as NavItem];
+      });
+      return {
+        id: `soc:${name}`,
+        name,
+        collapsible: true,
+        // The scenes the category lists, not their pages.
+        count: entries.filter((items) => items.length > 0).length,
+        items: entries.flat(),
+      };
+    }).filter((section) => section.items.length > 0)];
   }, [i18n.language, location.pathname, sceneSuites, sceneWorkspaces, t, workspacePageOrders]);
 
   const { groups: settingsGroups } = useSettingsSectionGroups();
@@ -876,12 +889,22 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const viewingConfiguration = routeNav.kind === 'settings';
   const showSessionHistory = !viewingConfiguration && currentWorkspace === AGENT_WORKSPACE;
 
+  // The workbench's sidebar: home, then the SOC menu (its entry and the scenes by
+  // category), then the rest of the workbench's own entries. The same parts with
+  // or without a category: no entry is made again when the scenes arrive or the
+  // last one goes (an entry made again would drop the keyboard focus on it).
+  const workbenchSections = useMemo<NavSection[]>(() => {
+    const [home, ...rest] = workbenchSection.items;
+    const [soc, ...categories] = socSections;
+    return [{ id: `${workbenchSection.id}:top`, items: [home, ...soc.items] }, ...categories, { id: workbenchSection.id, items: rest }];
+  }, [workbenchSection, socSections]);
+
   const visibleSections = useMemo<NavSection[]>(() => {
     if (viewingConfiguration) return [settingsSection];
-    if (currentWorkspace === AGENT_WORKSPACE) return [workbenchSection, ...socSections];
+    if (currentWorkspace === AGENT_WORKSPACE) return workbenchSections;
     if (currentWorkspace === AGENT_WORKSHOP) return workshopSections;
     return sceneSections.get(currentWorkspace) ?? [];
-  }, [viewingConfiguration, settingsSection, workbenchSection, socSections, workshopSections, currentWorkspace, sceneSections]);
+  }, [viewingConfiguration, settingsSection, workbenchSections, workshopSections, currentWorkspace, sceneSections]);
 
   // ── Keep-alive panes: every visited nav href stays mounted ────────────────
   const allNavItems = useMemo<NavItem[]>(() => {
@@ -1058,6 +1081,8 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     const iconClass = `h-5 w-5 shrink-0 stroke-[1.75] ${
       item.accent ? 'text-red-500' : 'text-ui-text'
     }`;
+    // A scene of the SOC menu shows no icon in the expanded sidebar; folded, the icon is all there is.
+    const plain = Boolean(item.plain) && !collapsed;
     if (item.action === 'scene-use' && item.suiteId) {
       const suiteId = item.suiteId;
       return (
@@ -1070,9 +1095,9 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
           }}
           title={collapsed ? item.name : undefined}
           data-tip={collapsed ? item.name : undefined}
-          className={`w-full ${navLinkClass(false)}`}
+          className={`w-full ${navLinkClass(false)} ${plain ? PLAIN_NAV_ITEM_CLASS : ''}`}
         >
-          <item.icon aria-hidden="true" className={iconClass} />
+          {!plain && <item.icon aria-hidden="true" className={iconClass} />}
           {!collapsed && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
         </button>
       );
@@ -1100,9 +1125,9 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         aria-current={active ? 'page' : undefined}
         title={collapsed ? item.name : undefined}
         data-tip={collapsed ? item.name : undefined}
-        className={`${navLinkClass(active)} ${item.indent && !collapsed ? 'ml-6' : ''}`}
+        className={`${navLinkClass(active)} ${item.indent && !collapsed ? 'ml-6' : ''} ${plain ? PLAIN_NAV_ITEM_CLASS : ''}`}
       >
-        <item.icon aria-hidden="true" className={item.indent ? 'h-4 w-4 shrink-0 stroke-[1.75] text-ui-secondary' : iconClass} />
+        {!plain && <item.icon aria-hidden="true" className={item.indent ? 'h-4 w-4 shrink-0 stroke-[1.75] text-ui-secondary' : iconClass} />}
         {!collapsed && (
           <>
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
@@ -1125,8 +1150,20 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
                   {section.collapsible ? (
                     <button type="button" onClick={() => toggleNavSection(section.id)} aria-expanded={!sectionCollapsed}
                       className="flex h-6 w-full items-center justify-between rounded transition-colors hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus">
-                      <span className="min-w-0 truncate">{section.name}</span>
-                      <ChevronRight aria-hidden="true" className={`ml-2 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
+                      {section.count === undefined ? (
+                        <>
+                          <span className="min-w-0 truncate">{section.name}</span>
+                          <ChevronRight aria-hidden="true" className={`ml-2 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
+                        </>
+                      ) : (
+                        // A category of the SOC menu: the arrow first, the number of its scenes last.
+                        <>
+                          <ChevronRight aria-hidden="true" className={`mr-1.5 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
+                          <span className="min-w-0 flex-1 truncate text-left">{section.name}</span>
+                          {' '}
+                          <span className="ml-2 shrink-0 font-normal tabular-nums">{section.count}</span>
+                        </>
+                      )}
                     </button>
                   ) : section.name}
                 </h3>
