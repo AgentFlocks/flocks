@@ -213,6 +213,13 @@ class SessionCreateRequest(BaseModel):
     title: Optional[str] = Field(None, max_length=SESSION_TITLE_MAX_LENGTH, description="Session title")
     permission: Optional[List[PermissionRule]] = Field(None, description="Permission rules")
     category: Optional[str] = Field(None, description="Session category (e.g. 'user', 'workflow')")
+    entry: Optional[Literal["webui", "api"]] = Field(
+        None,
+        description=(
+            "How the session is driven. 'api': a program creates and runs it, with nobody "
+            "in the WebUI to answer a prompt. Omitted: 'webui'."
+        ),
+    )
     model_auto: bool = Field(
         False,
         description="Enable WebUI runtime model failover for this session",
@@ -1463,9 +1470,12 @@ async def create_session(http_request: Request, request: Optional[SessionCreateR
 
     from flocks.session.execution_profile import PROFILE_METADATA_KEY
 
+    # The entry is the caller's to state, not inferred from how it signed in:
+    # the WebUI itself uses the API token where no accounts are set up.
+    entry = request.entry or "webui"
     session_execution_profile = {
-        "entry": "webui",
-        "source": "webui.session.create",
+        "entry": entry,
+        "source": f"{entry}.session.create",
     }
 
     if request.projectID and request.projectID not in {
