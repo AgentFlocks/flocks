@@ -23,7 +23,7 @@ from flocks.tool import nofollow
 from flocks.tool.registry import (
     ToolRegistry, ToolCategory, ToolParameter, ParameterType, ToolResult, ToolContext
 )
-from flocks.tool.path_utils import changed_before_asking, resolve_tool_path
+from flocks.tool.path_utils import changed_before_asking, resolve_tool_path, sandbox_read_reaches_project
 from flocks.tool.tool_output_limits import (
     get_read_max_lines,
     get_read_max_bytes,
@@ -352,11 +352,10 @@ async def read_tool(
     Returns:
         ToolResult with file contents
     """
-    from flocks.session.runtime_controls import runtime_controls
     sandbox = ctx.extra.get("sandbox", {})
     read_roots = [sandbox.get("workspace_dir")]
     try:
-        if runtime_controls.get() is not None and sandbox.get("workspace_access") == "ro":
+        if sandbox_read_reaches_project(ctx.extra):
             workspace = Path(sandbox["workspace_dir"]).expanduser()
             project = Path(sandbox["agent_workspace_dir"]).expanduser()
             mount = Path(sandbox.get("container_workdir", "/workspace"))
