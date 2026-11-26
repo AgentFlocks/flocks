@@ -12,6 +12,7 @@
 #     docker/               dockerd, docker, containerd, containerd-shim-runc-v2, runc, docker-init, docker-proxy
 #     images/<name>.tar.gz  `docker load` archives
 #     install-docker.sh, docker.service, NOTICE.txt
+#     setup-helper.sh       the root helper behind the settings page's one-click install
 #
 # The package puts it beside the source tree: /opt/flocks/sandbox (flocks-offline.run),
 # runtime/sandbox (the enterprise release bundle). The runtime loads the image from it when the
@@ -211,8 +212,8 @@ fi
 # ---------------------------------------------------------------------------
 # what the installer and the runtime read
 # ---------------------------------------------------------------------------
-cp "$SCRIPT_DIR/install-docker.sh" "$SCRIPT_DIR/docker.service" "$OUT/"
-chmod 0755 "$OUT/install-docker.sh"
+cp "$SCRIPT_DIR/install-docker.sh" "$SCRIPT_DIR/setup-helper.sh" "$SCRIPT_DIR/docker.service" "$OUT/"
+chmod 0755 "$OUT/install-docker.sh" "$OUT/setup-helper.sh"
 printf '%s %s\n' "$DOCKER_VERSION" "$ARCH" > "$OUT/engine.txt"
 printf '%s %s\n' "$IMAGE_REF" "$IMAGE_FILE" > "$OUT/images.txt"
 python3 - "$OUT" "$ARCH" "$DOCKER_VERSION" "$DOCKER_SHA256" "$IMAGE_FILE" <<'PY'

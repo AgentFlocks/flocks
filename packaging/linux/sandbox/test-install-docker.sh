@@ -32,7 +32,9 @@ read -r IMAGE_NAME _ < "$BUNDLE/images.txt"
 TAG="flocks-sandbox-test-$$"
 MAIN="$TAG-main"
 OTHER="$TAG-other"
+HELPER="$TAG-helper"
 VOLUME="$TAG-docker"
+HELPER_VOLUME="$TAG-helper-docker"
 FAILED=0
 
 pass() { printf 'PASS  %s\n' "$*"; }
@@ -44,11 +46,11 @@ check() {
 }
 cleanup() {
   if [[ "$KEEP" -eq 1 ]]; then
-    echo "kept: containers $MAIN $OTHER, volume $VOLUME"
+    echo "kept: containers $MAIN $OTHER $HELPER, volumes $VOLUME $HELPER_VOLUME"
     return
   fi
-  "$DOCKER" rm -f "$MAIN" "$OTHER" >/dev/null 2>&1 || true
-  "$DOCKER" volume rm "$VOLUME" >/dev/null 2>&1 || true
+  "$DOCKER" rm -f "$MAIN" "$OTHER" "$HELPER" >/dev/null 2>&1 || true
+  "$DOCKER" volume rm "$VOLUME" "$HELPER_VOLUME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -136,6 +138,96 @@ fi
 # ---- a package for another architecture is refused ----
 out="$("$DOCKER" exec "$OTHER" sh -c 'mkdir -p /tmp/other && cp /opt/flocks/sandbox/install-docker.sh /opt/flocks/sandbox/images.txt /tmp/other/ && echo "1.0 s390x" > /tmp/other/engine.txt && sh /tmp/other/install-docker.sh' 2>&1 || true)"
 if [[ "$out" == *"这个安装包是 s390x 的"* ]]; then pass "a package for another architecture is refused"; else fail "a package for another architecture is refused: $out"; fi
+
+# ---- the settings page's one-click install: root's helper, asked by the service account ----
+# As an install made by root leaves it: the package's directory root's own, reached through a link
+# that an upgrade points at the next release. The service is a unit of its own account, confined to
+# a read-only view of the machine (ProtectSystem=strict), as a hardened service is.
+machine "$HELPER" -v "$HELPER_VOLUME:/var/lib/docker"
+in_helper() { "$DOCKER" exec "$HELPER" "$@"; }
+SETUP=/opt/product/current/sandbox/setup-helper.sh
+STATE=/var/lib/flocks-sandbox-setup
+SOCK=/run/flocks-sandbox-setup.sock
+# Asking is one connection to the socket, as the service makes it (python3 is in the images this
+# is run with; nothing of the package needs it).
+CLIENT=/usr/local/bin/ask-the-helper
+in_helper sh -c 'mkdir -p /opt/product/releases/1 && cp -r /opt/flocks/sandbox /opt/product/releases/1/sandbox \
+  && chown -R root:root /opt/product && chmod -R go-w /opt/product && ln -s releases/1 /opt/product/current'
+in_helper sh -c 'for account in flocks other; do id $account >/dev/null 2>&1 || useradd -m $account; done'
+in_helper sh -c "printf '%s\n' '#!/bin/sh' 'exec python3 -c \"import socket; s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(\\\"$SOCK\\\"); s.close()\"' > $CLIENT && chmod 0755 $CLIENT"
+in_helper sh -c 'mkdir -p /var/lib/flocks-test && chown flocks /var/lib/flocks-test \
+  && printf "[Service]\nUser=flocks\nProtectSystem=strict\nReadWritePaths=/var/lib/flocks-test\nExecStart=/bin/sleep infinity\n" > /etc/systemd/system/flocks-test.service \
+  && systemctl daemon-reload && systemctl start flocks-test'
+service_pid() { in_helper systemctl show -p MainPID --value flocks-test; }
+# ask: the service account connects, from inside the service's own view of the machine
+ask() { in_helper nsenter -t "$(service_pid)" -m -- runuser -u flocks -- "$CLIENT" >/dev/null 2>&1 || true; }
+# answered RUN: waits for the helper's answer of its run number RUN
+answered() {
+  local waited=0
+  while [[ "$waited" -lt 240 ]]; do
+    if in_helper sh -c "grep -q '\"run\":$1,\"state\":\"\\(succeeded\\|failed\\)\"' $STATE/status" 2>/dev/null; then return 0; fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  return 1
+}
+restarted_from() {  # OLD_PID: waits for the service to run as another process
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [[ "$(service_pid)" != "$1" && "$(service_pid)" != 0 ]] && return 0; sleep 1; done
+  return 1
+}
+on_docker_group='grep "^Groups:" /proc/$0/status | tr "\t " "\n\n" | grep -qx "$(getent group docker | cut -d: -f3)"'
+
+check "no helper is left from a directory another account could change (exit 4)" in_helper sh -c \
+  "mkdir -p /srv/shared && chmod 0777 /srv/shared && cp -r /opt/product/releases/1/sandbox /srv/shared/sandbox \
+   && sh /srv/shared/sandbox/setup-helper.sh install --user flocks --restart flocks-test.service; test \$? = 4 \
+   && ! systemctl is-active flocks-sandbox-setup.socket && ! test -e /etc/systemd/system/flocks-sandbox-setup.socket"
+check "the helper is left: its socket listens, and only the account may connect" in_helper sh -c \
+  "sh $SETUP install --user flocks --restart flocks-test.service --script $SETUP && systemctl is-active flocks-sandbox-setup.socket \
+   && test \"\$(stat -c %U:%G:%a $SOCK)\" = root:flocks:660 && test \"\$(stat -c %U:%a $STATE)\" = root:755 \
+   && runuser -u flocks -- test -w $SOCK && ! runuser -u other -- $CLIENT 2>/dev/null && sleep 3 && ! test -e $STATE/runs"
+check "leaving it again, as an upgrade does, asks for nothing" in_helper sh -c \
+  "sh $SETUP install --user flocks --restart flocks-test.service --script $SETUP && sleep 4 \
+   && ! test -e $STATE/runs && ! test -e /opt/flocks-docker"
+check "the service sees the machine read-only and can still ask" in_helper sh -c \
+  "pid=\$(systemctl show -p MainPID --value flocks-test) \
+   && ! nsenter -t \$pid -m -- sh -c ': > /etc/strict-probe' 2>/dev/null \
+   && nsenter -t \$pid -m -- runuser -u flocks -- test -w $SOCK"
+pid_before="$(service_pid)"
+ask
+answered 1 || true
+check "asked by the account, root installs Docker and says a restart follows" in_helper sh -c \
+  "grep -q '\"run\":1,\"state\":\"succeeded\",\"exit\":0,\"restart\":true' $STATE/status && test -x /opt/flocks-docker/bin/dockerd"
+restarted_from "$pid_before" || true
+pid_after="$(service_pid)"
+check "the service was restarted, and runs with the docker group now" in_helper sh -c \
+  "test '$pid_after' != '$pid_before' && test '$pid_after' != 0 && $on_docker_group" "$pid_after"
+check "the account reaches Docker and the image is loaded" in_helper runuser -l flocks -c "docker image inspect $IMAGE_NAME"
+ask
+answered 2 || true
+sleep 3
+check "asked again, nothing is installed again and the service is left running" in_helper sh -c \
+  "grep -q '\"run\":2,\"state\":\"succeeded\",\"exit\":0,\"restart\":false' $STATE/status && test \"\$(systemctl show -p MainPID --value flocks-test)\" = '$pid_after'"
+check "a package directory that is not root's alone is not run" in_helper sh -c \
+  "cp -r /opt/product/releases/1/sandbox /opt/loose && chown other /opt/loose/install-docker.sh && mkdir -p /tmp/loose-state \
+   && ! FLOCKS_SANDBOX_SETUP_DIR=/tmp/loose-state sh /opt/loose/setup-helper.sh run --user flocks \
+   && grep -q '\"state\":\"failed\"' /tmp/loose-state/status && grep -q '不归 root' /tmp/loose-state/log"
+check "disable turns it off: the socket is gone and asking does nothing" in_helper sh -c \
+  "sh $SETUP disable && ! systemctl is-active flocks-sandbox-setup.socket && ! test -e $SOCK \
+   && ! runuser -u flocks -- $CLIENT 2>/dev/null && sleep 3 && test \"\$(cat $STATE/runs)\" = 2"
+check "an install run again leaves a disabled helper off (exit 3), until enable" in_helper sh -c \
+  "sh $SETUP install --user flocks --restart flocks-test.service --script $SETUP; test \$? = 3 \
+   && ! systemctl is-active flocks-sandbox-setup.socket && sh $SETUP enable && systemctl is-active flocks-sandbox-setup.socket \
+   && sh $SETUP install --user flocks --restart flocks-test.service --script $SETUP"
+# An account that is in the group while its service still runs without it (put there by hand, the
+# service not started since): asking restarts the service, which is all that was missing.
+in_helper sh -c 'gpasswd -d flocks docker >/dev/null && systemctl restart flocks-test && sleep 1 && usermod -aG docker flocks'
+pid_stale="$(service_pid)"
+ask
+answered 3 || true
+restarted_from "$pid_stale" || true
+pid_fresh="$(service_pid)"
+check "a service still running without the group its account has is restarted" in_helper sh -c \
+  "grep -q '\"run\":3,\"state\":\"succeeded\",\"exit\":0,\"restart\":true' $STATE/status && test '$pid_fresh' != '$pid_stale' && $on_docker_group" "$pid_fresh"
 
 echo
 if [[ "$FAILED" -eq 0 ]]; then echo "PASS: $IMAGE"; else echo "FAIL: $IMAGE"; fi

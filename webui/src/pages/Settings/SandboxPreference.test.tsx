@@ -1,13 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import SandboxPreference from './SandboxPreference';
 import { ToastProvider } from '@/components/common/Toast';
 import { backendError } from '@/test/helpers';
-import type { SandboxConfig } from '@/api/sandboxConfig';
+import type { SandboxConfig, SandboxSetup } from '@/api/sandboxConfig';
 
 const { sandboxConfigApi, copyText } = vi.hoisted(() => ({
-  sandboxConfigApi: { get: vi.fn(), update: vi.fn() },
+  sandboxConfigApi: { get: vi.fn(), update: vi.fn(), startSetup: vi.fn() },
   copyText: vi.fn(),
 }));
 
@@ -274,5 +274,246 @@ describe('SandboxPreference', () => {
 
     expect(await screen.findByText('sandboxReady {"version":"29.10.1","image":"python:slim"}')).toBeInTheDocument();
     expect(theSwitch()).toBeEnabled();
+  });
+
+  describe('installing Docker from the page', () => {
+    const installCommand = 'sudo sh /opt/flocks/sandbox/install-docker.sh --user flocks';
+    const setup = (overrides: Partial<SandboxSetup> = {}): SandboxSetup => ({
+      available: true, state: 'idle', detail: null, restartsService: true, ...overrides,
+    });
+    const noDocker = (overrides: Partial<SandboxConfig> = {}) => sandbox({
+      engine: { state: 'not_installed', version: null, detail: null },
+      imageState: 'unknown',
+      bundleAvailable: true,
+      installCommand,
+      setup: setup(),
+      ...overrides,
+    });
+    const installButton = () => screen.getByRole('button', { name: 'sandboxSetupAction' });
+    // The page asks about every two seconds while it follows a run.
+    const soon = { timeout: 6000 };
+    let confirm: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    });
+
+    afterEach(() => {
+      confirm.mockRestore();
+    });
+
+    it('offers the install where the server can have it done, and keeps the command for a terminal', async () => {
+      sandboxConfigApi.get.mockResolvedValue(noDocker());
+      renderPreference();
+
+      expect(await screen.findByText('sandboxNotInstalledOneClick')).toBeInTheDocument();
+      expect(installButton()).toBeEnabled();
+      expect(screen.getByText(installCommand)).toBeInTheDocument();
+      expect(theSwitch()).toBeDisabled();
+    });
+
+    it('offers nothing where the server cannot have it done', async () => {
+      sandboxConfigApi.get.mockResolvedValue(noDocker({ setup: setup({ available: false }) }));
+      renderPreference();
+
+      expect(await screen.findByText('sandboxNotInstalledPackaged')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'sandboxSetupAction' })).not.toBeInTheDocument();
+    });
+
+    it('asks first, and starts nothing when the answer is no', async () => {
+      confirm.mockReturnValue(false);
+      sandboxConfigApi.get.mockResolvedValue(noDocker());
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+
+      await userEvent.click(installButton());
+
+      // Says what it does to the machine: root, the docker group, the restart.
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('sandboxSetupConfirmRestart {"account":"flocks"}'));
+      expect(sandboxConfigApi.startSetup).not.toHaveBeenCalled();
+      expect(installButton()).toBeEnabled();
+    });
+
+    it('follows the install to the end: what the installer says, the restart, then Docker ready', async () => {
+      sandboxConfigApi.get.mockResolvedValueOnce(noDocker());
+      sandboxConfigApi.startSetup.mockResolvedValue(noDocker({ setup: setup({ state: 'running' }) }));
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+
+      sandboxConfigApi.get
+        .mockResolvedValueOnce(noDocker({ setup: setup({ state: 'running', detail: 'one\ntwo\nthree\n导入沙箱镜像 python:slim ...' }) }))
+        // The service restarts at the end: one ask goes unanswered.
+        .mockRejectedValueOnce(new Error('Network Error'))
+        .mockResolvedValue(sandbox({ bundleAvailable: true, installCommand, setup: setup({ available: false }) }));
+      await userEvent.click(installButton());
+
+      expect(sandboxConfigApi.startSetup).toHaveBeenCalledTimes(1);
+      expect(await screen.findByText('sandboxSetupRunning')).toBeInTheDocument();
+      // Nothing else can be asked for meanwhile.
+      expect(screen.queryByRole('button', { name: 'sandboxSetupAction' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'sandboxRecheck' })).not.toBeInTheDocument();
+      expect(theSwitch()).toBeDisabled();
+      // The installer's last three lines.
+      expect(await screen.findByText(/two\s+three\s+导入沙箱镜像 python:slim \.\.\./, {}, soon)).toBeInTheDocument();
+
+      expect(await screen.findByText('sandboxSetupDone', {}, { timeout: 9000 })).toBeInTheDocument();
+      expect(screen.getByText('sandboxReady {"version":"29.10.1","image":"python:slim"}')).toBeInTheDocument();
+      expect(theSwitch()).toBeEnabled();
+      // Installing turns nothing on.
+      expect(sandboxConfigApi.update).not.toHaveBeenCalled();
+    }, 20000);
+
+    it('says the service is restarting once Docker is in and the account has joined the group', async () => {
+      const denied = { state: 'permission_denied' as const, version: null, detail: 'permission denied' };
+      sandboxConfigApi.get.mockResolvedValueOnce(noDocker());
+      sandboxConfigApi.startSetup.mockResolvedValue(noDocker({ setup: setup({ state: 'running' }) }));
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+      sandboxConfigApi.get
+        .mockResolvedValueOnce(noDocker({ engine: denied, setup: setup({ state: 'succeeded', restarting: true }) }))
+        .mockResolvedValue(sandbox());
+
+      await userEvent.click(installButton());
+
+      expect(await screen.findByText('sandboxSetupRestarting', {}, soon)).toBeInTheDocument();
+      expect(await screen.findByText('sandboxSetupDone', {}, soon)).toBeInTheDocument();
+    }, 20000);
+
+    it('stops waiting when the run ended and no restart follows, and shows what stands in the way', async () => {
+      const denied = { state: 'permission_denied' as const, version: null, detail: 'permission denied' };
+      sandboxConfigApi.get.mockResolvedValueOnce(noDocker());
+      sandboxConfigApi.startSetup.mockResolvedValue(noDocker({ setup: setup({ state: 'running' }) }));
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+      sandboxConfigApi.get.mockResolvedValue(noDocker({ engine: denied, setup: setup({ state: 'succeeded', restarting: false }) }));
+
+      await userEvent.click(installButton());
+
+      expect(await screen.findByText('sandboxPermissionDeniedOneClick {"account":"flocks"}', {}, soon)).toBeInTheDocument();
+      expect(screen.queryByText('sandboxSetupRestarting')).not.toBeInTheDocument();
+      expect(installButton()).toBeEnabled();
+    }, 20000);
+
+    it('is not done while the run is at it, though Docker answers already', async () => {
+      // A service run by root reaches the daemon as soon as it is up: the image and the trial
+      // container are still to come.
+      const ready = { state: 'ready' as const, version: '29.9.3', detail: null };
+      sandboxConfigApi.get.mockResolvedValueOnce(noDocker({ account: 'root', setup: setup({ restartsService: false }) }));
+      sandboxConfigApi.startSetup.mockResolvedValue(noDocker({ setup: setup({ state: 'running' }) }));
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+      let installed = false;
+      sandboxConfigApi.get.mockImplementation(async () => (installed
+        ? sandbox({ engine: ready, setup: setup({ available: false, state: 'succeeded' }) })
+        : sandbox({ engine: ready, imageState: 'bundled', setup: setup({ available: false, state: 'running', detail: '导入沙箱镜像 python:slim ...' }) })));
+
+      await userEvent.click(installButton());
+
+      expect(await screen.findByText('导入沙箱镜像 python:slim ...', {}, soon)).toBeInTheDocument();
+      // Two more asks, still at it: no word of being done, and the switch stays shut.
+      await new Promise((resolve) => setTimeout(resolve, 4500));
+      expect(screen.getByText('sandboxSetupRunning')).toBeInTheDocument();
+      expect(screen.queryByText('sandboxSetupDone')).not.toBeInTheDocument();
+      expect(theSwitch()).toBeDisabled();
+
+      installed = true;
+      expect(await screen.findByText('sandboxSetupDone', {}, soon)).toBeInTheDocument();
+      expect(theSwitch()).toBeEnabled();
+    }, 30000);
+
+    it('says so when the run failed after Docker was up', async () => {
+      const ready = { state: 'ready' as const, version: '29.9.3', detail: null };
+      sandboxConfigApi.get.mockResolvedValueOnce(noDocker());
+      sandboxConfigApi.startSetup.mockResolvedValue(noDocker({ setup: setup({ state: 'running' }) }));
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+      sandboxConfigApi.get.mockResolvedValue(sandbox({
+        engine: ready,
+        imageState: 'missing',
+        setup: setup({ available: false, state: 'failed', detail: '导入沙箱镜像 python:slim ...\n错误：镜像 python:slim 导入失败' }),
+      }));
+
+      await userEvent.click(installButton());
+
+      expect((await screen.findAllByText('sandboxSetupFailed', {}, soon)).length).toBeGreaterThan(0);
+      expect(screen.getAllByText(/错误：镜像 python:slim 导入失败/).length).toBeGreaterThan(0);
+      expect(screen.queryByText('sandboxSetupDone')).not.toBeInTheDocument();
+    }, 20000);
+
+    it('follows the run when asking got no answer: the service may have restarted first', async () => {
+      sandboxConfigApi.get.mockResolvedValueOnce(sandbox({
+        engine: { state: 'permission_denied', version: null, detail: 'permission denied' },
+        imageState: 'unknown',
+        setup: setup(),
+      }));
+      sandboxConfigApi.startSetup.mockRejectedValue(new Error('Network Error'));
+      renderPreference();
+      await screen.findByText('sandboxPermissionDeniedOneClick {"account":"flocks"}');
+      sandboxConfigApi.get.mockResolvedValue(sandbox());
+
+      await userEvent.click(installButton());
+
+      expect(await screen.findByText('sandboxSetupDone', {}, soon)).toBeInTheDocument();
+      expect(screen.queryByText('sandboxSetupNotStarted')).not.toBeInTheDocument();
+    }, 20000);
+
+    it('shows what the installer said when it failed, and lets it be tried again', async () => {
+      sandboxConfigApi.get.mockResolvedValueOnce(noDocker());
+      sandboxConfigApi.startSetup.mockResolvedValue(noDocker({ setup: setup({ state: 'running' }) }));
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+      sandboxConfigApi.get.mockResolvedValue(noDocker({
+        setup: setup({ state: 'failed', detail: '安装自带的 Docker 29.9.3 ...\n错误：Docker 没有启动起来' }),
+      }));
+
+      await userEvent.click(installButton());
+
+      // In the row, where it stays, and in the notice that it ended.
+      expect((await screen.findAllByText('sandboxSetupFailed', {}, soon)).length).toBeGreaterThan(0);
+      expect(screen.getByText(/安装自带的 Docker 29\.9\.3 \.\.\.\s+错误：Docker 没有启动起来/)).toBeInTheDocument();
+      expect(installButton()).toBeEnabled();
+      expect(theSwitch()).toBeDisabled();
+    }, 20000);
+
+    it('follows a run that was under way when the page was opened', async () => {
+      sandboxConfigApi.get
+        .mockResolvedValueOnce(noDocker({ setup: setup({ state: 'running', detail: '安装自带的 Docker 29.9.3 ...' }) }))
+        .mockResolvedValue(sandbox());
+      renderPreference();
+
+      expect(await screen.findByText('sandboxSetupRunning')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'sandboxSetupAction' })).not.toBeInTheDocument();
+      expect(await screen.findByText('sandboxSetupDone', {}, soon)).toBeInTheDocument();
+      expect(sandboxConfigApi.startSetup).not.toHaveBeenCalled();
+    }, 20000);
+
+    it('lets an account that Docker refuses onto it, saying the service restarts', async () => {
+      sandboxConfigApi.get.mockResolvedValue(sandbox({
+        engine: { state: 'permission_denied', version: null, detail: 'permission denied while trying to connect' },
+        imageState: 'unknown',
+        setup: setup(),
+      }));
+      sandboxConfigApi.startSetup.mockRejectedValue(backendError(409, { code: 'setup_unavailable', message: 'no helper' }));
+      renderPreference();
+
+      expect(await screen.findByText('sandboxPermissionDeniedOneClick {"account":"flocks"}')).toBeInTheDocument();
+      await userEvent.click(installButton());
+
+      // The server may have lost the means since the page was loaded: said so, and looked at again.
+      expect(await screen.findByText('sandboxSetupNotStarted')).toBeInTheDocument();
+      expect(screen.getByText('sandboxSetupUnavailable')).toBeInTheDocument();
+      await waitFor(() => expect(sandboxConfigApi.get).toHaveBeenCalledTimes(2));
+    });
+
+    it('says plainly what a service run by root does: no group, no restart', async () => {
+      confirm.mockReturnValue(false);
+      sandboxConfigApi.get.mockResolvedValue(noDocker({ account: 'root', setup: setup({ restartsService: false }) }));
+      renderPreference();
+      await screen.findByText('sandboxNotInstalledOneClick');
+
+      await userEvent.click(installButton());
+
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining('sandboxSetupConfirm {"account":"root"}'));
+    });
   });
 });

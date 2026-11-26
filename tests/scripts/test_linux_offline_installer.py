@@ -43,6 +43,7 @@ SANDBOX_DIR = PACKAGING_DIR / "sandbox"
 SANDBOX_BUNDLE_SCRIPT = SANDBOX_DIR / "build-sandbox-bundle.sh"
 SANDBOX_INSTALL_SCRIPT = SANDBOX_DIR / "install-docker.sh"
 SANDBOX_TEST_SCRIPT = SANDBOX_DIR / "test-install-docker.sh"
+SANDBOX_HELPER_SCRIPT = SANDBOX_DIR / "setup-helper.sh"
 
 SHELL_SCRIPTS = [BUILD_SCRIPT, INSTALL_SCRIPT, WRAPPER_SCRIPT, SMOKE_SCRIPT, VERIFY_SCRIPT, DOCKER_BUILD_SCRIPT, EXPORT_SCRIPT, INTRANET_SCRIPT,
                  SANDBOX_BUNDLE_SCRIPT, SANDBOX_TEST_SCRIPT]
@@ -3318,3 +3319,312 @@ def test_docker_installer_refuses_another_architecture_and_unknown_options(tmp_p
     (machine.bundle / "engine.txt").unlink()
     broken = machine.run("--check")
     assert broken.returncode == 1 and "不是安装包里的 sandbox 目录" in broken.stderr
+
+
+# ---------------------------------------------------------------------------
+# The settings page's one-click install of Docker: root's helper (sandbox/setup-helper.sh)
+# ---------------------------------------------------------------------------
+
+
+def test_the_setup_helper_is_plain_sh_and_never_deletes() -> None:
+    """It runs on the customer's machine as root, with whatever /bin/sh is there."""
+    text = SANDBOX_HELPER_SCRIPT.read_text(encoding="utf-8")
+    assert SANDBOX_HELPER_SCRIPT.stat().st_mode & stat.S_IXUSR
+    assert text.startswith("#!/bin/sh\n")
+    assert re.search(r"^set -eu$", text, re.MULTILINE)
+    assert subprocess.run(["sh", "-n", str(SANDBOX_HELPER_SCRIPT)], capture_output=True, text=True).returncode == 0
+    assert re.search(r"(?<![-\w])rm\s", text) is None
+    assert "-delete" not in text and "mktemp" not in text
+    glued = re.compile(r"\\?\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7f])")
+    for number, line in enumerate(text.splitlines(), start=1):
+        assert glued.search(line) is None, f"setup-helper.sh:{number}"
+    # It travels in the bundle, beside the installer it runs.
+    bundle = SANDBOX_BUNDLE_SCRIPT.read_text(encoding="utf-8")
+    assert 'cp "$SCRIPT_DIR/install-docker.sh" "$SCRIPT_DIR/setup-helper.sh" "$SCRIPT_DIR/docker.service" "$OUT/"' in bundle
+    assert 'chmod 0755 "$OUT/install-docker.sh" "$OUT/setup-helper.sh"' in bundle
+
+
+def test_the_installer_leaves_the_helper_unless_told_not_to() -> None:
+    install = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    start = install.index('SANDBOX_HELPER="$INSTALL_ROOT/sandbox/setup-helper.sh"')
+    block = install[start:install.index('if [[ "$SANDBOX_TRUSTED" -eq 1 ]]; then', start)]
+    # Only where systemd can run it, for the service account, restarting the service's own unit.
+    assert 'if [[ "$SANDBOX_TRUSTED" -eq 1 && -f "$SANDBOX_HELPER" && "$HAVE_SYSTEMD" -eq 1 ]]; then' in block
+    assert 'sh "$SANDBOX_HELPER" install --user "$SERVICE_USER" --restart flocks.service' in block
+    # The administrator's no: not left, and one left by an earlier install is turned off.
+    assert 'if [[ "${FLOCKS_OFFLINE_SANDBOX_BUTTON:-}" == "0" ]]; then' in block
+    assert 'sh "$SANDBOX_HELPER" disable' in block
+    # One an administrator turned off before (the helper's exit 3) stays off across upgrades,
+    # unless this install says yes in so many words.
+    assert 'if [[ "$SANDBOX_HELPER_RC" -eq 3 && "${FLOCKS_OFFLINE_SANDBOX_BUTTON:-}" == "1" ]]; then' in block
+    assert 'sh "$SANDBOX_HELPER" enable' in block
+    # 4: the install lies where another account could change what root would run -- no helper there.
+    assert re.search(r"^\s+4\) log \"没有启用设置页的一键安装 Docker：安装目录或它的上级目录不归 root 独占", block, re.MULTILINE)
+    # Never the install's failure.
+    assert "fail " not in block
+    assert "FLOCKS_OFFLINE_SANDBOX_BUTTON=0" in install[:start]
+
+
+def _sandbox_trust_part() -> str:
+    """install.sh from where it asks whether sandbox/ is root's alone to where the service is started."""
+    install = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    start = install.index("sandbox_way_is_roots() {")
+    return install[start:install.index('if [[ "${FLOCKS_OFFLINE_SKIP_START:-0}" == "1" ]]; then', start)]
+
+
+def test_the_installer_runs_nothing_of_a_sandbox_directory_that_is_not_roots_alone() -> None:
+    """Under a base directory another account can write, that account can put its own script where
+    root is about to run one: no probe, no install, no helper, and no sudo command into the place."""
+    part = _sandbox_trust_part()
+    gate = 'if [[ "$SANDBOX_TRUSTED" -eq 1'
+    # Everything that runs a script of sandbox/ comes after the question and behind its answer.
+    for run in ('sh "$SANDBOX_HELPER" install', 'sh "$SANDBOX_HELPER" disable', 'sh "$SANDBOX_HELPER" enable',
+                'sh "$SANDBOX_INSTALLER" --user "$SERVICE_USER"', 'sh "$SANDBOX_INSTALLER" --check'):
+        at = part.index(run)
+        assert part.rindex(gate, 0, at) > part.index("SANDBOX_TRUSTED=0"), run
+        assert part.count(run) == 1, run
+    assert part.count(gate) == 2
+    # What it says there sends the administrator to a copy of the package in a place of root's.
+    untrusted = part[part.index("  else\n", part.index("if sandbox_dir_is_roots; then")):part.index("# The settings page's one-click install")]
+    assert "sudo sh" not in untrusted and "${SANDBOX_INSTALLER}" not in untrusted
+    assert "--noexec --target /root/flocks-offline" in untrusted
+    assert "systemctl disable --now flocks-sandbox-setup.socket" in untrusted
+
+
+def _the_installers_question(tmp_path: Path, install_root: Path, find_script: str) -> str:
+    """sandbox_dir_is_roots as install.sh has it, asked of *install_root* with a stand-in find."""
+    part = _sandbox_trust_part()
+    functions = part[:part.index('\nSANDBOX_TRUSTED=0\n')]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "find").write_text("#!/bin/sh\n" + find_script, encoding="utf-8")
+    (bin_dir / "find").chmod(0o755)
+    script = f'INSTALL_ROOT="{install_root}"\n{functions}\nsandbox_dir_is_roots && echo yes || echo no\n'
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                            env={"PATH": f"{bin_dir}:/usr/bin:/bin"})
+    assert result.stdout.strip() in ("yes", "no"), result.stderr
+    return result.stdout.strip()
+
+
+@pytest.mark.parametrize(("found", "trusted"), [("", True), ("/srv/shared", False)])
+def test_the_installers_question_is_whether_another_account_could_change_the_way_there(tmp_path: Path, found: str, trusted: bool) -> None:
+    """The function as install.sh has it, with a find that says what it found that is not root's alone."""
+    (tmp_path / "base" / "flocks" / "sandbox").mkdir(parents=True)
+    answer = _the_installers_question(tmp_path, tmp_path / "base" / "flocks", f"echo '{found}'\n" if found else "exit 0\n")
+    assert answer == ("yes" if trusted else "no")
+
+
+@pytest.mark.parametrize("real_is_roots", [True, False])
+def test_the_installers_question_follows_a_base_directory_that_is_a_link(tmp_path: Path, real_is_roots: bool) -> None:
+    """A base directory that is a link (/data -> /mnt/disk1/data): the links on the way are root's,
+    and what counts as well is who can change the place they lead to."""
+    tmp_path = Path(os.path.realpath(tmp_path))
+    real = tmp_path / "disk" / "data"
+    (real / "flocks" / "sandbox").mkdir(parents=True)
+    (tmp_path / "data").symlink_to(real)
+    # The stand-in find finds fault with the real place only, and only when told to.
+    find_script = f'case "$1" in "{tmp_path}/disk"*) echo "$1" ;; esac\n' if not real_is_roots else "exit 0\n"
+    answer = _the_installers_question(tmp_path, tmp_path / "data" / "flocks", find_script)
+    assert answer == ("yes" if real_is_roots else "no")
+
+
+def test_the_installers_question_is_not_answered_yes_when_the_look_itself_failed(tmp_path: Path) -> None:
+    """A find that fails and says nothing has not shown the place to be root's alone."""
+    (tmp_path / "base" / "flocks" / "sandbox").mkdir(parents=True)
+    assert _the_installers_question(tmp_path, tmp_path / "base" / "flocks", "exit 1\n") == "no"
+
+
+@pytest.mark.parametrize(("button", "kept"), [("0", True), (None, False), ("1", False)])
+def test_no_button_said_where_the_place_is_not_roots_alone_is_kept_for_later_upgrades(
+    tmp_path: Path, button: str | None, kept: bool,
+) -> None:
+    """Installed below a shared directory with FLOCKS_OFFLINE_SANDBOX_BUTTON=0, nothing of sandbox/ is
+    run -- so the helper's own "disable" cannot record the choice. The installer records it itself,
+    where the helper looks for it: an upgrade after the directory was made root's alone then leaves
+    the helper off instead of turning it on."""
+    install = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    part = _sandbox_trust_part()
+    block = part[:part.index("# The settings page's one-click install")]
+    state_line = next(line for line in install.splitlines() if line.startswith("SANDBOX_HELPER_STATE="))
+    root = tmp_path / "base" / "flocks"
+    (root / "sandbox").mkdir(parents=True)
+    (root / "sandbox" / "install-docker.sh").write_text("#!/bin/sh\nexit 9\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "find").write_text("#!/bin/sh\necho \"$1\"\n", encoding="utf-8")        # not root's alone
+    (bin_dir / "systemctl").write_text(f"#!/bin/sh\necho \"$*\" >>'{tmp_path}/systemctl.log'\n", encoding="utf-8")
+    for name in ("find", "systemctl"):
+        (bin_dir / name).chmod(0o755)
+    script = (
+        "set -u\n"
+        f'INSTALL_ROOT="{root}"\nHAVE_SYSTEMD=1\nSERVICE_USER=flocks\n'
+        'SANDBOX_INSTALLER="$INSTALL_ROOT/sandbox/install-docker.sh"\nSANDBOX_NOTE=""\n'
+        f"{state_line}\n"
+        'log() { echo "LOG $*"; }\n'
+        f"{block}\n"
+        'echo "TRUSTED=$SANDBOX_TRUSTED"\n'
+    )
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "FLOCKS_SANDBOX_SETUP_DIR": str(tmp_path / "state")}
+    if button is not None:
+        env["FLOCKS_OFFLINE_SANDBOX_BUTTON"] = button
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+    assert "TRUSTED=0" in result.stdout, result.stdout + result.stderr
+    assert (tmp_path / "systemctl.log").read_text(encoding="utf-8").splitlines() == ["disable --now flocks-sandbox-setup.socket"]
+    mode = tmp_path / "state" / "mode"
+    if kept:
+        # Exactly what setup-helper.sh disable writes, and what its install and run read.
+        assert mode.read_text(encoding="utf-8") == "off\n"
+        assert "FLOCKS_OFFLINE_SANDBOX_BUTTON=0" in result.stdout
+    else:
+        assert not mode.exists()
+
+
+class HelperMachine:
+    """setup-helper.sh in a bundle directory, on a stand-in machine: id, find, systemctl and the
+    install-docker.sh beside it are stubs. `find` prints what another account could change."""
+
+    def __init__(self, tmp_path: Path, *, uid: int = 0) -> None:
+        self.bundle = tmp_path / "sandbox"
+        self.bundle.mkdir()
+        shutil.copy(SANDBOX_HELPER_SCRIPT, self.bundle / "setup-helper.sh")
+        self.state = tmp_path / "state"
+        self.state.mkdir()
+        self.bin = tmp_path / "bin"
+        self.bin.mkdir()
+        self.calls = tmp_path / "calls"
+        self.groups = tmp_path / "groups"
+        self.groups.write_text("flocks\n", encoding="utf-8")
+        self.stub("id", f'case "$1" in -u) echo {uid} ;; -gn) echo flocks ;; -nG) cat "{self.groups}" ;; esac')
+        self.stub("systemctl", f'echo "systemctl $*" >> "{self.calls}"')
+        self.stub("find", "exit 0")
+        self.stub("getent", 'echo "docker:x:995:"')
+        self.installer(joins=True)
+
+    def stub(self, name: str, body: str) -> None:
+        program = self.bin / name
+        program.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        program.chmod(0o755)
+
+    def installer(self, *, joins: bool, code: int = 0) -> None:
+        """install-docker.sh: says how it was called; `joins` puts the account into the docker group."""
+        join = f'echo "flocks docker" > "{self.groups}"' if joins else ":"
+        (self.bundle / "install-docker.sh").write_text(
+            f'#!/bin/sh\necho "install-docker.sh $*" >> "{self.calls}"\necho "installer said this"\n{join}\nexit {code}\n',
+            encoding="utf-8")
+
+    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.bundle.parent),
+               "FLOCKS_SANDBOX_SETUP_DIR": str(self.state)}
+        return subprocess.run(["sh", str(self.bundle / "setup-helper.sh"), *args], capture_output=True, text=True, env=env)
+
+    def answer(self) -> dict:
+        return json.loads((self.state / "status").read_text(encoding="utf-8"))
+
+    def called(self) -> list[str]:
+        return self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
+
+
+def test_setup_helper_run_installs_for_its_account_answers_and_restarts_the_service(tmp_path: Path) -> None:
+    machine = HelperMachine(tmp_path)
+
+    result = machine.run("run", "--user", "flocks", "--restart", "flocks.service")
+
+    assert result.returncode == 0, result.stderr
+    said = machine.answer()
+    assert (said["run"], said["state"], said["exit"], said["restart"]) == (1, "succeeded", 0, True)
+    assert isinstance(said["at"], int)
+    # The installer first, for that account and nothing else; the restart after the answer is written.
+    assert machine.called() == ["install-docker.sh --user flocks", "systemctl --no-block restart flocks.service"]
+    assert (machine.state / "log").read_text(encoding="utf-8") == "installer said this\n"
+    assert [entry.name for entry in machine.state.iterdir() if entry.name.startswith(".")] == []
+
+
+def test_setup_helper_run_leaves_a_service_alone_whose_account_was_on_docker_already(tmp_path: Path) -> None:
+    machine = HelperMachine(tmp_path)
+    machine.groups.write_text("flocks docker\n", encoding="utf-8")
+    machine.installer(joins=False)
+
+    result = machine.run("run", "--user", "flocks", "--restart", "flocks.service")
+
+    assert result.returncode == 0, result.stderr
+    assert machine.answer()["restart"] is False
+    # It looked whether the service runs without the group (the stand-in systemd knows no such unit).
+    assert machine.called() == ["install-docker.sh --user flocks", "systemctl show -p ControlGroup flocks.service"]
+
+
+def test_setup_helper_run_reports_the_installers_failure(tmp_path: Path) -> None:
+    machine = HelperMachine(tmp_path)
+    machine.installer(joins=False, code=3)
+
+    result = machine.run("run", "--user", "flocks", "--restart", "flocks.service")
+
+    assert result.returncode == 3
+    said = machine.answer()
+    assert (said["state"], said["exit"], said["restart"]) == ("failed", 3, False)
+    assert "systemctl --no-block restart flocks.service" not in machine.called()
+
+
+def test_setup_helper_counts_its_runs_so_that_an_answer_is_known_from_an_earlier_one(tmp_path: Path) -> None:
+    machine = HelperMachine(tmp_path)
+    machine.installer(joins=False)
+
+    assert machine.run("run", "--user", "flocks").returncode == 0
+    assert machine.answer()["run"] == 1
+    assert machine.run("run", "--user", "flocks").returncode == 0
+    assert machine.answer()["run"] == 2
+    # A count that is not a number starts again; nothing of it reaches the answer as it is.
+    (machine.state / "runs").write_text('7"; touch /tmp/x\n', encoding="utf-8")
+    assert machine.run("run", "--user", "flocks").returncode == 0
+    assert machine.answer()["run"] == 1
+
+
+def test_setup_helper_turned_off_runs_nothing(tmp_path: Path) -> None:
+    """`disable` writes the mode before it stops the unit: a unit that could not be stopped does no harm."""
+    machine = HelperMachine(tmp_path)
+    (machine.state / "mode").write_text("off\n", encoding="utf-8")
+
+    result = machine.run("run", "--user", "flocks", "--restart", "flocks.service")
+
+    assert result.returncode == 1
+    assert "已被管理员停用" in result.stderr
+    assert machine.called() == []
+    assert not (machine.state / "status").exists()
+
+
+def test_setup_helper_run_does_not_run_a_package_another_account_could_change(tmp_path: Path) -> None:
+    machine = HelperMachine(tmp_path)
+    machine.stub("find", 'echo "$1/install-docker.sh"')
+
+    result = machine.run("run", "--user", "flocks", "--restart", "flocks.service")
+
+    assert result.returncode == 1
+    assert machine.answer()["state"] == "failed"
+    assert machine.called() == []
+    assert "不归 root" in (machine.state / "log").read_text(encoding="utf-8")
+
+
+def test_setup_helper_needs_root_and_plain_names(tmp_path: Path) -> None:
+    machine = HelperMachine(tmp_path, uid=1000)
+    for command in (["run", "--user", "flocks"], ["install", "--user", "flocks"], ["disable"], ["enable"]):
+        result = machine.run(*command)
+        assert result.returncode == 1, command
+        assert "root" in result.stderr, command
+    assert machine.called() == [] and not (machine.state / "status").exists()
+
+    (tmp_path / "as-root").mkdir()
+    machine = HelperMachine(tmp_path / "as-root")
+    for bad in (["run", "--user", "a b"], ["run", "--user", "-x"], ["run", "--user", "a;id"],
+                ["run", "--user", "flocks", "--restart", "x.service; id"], ["run"], ["frobnicate"],
+                ["run", "--user", "flocks", "--frobnicate"], ["install", "--user", "flocks", "--script", "relative/path"],
+                ["install", "--user", "flocks", "--script", "/opt/with space/setup-helper.sh"]):
+        result = machine.run(*bad)
+        assert result.returncode == 1, bad
+        assert result.stderr.startswith("错误："), bad
+    assert machine.called() == []
+    # Where its state is kept goes into the units too.
+    for name in ("FLOCKS_SANDBOX_SETUP_DIR", "FLOCKS_SANDBOX_SETUP_SOCKET"):
+        for value in ("relative/place", "/var/lib/with space"):
+            env = {"PATH": f"{machine.bin}:/usr/bin:/bin", name: value}
+            result = subprocess.run(["sh", str(machine.bundle / "setup-helper.sh"), "run", "--user", "flocks"],
+                                    capture_output=True, text=True, env=env)
+            assert result.returncode == 1 and name in result.stderr, (name, value)

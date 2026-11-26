@@ -10,6 +10,21 @@ export type SandboxEngineState =
 
 export type SandboxImageState = 'ready' | 'bundled' | 'missing' | 'unknown';
 
+export type SandboxSetupState = 'idle' | 'running' | 'succeeded' | 'failed';
+
+/** Installing the packaged Docker from this page. */
+export interface SandboxSetup {
+  /** The server can have it installed, and this is a state the install mends. */
+  available: boolean;
+  state: SandboxSetupState;
+  /** The installer's last lines, or why it did not run. */
+  detail: string | null;
+  /** The service is restarted at the end (its account has to join the docker group). */
+  restartsService: boolean;
+  /** The run that succeeded ends in that restart: Docker answers once the service is back. */
+  restarting?: boolean;
+}
+
 export interface SandboxConfig {
   /** `sandbox.mode` is on: tools run in a Docker container. */
   enabled: boolean;
@@ -30,6 +45,8 @@ export interface SandboxConfig {
   startCommand: string | null;
   /** The account the service runs as: the one that needs access to Docker. */
   account: string | null;
+  /** Absent from a server that cannot install Docker from the page at all. */
+  setup?: SandboxSetup;
 }
 
 // Turning it on loads (or pulls) the image and runs one container first.
@@ -47,6 +64,12 @@ export const sandboxConfigApi = {
       { enabled },
       { timeout: ENABLE_TIMEOUT_MS },
     );
+    return response.data;
+  },
+
+  /** Asks for the install; it runs on after the answer, and `get` follows it. */
+  async startSetup(): Promise<SandboxConfig> {
+    const response = await client.post<SandboxConfig>('/api/config/sandbox/setup');
     return response.data;
   },
 };
