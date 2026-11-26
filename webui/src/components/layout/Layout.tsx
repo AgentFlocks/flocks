@@ -15,10 +15,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Layers,
+  Pin,
   ShieldCheck,
   ScanSearch,
   Sparkles,
-  LayoutGrid,
   type LucideIcon,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
@@ -74,7 +74,7 @@ import { getLocalizedReleaseNotes } from '@/utils/releaseNotes';
 import { UPDATE_DISMISSED_KEY, buildUpdateDismissalKey, isUpdateDismissed } from '@/utils/updateDismissal';
 import { useWebUIContractPages } from '@/hooks/useWebUIContractPages';
 import { useSceneSuiteUpdates } from '@/hooks/useSceneSuiteUpdates';
-import { socCategories } from '@/pages/SceneSuites/model';
+import { sceneCategories } from '@/pages/SceneSuites/model';
 import { openSceneForUse } from '@/pages/SceneSuites/useScene';
 import { useTaskDashboard } from '@/hooks/useTasks';
 import { preloadI18nNamespaces } from '@/i18nResources';
@@ -95,11 +95,10 @@ import {
   AGENT_WORKSHOP_DEFAULT_PATH,
   AGENT_WORKSPACE_DEFAULT_PATH,
   CODE_AUDIT_WORKSPACE_ID,
-  SOC_WORKSPACE_ID,
+  SCENE_MANAGEMENT,
   SCENE_SUITES_PATH,
-  SOC_OVERVIEW_PATH,
-  hasTopLevelTab,
   isOpenSceneWorkspace,
+  isSceneSuitesPath,
   openTabsOnLoad,
   readCurrentWorkspace,
   readWorkspacePaths,
@@ -114,6 +113,7 @@ import {
   type NavWorkspacePaths,
 } from '@/utils/navPartitions';
 import WorkspaceHeader, { type HeaderWorkspace } from './WorkspaceHeader';
+import ScenePinMenu from './ScenePinMenu';
 import AccountMenu, { type AccountMenuExtraItem } from './AccountMenu';
 import { useSettingsSectionGroups } from '@/utils/settingsSections';
 import SessionHistoryPanel from './SessionHistoryPanel';
@@ -127,9 +127,9 @@ import { recoverLazyLoad } from '@/utils/chunkLoadRecovery';
 const UPDATE_CHECK_INTERVAL_MS = 3_600_000;
 const UPDATE_CHECK_MIN_GAP_MS = 600_000;
 const UPDATE_CHECK_INITIAL_DELAY_MS = 250;
-// Pane used for routes that are not a nav entry (settings, scene manager).
+// Pane used for routes that are not a nav entry (settings, for one).
 const TRANSIENT_PANE_HREF = '__current__';
-// A scene of the SOC menu starts where the name of its category does (after the header's arrow).
+// A scene in the scene management menu starts where the name of its category does (after the header's arrow).
 const PLAIN_NAV_ITEM_CLASS = 'pl-8';
 
 interface NavItem {
@@ -143,12 +143,14 @@ interface NavItem {
   suiteId?: string;
   count?: number;
   accent?: boolean;
-  /** A short state next to the name (the SOC menu's 待配置). */
+  /** A short state next to the name (a scene's 待配置). */
   status?: string;
-  /** A page of the scene above it in the SOC menu. */
+  /** A page of the scene above it in the scene management menu. */
   indent?: boolean;
-  /** A scene of the SOC menu: its name alone under its category; its icon stands for it only in the folded sidebar. */
+  /** A scene in the scene management menu: its name alone under its category; its icon stands for it only in the folded sidebar. */
   plain?: boolean;
+  /** A scene with a tab of its own in the top navigation. */
+  pinned?: boolean;
 }
 
 interface NavSection {
@@ -156,7 +158,7 @@ interface NavSection {
   name?: string;
   items: NavItem[];
   collapsible?: boolean;
-  /** How many scenes a category of the SOC menu lists, shown at the end of its header. */
+  /** How many scenes a category of the scene management menu lists, shown at the end of its header. */
   count?: number;
 }
 
@@ -228,6 +230,15 @@ function buildUpdateNotification(
     version,
     priority: 20,
   };
+}
+
+/**
+ * The path an entry or a module reopens at. The scene manager's address names
+ * the scene its drawer shows: it is not kept, so a scene (another account's
+ * private one, say) is never reopened by name for whoever signs in next.
+ */
+function rememberedPath(pathname: string, search: string): string {
+  return isSceneSuitesPath(pathname) ? pathname : `${pathname}${search}`;
 }
 
 /** Scene workspaces the switcher offers, in the order the API returns them. */
@@ -312,7 +323,12 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     error: webuiContractNavError,
   } = useWebUIContractPages();
   const viewingScenes = location.pathname === '/scenes' || location.pathname.startsWith('/scenes/');
-  const { hasUnseenSuites, suites: sceneSuites = [] } = useSceneSuiteUpdates({ viewingScenes, userId: user?.id });
+  const {
+    hasUnseenSuites,
+    suites: sceneSuites = [],
+    loading: sceneSuitesLoading,
+    error: sceneSuitesError,
+  } = useSceneSuiteUpdates({ viewingScenes, userId: user?.id });
   const workspacePageOrders = useWorkspacePageOrders();
   const { counts: taskCounts } = useTaskDashboard();
   const [openTabRecords, setOpenTabRecords] = useLayoutOpenTabs(openTabsOnLoad);
@@ -655,28 +671,39 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     () => sceneWorkspaces.filter(isOpenSceneWorkspace),
     [sceneWorkspaces],
   );
-  const headerWorkspaces = useMemo<HeaderWorkspace[]>(() => {
-    // Scene modules, SOC included, are shown only while their suite is installed, enabled
-    // and unlocked; SOC defaults to the position after the workbench.
-    // WorkspaceModuleNav applies the browser's custom header order.
-    // Scenes installed since the SOC menu exists are listed there, not as tabs.
-    const tabbed = openSceneWorkspaces.filter(hasTopLevelTab);
-    const socWorkspaces = tabbed.filter((workspace) => workspace.id === SOC_WORKSPACE_ID);
-    const otherSceneWorkspaces = tabbed.filter((workspace) => workspace.id !== SOC_WORKSPACE_ID);
-    return [
-      { id: AGENT_WORKSPACE, name: t('workbench'), icon: Home },
-      ...[...socWorkspaces, ...otherSceneWorkspaces].map((workspace) => ({
-        id: sceneNavWorkspace(workspace.id),
-        name: getLocalizedWebUIContractTitle(workspace, i18n.language),
-        icon: sceneHeaderIcon(workspace),
-      })),
-      { id: AGENT_WORKSHOP, name: t('agentWorkshop'), icon: Bot, separated: true },
-    ];
-  }, [i18n.language, openSceneWorkspaces, t]);
+  // The scenes the user pinned have a tab of their own, in the order pinned, while
+  // they can open (installed, switched on, unlocked); scene management lists them all.
+  const pinnedSceneWorkspaces = useMemo(() => sceneSuites
+    .filter((suite) => typeof suite.pinOrder === 'number' && suite.workspaceId)
+    .sort((left, right) => (left.pinOrder ?? 0) - (right.pinOrder ?? 0))
+    .map((suite) => openSceneWorkspaces.find((workspace) => workspace.id === suite.workspaceId))
+    .filter((workspace, index, list): workspace is WebUIContractWorkspaceListItem => (
+      // Two suites can ship the same workspace: one tab.
+      Boolean(workspace) && list.findIndex((other) => other?.id === workspace?.id) === index
+    )),
+  [openSceneWorkspaces, sceneSuites]);
+  const tabbedSceneIds = useMemo(
+    () => new Set(pinnedSceneWorkspaces.map((workspace) => workspace.id)),
+    [pinnedSceneWorkspaces],
+  );
+  const headerWorkspaces = useMemo<HeaderWorkspace[]>(() => [
+    // WorkspaceModuleNav adds scene management last and applies the browser's custom header order.
+    { id: AGENT_WORKSPACE, name: t('workbench'), icon: Home },
+    { id: AGENT_WORKSHOP, name: t('agentWorkshop'), icon: Bot, separated: true },
+    ...pinnedSceneWorkspaces.map((workspace, index) => ({
+      id: sceneNavWorkspace(workspace.id),
+      name: getLocalizedWebUIContractTitle(workspace, i18n.language),
+      icon: sceneHeaderIcon(workspace),
+      separated: index === 0,
+    })),
+  ], [i18n.language, pinnedSceneWorkspaces, t]);
 
-  const navStateReady = !webuiContractNavLoading
+  // Which scenes are pinned comes with the scene list: until it is read, a scene
+  // page cannot be placed (under its own tab or under scene management).
+  const navStateReady = (!webuiContractNavLoading
     || webuiContractWorkspaces.length > 0
-    || webuiContractPages.length > 0;
+    || webuiContractPages.length > 0)
+    && (!sceneSuitesLoading || sceneSuites.length > 0 || Boolean(sceneSuitesError));
 
   // Last path visited inside each workspace, so switching back lands there.
   // Extension pages listed in the workshop's menu belong to the workshop.
@@ -687,15 +714,21 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   // Validate remembered paths against the workspace's current placement.
   const pathNavigation = useCallback((path: string | undefined): NavWorkspaceId | null => {
     if (!path) return null;
-    const route = resolveNavRoute(path, webuiContractWorkspaces, workshopPaths);
+    const route = resolveNavRoute(path, webuiContractWorkspaces, workshopPaths, tabbedSceneIds);
     return route.kind === 'workspace' ? route.workspace : null;
-  }, [webuiContractWorkspaces, workshopPaths]);
+  }, [tabbedSceneIds, webuiContractWorkspaces, workshopPaths]);
 
-  // Remember the module to return to when leaving settings or scene management.
-  const routeNav = resolveNavRoute(`${location.pathname}${location.search}`, navStateReady ? webuiContractWorkspaces : null, workshopPaths);
+  // Remember the module to return to when leaving settings.
+  const routeNav = resolveNavRoute(
+    `${location.pathname}${location.search}`,
+    navStateReady ? webuiContractWorkspaces : null,
+    workshopPaths,
+    navStateReady ? tabbedSceneIds : null,
+  );
   const [rememberedWorkspace, setRememberedWorkspace] = useState<NavWorkspaceId>(readCurrentWorkspace);
   const routeWorkspace = routeNav.kind === 'workspace' ? routeNav.workspace : null;
-  const inHeader = (workspaceId: NavWorkspaceId | null) => headerWorkspaces.some((workspace) => workspace.id === workspaceId);
+  const inHeader = (workspaceId: NavWorkspaceId | null) => workspaceId === SCENE_MANAGEMENT
+    || headerWorkspaces.some((workspace) => workspace.id === workspaceId);
   const currentWorkspace = routeWorkspace ?? (inHeader(rememberedWorkspace) ? rememberedWorkspace : AGENT_WORKSPACE);
   useEffect(() => {
     if (!routeWorkspace || !navStateReady) return;
@@ -708,7 +741,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
 
   useEffect(() => {
     if (!routeWorkspace || !navStateReady) return;
-    const path = `${location.pathname}${location.search}`;
+    const path = rememberedPath(location.pathname, location.search);
     const next = { ...workspacePathsRef.current, [routeWorkspace]: path };
     workspacePathsRef.current = next;
     saveWorkspacePaths(next);
@@ -823,19 +856,39 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     return map;
   }, [i18n.language, openSceneWorkspaces, workspacePageOrders, t]);
 
-  // The workbench's SOC menu: every installed, switched-on scene the user may
-  // use, filed by its business category. A scene still to configure opens its
-  // configuration; one with a WebUI opens its workspace (whose pages follow
-  // it while it is open); one without starts a Rex session that references it.
-  const socSections = useMemo<NavSection[]>(() => {
-    const categories = socCategories(sceneSuites, t('socUncategorized', { defaultValue: '未分类' }));
-    const header: NavSection = {
-      id: 'soc',
-      items: [{ name: t('socWorkspace'), href: SOC_OVERVIEW_PATH, icon: LayoutGrid }],
+  // The scene management menu: the manager itself, then every installed,
+  // switched-on scene the user may use, filed by its business category. A
+  // scene still to configure opens its configuration; one with a WebUI opens
+  // its workspace (under its own tab when pinned; here otherwise, its pages
+  // listed under it while it is open); one without starts a Rex session that
+  // references it.
+  const sceneManagementSections = useMemo<NavSection[]>(() => {
+    const manager: NavSection = {
+      id: SCENE_MANAGEMENT,
+      items: [{ name: t('sceneManagement'), href: SCENE_SUITES_PATH, icon: Layers }],
     };
-    if (categories.length === 0) return [header];
+    const uncategorized = t('socUncategorized', { defaultValue: '未分类' });
+    const categories = sceneCategories(sceneSuites, uncategorized);
     const activeWorkspaceId = workspaceIdFromPath(location.pathname);
-    return [header, ...categories.map(({ name, suites }) => {
+    // A scene with a WebUI: its entry, and while it is open (and not pinned: a
+    // pinned one keeps its own sidebar) the links of its own sidebar under it.
+    const workspaceEntries = (workspace: WebUIContractWorkspaceListItem, name: string): NavItem[] => {
+      const pinned = tabbedSceneIds.has(workspace.id);
+      const item: NavItem = { name, href: workspace.route, icon: sceneHeaderIcon(workspace), plain: true, pinned };
+      if (pinned || activeWorkspaceId !== workspace.id) return [item];
+      const pages = (sceneSections.get(sceneNavWorkspace(workspace.id)) ?? [])
+        .flatMap((group) => group.items)
+        .map((page) => ({ ...page, indent: true }));
+      return [item, ...pages];
+    };
+    // Scene workspaces no suite ships (a project's own, under development) are listed with the uncategorized scenes.
+    const unclaimed = openSceneWorkspaces
+      .filter((workspace) => !sceneSuites.some((suite) => suite.workspaceId === workspace.id))
+      .map((workspace) => workspaceEntries(workspace, getLocalizedWebUIContractTitle(workspace, i18n.language)));
+    if (unclaimed.length > 0 && !categories.some((category) => category.name === uncategorized)) {
+      categories.push({ name: uncategorized, suites: [] });
+    }
+    return [manager, ...categories.map(({ name, suites }) => {
       // One list per scene: its entry, and its pages while it is open; none when it cannot be opened.
       const entries = suites.map((suite): NavItem[] => {
         const label = (i18n.language.toLowerCase().startsWith('zh') && suite.nameCn) ? suite.nameCn : suite.name;
@@ -854,25 +907,13 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         const workspace = suite.hasWebui ? sceneWorkspaces.find((item) => item.id === suite.workspaceId) : undefined;
         if (suite.hasWebui) {
           if (!workspace || !isOpenSceneWorkspace(workspace)) return [];
-          const item: NavItem = { name: label, href: workspace.route, icon: sceneHeaderIcon(workspace), plain: true };
-          // A tabbed scene keeps its own sidebar; one listed here shows its pages under it while open.
-          if (workspace.navPlacement !== 'soc' || activeWorkspaceId !== workspace.id) return [item];
-          const pages = workspacePageOrders
-            .apply(workspace.id, buildWebUIContractWorkspacePageList(workspace, i18n.language)
-              .filter((page) => page.enabled && page.buildStatus === 'ready'))
-            .map((page) => ({
-              pageId: page.id,
-              name: page.title,
-              href: `${workspace.route}/${page.id}`,
-              icon: resolveWebUIContractPageIcon(page.icon),
-              indent: true,
-            } as NavItem));
-          return [item, ...pages];
+          return workspaceEntries(workspace, label);
         }
-        return [{ name: label, href: `${SOC_OVERVIEW_PATH}?use=${encodeURIComponent(suite.id)}`, icon: Layers, action: 'scene-use', suiteId: suite.id, plain: true } as NavItem];
+        return [{ name: label, href: `${SCENE_SUITES_PATH}?use=${encodeURIComponent(suite.id)}`, icon: Layers, action: 'scene-use', suiteId: suite.id, plain: true } as NavItem];
       });
+      if (name === uncategorized) entries.push(...unclaimed);
       return {
-        id: `soc:${name}`,
+        id: `${SCENE_MANAGEMENT}:${name}`,
         name,
         collapsible: true,
         // The scenes the category lists, not their pages.
@@ -880,7 +921,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         items: entries.flat(),
       };
     }).filter((section) => section.items.length > 0)];
-  }, [i18n.language, location.pathname, sceneSuites, sceneWorkspaces, t, workspacePageOrders]);
+  }, [i18n.language, location.pathname, openSceneWorkspaces, sceneSections, sceneSuites, sceneWorkspaces, t, tabbedSceneIds]);
 
   const { groups: settingsGroups } = useSettingsSectionGroups();
   const settingsSection = useMemo<NavSection>(() => ({
@@ -892,22 +933,13 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const viewingConfiguration = routeNav.kind === 'settings';
   const showSessionHistory = !viewingConfiguration && currentWorkspace === AGENT_WORKSPACE;
 
-  // The workbench's sidebar: home, then the SOC menu (its entry and the scenes by
-  // category), then the rest of the workbench's own entries. The same parts with
-  // or without a category: no entry is made again when the scenes arrive or the
-  // last one goes (an entry made again would drop the keyboard focus on it).
-  const workbenchSections = useMemo<NavSection[]>(() => {
-    const [home, ...rest] = workbenchSection.items;
-    const [soc, ...categories] = socSections;
-    return [{ id: `${workbenchSection.id}:top`, items: [home, ...soc.items] }, ...categories, { id: workbenchSection.id, items: rest }];
-  }, [workbenchSection, socSections]);
-
   const visibleSections = useMemo<NavSection[]>(() => {
     if (viewingConfiguration) return [settingsSection];
-    if (currentWorkspace === AGENT_WORKSPACE) return workbenchSections;
+    if (currentWorkspace === AGENT_WORKSPACE) return [workbenchSection];
     if (currentWorkspace === AGENT_WORKSHOP) return workshopSections;
+    if (currentWorkspace === SCENE_MANAGEMENT) return sceneManagementSections;
     return sceneSections.get(currentWorkspace) ?? [];
-  }, [viewingConfiguration, settingsSection, workbenchSections, workshopSections, currentWorkspace, sceneSections]);
+  }, [viewingConfiguration, settingsSection, workbenchSection, workshopSections, currentWorkspace, sceneManagementSections, sceneSections]);
 
   // ── Keep-alive panes: every visited nav href stays mounted ────────────────
   const allNavItems = useMemo<NavItem[]>(() => {
@@ -916,11 +948,11 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     // A scene still to configure links into the scene manager, which is its own
     // pane: as a pane of its own the manager would mount again whenever the
     // address moved between the two (and lose the conversation on screen).
-    for (const section of socSections) {
-      items.push(...section.items.filter((item) => !item.action && !item.href.startsWith(SCENE_SUITES_PATH)));
+    for (const section of sceneManagementSections) {
+      items.push(...section.items.filter((item) => !item.action && !item.href.startsWith(`${SCENE_SUITES_PATH}?`)));
     }
     return items;
-  }, [workbenchSection, workshopSections, sceneSections, socSections]);
+  }, [workbenchSection, workshopSections, sceneSections, sceneManagementSections]);
   const navItemsFlat = useMemo(() => {
     const seen = new Set<string>();
     const items: NavItem[] = [];
@@ -942,7 +974,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     () => findActiveTabHref(navItemsFlat.map((item) => item.href), location.pathname, location.search),
     [location.pathname, location.search, navItemsFlat],
   );
-  const currentLocationPath = `${location.pathname}${location.search}`;
+  const currentLocationPath = rememberedPath(location.pathname, location.search);
 
   useEffect(() => {
     if (!activeTabHref) return;
@@ -984,7 +1016,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
 
   // A scene whose workspace closed (uninstalled, disabled or locked by an
   // extension) cannot stay on screen: fall back to its suite manager.
-  // A scene listed in the SOC menu renders under the workbench, so its route is
+  // A scene that is not pinned renders under scene management, so its route is
   // not a scene module: the path itself says which scene workspace is open.
   const pathWorkspaceId = workspaceIdFromPath(location.pathname);
   const routeSceneId = pathWorkspaceId && (
@@ -1025,6 +1057,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     }
     if (workspaceId === AGENT_WORKSHOP) {
       navigate(AGENT_WORKSHOP_DEFAULT_PATH);
+      return;
+    }
+    if (workspaceId === SCENE_MANAGEMENT) {
+      navigate(SCENE_SUITES_PATH);
       return;
     }
     const sceneId = sceneWorkspaceIdOf(workspaceId);
@@ -1084,7 +1120,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     const iconClass = `h-5 w-5 shrink-0 stroke-[1.75] ${
       item.accent ? 'text-red-500' : 'text-ui-text'
     }`;
-    // A scene of the SOC menu shows no icon in the expanded sidebar; folded, the icon is all there is.
+    // A scene in the scene management menu shows no icon in the expanded sidebar; folded, the icon is all there is.
     const plain = Boolean(item.plain) && !collapsed;
     if (item.action === 'scene-use' && item.suiteId) {
       const suiteId = item.suiteId;
@@ -1134,6 +1170,12 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         {!collapsed && (
           <>
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
+            {item.pinned ? (
+              <span className="shrink-0 text-ui-muted" title={t('pinnedScene')}>
+                <Pin aria-hidden="true" className="h-3.5 w-3.5 stroke-[1.75]" />
+                <span className="sr-only">{t('pinnedScene')}</span>
+              </span>
+            ) : null}
             {item.status ? <span className="shrink-0 text-xs font-normal text-amber-600">{item.status}</span> : null}
             {item.count ? <span className="shrink-0 rounded-full bg-ui-subtle px-1.5 text-xs font-normal text-ui-secondary">{item.count}</span> : null}
           </>
@@ -1159,7 +1201,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
                           <ChevronRight aria-hidden="true" className={`ml-2 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
                         </>
                       ) : (
-                        // A category of the SOC menu: the arrow first, the number of its scenes last.
+                        // A category of the scene management menu: the arrow first, the number of its scenes last.
                         <>
                           <ChevronRight aria-hidden="true" className={`mr-1.5 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
                           <span className="min-w-0 flex-1 truncate text-left">{section.name}</span>
@@ -1256,10 +1298,11 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         productName={productName}
         logoUrl={logoUrl}
         workspaces={headerWorkspaces}
-        currentWorkspace={navStateReady && routeNav.kind === 'workspace' ? currentWorkspace : null}
+        // A scene page's module is known once the workspaces and pins are; any other page's at once.
+        currentWorkspace={routeNav.kind === 'workspace' && (navStateReady || !pathWorkspaceId) ? currentWorkspace : null}
         onSelectWorkspace={selectWorkspace}
         hasUnseenSuites={hasUnseenSuites}
-        onOpenSceneManager={() => setSidebarOpen(false)}
+        moduleActions={<ScenePinMenu suites={sceneSuites} />}
         notifications={notifications}
         onOpenNotification={(notification) => {
           setUpdateNotification(notification.id === updateNotification?.id ? notification : updateNotification);

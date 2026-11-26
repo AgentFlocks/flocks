@@ -132,6 +132,21 @@ async def delete_scene_group(group_id: str, user: AuthUser = Depends(require_use
     return await _call(service.delete_group(user, group_id))
 
 
+@router.get("/hub/scene-pins", response_model=service.PinsView)
+async def scene_pins(user: AuthUser = Depends(require_user)):
+    return await _call(service.pins_view(user))
+
+
+@router.put("/hub/scene-pins/{suite_id}", response_model=service.PinsView)
+async def pin_scene(suite_id: str, user: AuthUser = Depends(require_user)):
+    return await _call(service.pin(user, suite_id))
+
+
+@router.delete("/hub/scene-pins/{suite_id}", response_model=service.PinsView)
+async def unpin_scene(suite_id: str, user: AuthUser = Depends(require_user)):
+    return await _call(service.unpin(user, suite_id))
+
+
 @router.get("/hub/scene-suites/{suite_id}", response_model=service.SceneDetail)
 async def scene_suite_detail(suite_id: str, user: AuthUser = Depends(require_user)):
     """The detail drawer: overview, README, dependencies, permissions and versions.

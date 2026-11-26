@@ -1,18 +1,21 @@
 import type { DragEvent, KeyboardEvent, ReactNode } from 'react';
-import { FolderInput, Loader2, Pencil, Trash2 } from 'lucide-react';
+import { FolderInput, Loader2, Pencil, Pin, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { HubSceneSuite } from '@/api/hub';
 import EnabledSwitch from '@/components/plugin-groups/EnabledSwitch';
 import ExtensionSlot from '@/components/extensions/ExtensionSlot';
 import {
   canOpenDetail,
+  canPin,
   cardIcons,
   displayDescription,
   displayName,
   isComingSoon,
   isCustom,
   isInstalled,
+  isPinned,
   isUpdatable,
+  opensInTab,
   primaryAction,
   statusBadges,
   type BadgeTone,
@@ -35,6 +38,8 @@ export interface SceneItemHandlers {
   onToggle: (suite: HubSceneSuite) => void;
   onUninstall: (suite: HubSceneSuite) => void;
   onGroup: (suite: HubSceneSuite) => void;
+  /** Pin the scene to the top navigation, or take its pin off. */
+  onPin: (suite: HubSceneSuite) => void;
 }
 
 export function SourceBadge({ suite }: { suite: HubSceneSuite }) {
@@ -140,9 +145,11 @@ export function PrimaryButton({ suite, action, onPrimary }: {
   );
 }
 
-export function IconAction({ label, disabled, onClick, children }: {
+export function IconAction({ label, disabled, active, onClick, children }: {
   label: string;
   disabled?: boolean;
+  /** Drawn in the accent colour: the state the action undoes is on (a pinned scene). */
+  active?: boolean;
   onClick: () => void;
   children: ReactNode;
 }) {
@@ -153,10 +160,36 @@ export function IconAction({ label, disabled, onClick, children }: {
       title={label}
       disabled={disabled}
       onClick={(event) => { event.stopPropagation(); onClick(); }}
-      className="rounded-md p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700 disabled:cursor-not-allowed disabled:opacity-40"
+      className={`rounded-md p-1.5 transition-colors hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-40 ${active ? 'text-red-600 hover:text-red-700' : 'text-gray-400 hover:text-gray-700'}`}
     >
       {children}
     </button>
+  );
+}
+
+/**
+ * Pins a scene with its own pages to the top navigation (a tab shows them), or
+ * takes the pin off. A scene still to configure, or switched off, would show no
+ * tab yet: it is pinned once it opens; a pinned one can always be unpinned.
+ */
+export function PinAction({ suite, busy, onPin }: {
+  suite: HubSceneSuite;
+  busy: boolean;
+  onPin: (suite: HubSceneSuite) => void;
+}) {
+  const { t } = useTranslation('sceneSuites');
+  if (!canPin(suite) && !isPinned(suite)) return null;
+  const pinned = isPinned(suite);
+  const ready = pinned || opensInTab(suite);
+  return (
+    <IconAction
+      label={pinned ? t('actions.unpin') : ready ? t('actions.pin') : t('actions.pinNeedsReady')}
+      disabled={busy || !ready}
+      active={pinned}
+      onClick={() => onPin(suite)}
+    >
+      <Pin className={`h-4 w-4 ${pinned ? 'fill-current' : ''}`} aria-hidden="true" />
+    </IconAction>
   );
 }
 
@@ -186,10 +219,12 @@ export function SceneSwitch({ suite, running, busy, onToggle }: {
   );
 }
 
-export default function SceneCard({ suite, running, busy, zh, handlers, draggable, onDragStart }: {
+export default function SceneCard({ suite, running, busy, pinBusy = false, zh, handlers, draggable, onDragStart }: {
   suite: HubSceneSuite;
   running: RunningOperation | null;
   busy: boolean;
+  /** A pin of this scene is being saved. */
+  pinBusy?: boolean;
   zh: boolean;
   handlers: SceneItemHandlers;
   draggable?: boolean;
@@ -206,7 +241,8 @@ export default function SceneCard({ suite, running, busy, zh, handlers, draggabl
   const open = () => { if (opens) handlers.onOpen(suite); };
   const onKeyDown = (event: KeyboardEvent) => {
     if (!opens) return;
-    if (event.key === 'Enter' || event.key === ' ') {
+    // Enter and Space on a button inside the card (pin, uninstall, the switch…) are that button's.
+    if ((event.key === 'Enter' || event.key === ' ') && event.target === event.currentTarget) {
       event.preventDefault();
       open();
     }
@@ -249,6 +285,7 @@ export default function SceneCard({ suite, running, busy, zh, handlers, draggabl
         <div className="flex items-center justify-between gap-2 border-t border-gray-100 px-4 py-2.5">
           <SceneSwitch suite={suite} running={running} busy={busy} onToggle={handlers.onToggle} />
           <div className="flex items-center gap-1">
+            <PinAction suite={suite} busy={pinBusy} onPin={handlers.onPin} />
             {icons.uninstall && (
               <IconAction
                 label={t('actions.uninstall')}

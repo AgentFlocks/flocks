@@ -54,7 +54,6 @@ export const SettingsPage = lazyPage(
   registry.settingsSections.flatMap((section) => (section.ns ? [section.ns] : [])),
 );
 export const SceneSuitesPage = lazyPage(() => import('@/pages/SceneSuites'), ['sceneSuites', 'session', 'pluginGroups']);
-export const SocWorkspacePage = lazyPage(() => import('@/pages/SceneSuites/SocWorkspace'), ['sceneSuites']);
 const WebUIContractPageHost = lazyPage(() => import('@/pages/WebUIContractPageHost'));
 const WebUIContractWorkspaceHost = lazyPage(() => import('@/pages/WebUIContractWorkspaceHost'));
 const ROUTE_FALLBACK_DELAY_MS = 180;
@@ -142,7 +141,8 @@ export const contentRoutes: RouteObject[] = [
 
   // 场景工作区分区
   { path: 'scenes/suites', element: <LazyRoute><SceneSuitesPage /></LazyRoute> },
-  { path: 'soc', element: <LazyRoute><SocWorkspacePage /></LazyRoute> },
+  // The SOC overview page is gone: scene management lists every scene.
+  { path: 'soc', element: <Navigate to="/scenes/suites" replace /> },
   { path: 'scenes', element: <Navigate to="/scenes/suites" replace /> },
 
   // 系统设置分区

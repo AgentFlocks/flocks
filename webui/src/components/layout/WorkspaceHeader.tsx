@@ -1,4 +1,4 @@
-import { useContext } from 'react';
+import { useContext, type ReactNode } from 'react';
 import { ThemeContext, type ThemeMode } from '@/contexts/ThemeContext';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -35,7 +35,8 @@ interface WorkspaceHeaderProps {
   currentWorkspace: NavWorkspaceId | null;
   onSelectWorkspace: (id: NavWorkspaceId) => void;
   hasUnseenSuites: boolean;
-  onOpenSceneManager: () => void;
+  /** Shown right after the module tabs (the scene pin menu). */
+  moduleActions?: ReactNode;
   notifications: UserNotification[];
   onOpenNotification: (notification: UserNotification) => void;
   taskCounts?: { running: number; queued: number } | null;
@@ -57,7 +58,7 @@ export default function WorkspaceHeader({
   currentWorkspace,
   onSelectWorkspace,
   hasUnseenSuites,
-  onOpenSceneManager,
+  moduleActions,
   notifications,
   onOpenNotification,
   taskCounts,
@@ -108,13 +109,17 @@ export default function WorkspaceHeader({
 
       <div className="h-6 shrink-0 border-l border-ui-border" aria-hidden="true" />
 
-      <WorkspaceModuleNav
-        workspaces={workspaces}
-        currentWorkspace={currentWorkspace}
-        onSelectWorkspace={onSelectWorkspace}
-        hasUnseenSuites={hasUnseenSuites}
-        onOpenSceneManager={onOpenSceneManager}
-      />
+      {/* The tabs scroll when they do not fit; what follows them stays in view, next to them. */}
+      <div className="flex h-full min-w-0 flex-1 items-center">
+        <WorkspaceModuleNav
+          workspaces={workspaces}
+          currentWorkspace={currentWorkspace}
+          onSelectWorkspace={onSelectWorkspace}
+          hasUnseenSuites={hasUnseenSuites}
+        />
+        {/* Never squeezed: on a phone a shrunk menu wrapper let its button slide under the controls on the right. */}
+        <div className="flex shrink-0 items-center">{moduleActions}</div>
+      </div>
 
       <div className="flex shrink-0 items-center sm:gap-0.5 lg:ml-3">
         <HeaderMenu label={t('language')} align="right" menuClassName="w-40" triggerClassName={ICON_BUTTON_CLASS} trigger={<Languages className="h-[18px] w-[18px]" />}>

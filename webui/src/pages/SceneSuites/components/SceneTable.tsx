@@ -6,6 +6,7 @@ import { SceneIcon } from '../sceneIcons';
 import {
   CompositionAndVersion,
   IconAction,
+  PinAction,
   PrimaryButton,
   SceneSwitch,
   SourceBadge,
@@ -18,10 +19,12 @@ import {
  * column, parts and version, the switch and the actions aligned. Uninstall is
  * a card action only.
  */
-export default function SceneTable({ suites, running, busyId, zh, handlers }: {
+export default function SceneTable({ suites, running, busyId, pinBusyId = null, zh, handlers }: {
   suites: HubSceneSuite[];
   running: (suiteId: string) => RunningOperation | null;
   busyId: string | null;
+  /** The scene whose pin is being saved. */
+  pinBusyId?: string | null;
   zh: boolean;
   handlers: SceneItemHandlers;
 }) {
@@ -77,6 +80,7 @@ export default function SceneTable({ suites, running, busyId, zh, handlers }: {
                 <td className="px-4 py-3">
                   {soon ? <span className="block text-right text-gray-300">—</span> : (
                     <div className="flex items-center justify-end gap-1">
+                      <PinAction suite={suite} busy={pinBusyId === suite.id} onPin={handlers.onPin} />
                       {icons.group && (
                         <IconAction label={t('actions.group')} onClick={() => handlers.onGroup(suite)}>
                           <FolderInput className="h-4 w-4" aria-hidden="true" />
