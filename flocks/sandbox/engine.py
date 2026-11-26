@@ -171,24 +171,23 @@ def bundle_root_controlled(directory: Path) -> bool:
         return False
 
 
-def bundle_install_command() -> Optional[str]:
-    """The command an administrator installs the packaged Docker with, as root.
+def bundle_installer() -> Optional[Path]:
+    """The packaged ``install-docker.sh``, when it is one for root to run.
 
-    Only when the bundle is root's alone (an install made by root). In an
-    install an ordinary account owns, that account -- and whatever runs as it,
-    the agents' commands included -- can rewrite the script: telling root to
-    run it would hand them root. There the administrator installs from the
-    package itself, and no command is given here.
+    Only when the bundle carries a Docker and is root's alone (an install made
+    by root). In an install an ordinary account owns, that account -- and
+    whatever runs as it, the agents' commands included -- can rewrite the
+    script: having root run it would hand them root.
     """
     directory = sandbox_bundle_dir()
     if directory is None:
         return None
     try:
-        # The directory as it resolves now. What is checked below and what the
-        # command names are then one place: a path given relative, or through
-        # a link someone else can point elsewhere, would be resolved again by
-        # the administrator's shell -- from its directory, to where the link
-        # leads by then.
+        # The directory as it resolves now. What is checked below and what is
+        # run or named afterwards are then one place: a path given relative,
+        # or through a link someone else can point elsewhere, would be
+        # resolved again by the administrator's shell -- from its directory,
+        # to where the link leads by then.
         directory = directory.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
@@ -196,6 +195,18 @@ def bundle_install_command() -> Optional[str]:
     if not installer.is_file() or not (directory / "docker" / "dockerd").is_file():
         return None
     if not bundle_root_controlled(directory):
+        return None
+    return installer
+
+
+def bundle_install_command() -> Optional[str]:
+    """The command an administrator installs the packaged Docker with, as root.
+
+    None where ``bundle_installer`` gives none: there the administrator
+    installs from the package itself, and no command is given here.
+    """
+    installer = bundle_installer()
+    if installer is None:
         return None
     command = f"sudo sh {shlex.quote(str(installer))}"
     account = _service_account()

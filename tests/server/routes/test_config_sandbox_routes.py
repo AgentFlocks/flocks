@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import os
+import shutil
+import socket
 import stat
+import tempfile
+from pathlib import Path
 
 import pytest
 from fastapi import status
@@ -12,6 +16,7 @@ from httpx import AsyncClient
 from flocks.auth.context import AuthUser
 from flocks.sandbox import docker as sandbox_docker
 from flocks.sandbox import engine
+from flocks.sandbox import setup as sandbox_setup
 from flocks.sandbox.engine import SandboxEngineStatus
 
 
@@ -38,8 +43,14 @@ def config_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def docker_stub(monkeypatch):
+def docker_stub(monkeypatch, tmp_path):
     """Docker as the routes see it; each test says what it answers."""
+    # No one-click helper on this machine unless a test puts one there.
+    monkeypatch.setenv(sandbox_setup.SETUP_DIR_ENV, str(tmp_path / "sandbox-setup"))
+    monkeypatch.setenv(sandbox_setup.SETUP_SOCKET_ENV, str(tmp_path / "no-helper.sock"))
+    monkeypatch.setattr(sandbox_setup, "bundle_installer", lambda: None)
+    sandbox_setup._pending.clear()
+    sandbox_setup._direct.clear()
     state = {
         "probe": SandboxEngineStatus(
             state=engine.ENGINE_READY,
@@ -99,6 +110,7 @@ async def test_get_reports_mode_and_docker_status(client: AsyncClient, config_fi
         "installCommand": "sudo sh /opt/flocks/sandbox/install-docker.sh --user flocks",
         "startCommand": None,
         "account": "flocks",
+        "setup": {"available": False, "state": "idle", "detail": None, "restartsService": False, "restarting": False},
     }
     # Looking changes nothing and prepares nothing.
     assert _steps(docker_stub) == ["probe"]
@@ -308,7 +320,7 @@ async def test_body_must_say_enabled(client: AsyncClient, config_file, docker_st
     assert docker_stub["calls"] == []
 
 
-@pytest.mark.parametrize("method", ["get", "patch"])
+@pytest.mark.parametrize("method", ["get", "patch", "setup"])
 async def test_only_an_administrator_sees_or_changes_it(client: AsyncClient, config_file, docker_stub, monkeypatch, method):
     from flocks.server import auth as auth_module
 
@@ -317,9 +329,97 @@ async def test_only_an_administrator_sees_or_changes_it(client: AsyncClient, con
 
     if method == "get":
         resp = await client.get("/api/config/sandbox")
+    elif method == "setup":
+        resp = await client.post("/api/config/sandbox/setup")
     else:
         resp = await client.patch("/api/config/sandbox", json={"enabled": True})
 
     assert resp.status_code == status.HTTP_403_FORBIDDEN, resp.text
     assert docker_stub["calls"] == []
     assert config_file._read_raw()["sandbox"]["mode"] == "off"
+
+
+@pytest.fixture
+def setup_helper(monkeypatch, tmp_path):
+    """The root helper the offline installer leaves for the service account: its state directory and
+    a socket that listens. Calling it says how many times the socket was connected to."""
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("the helper is asked over a unix socket")
+    directory = tmp_path / "sandbox-setup"
+    directory.mkdir()
+    (directory / "info").write_text("user=flocks\nrestart=flocks.service\n")
+    # A unix socket's path is short (104 bytes on macOS): not under pytest's own directory.
+    short = Path(tempfile.mkdtemp(prefix="fsb", dir="/tmp"))
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(short / "s.sock"))
+    listener.listen(8)
+    listener.setblocking(False)
+    monkeypatch.setenv(sandbox_setup.SETUP_SOCKET_ENV, str(short / "s.sock"))
+    monkeypatch.setattr(sandbox_setup.sys, "platform", "linux")
+    asked = {"count": 0}
+
+    def asks() -> int:
+        while True:
+            try:
+                connection, _ = listener.accept()
+            except (BlockingIOError, OSError):
+                return asked["count"]
+            connection.close()
+            asked["count"] += 1
+
+    yield asks
+    listener.close()
+    shutil.rmtree(short, ignore_errors=True)
+
+
+async def test_setup_asks_the_helper_and_reports_the_run(client: AsyncClient, config_file, docker_stub, setup_helper):
+    docker_stub["probe"] = SandboxEngineStatus(
+        state=engine.ENGINE_NOT_INSTALLED, image="python:slim", bundle_available=True, account="flocks")
+
+    resp = await client.get("/api/config/sandbox")
+    assert resp.json()["setup"] == {
+        "available": True, "state": "idle", "detail": None, "restartsService": True, "restarting": False}
+    assert setup_helper() == 0
+
+    resp = await client.post("/api/config/sandbox/setup")
+
+    assert resp.status_code == status.HTTP_202_ACCEPTED, resp.text
+    assert resp.json()["setup"] == {
+        "available": True, "state": "running", "detail": None, "restartsService": True, "restarting": False}
+    assert setup_helper() == 1
+    # Answered from the one look before asking: the install may restart the service within the second.
+    assert _steps(docker_stub) == ["probe", "probe"]
+    # Asking installs nothing by itself and turns nothing on.
+    assert config_file._read_raw()["sandbox"]["mode"] == "off"
+
+    again = await client.post("/api/config/sandbox/setup")
+    assert again.status_code == status.HTTP_409_CONFLICT
+    assert again.json()["message"]["code"] == "setup_running"
+    assert setup_helper() == 1
+
+
+async def test_setup_is_refused_where_it_cannot_be_done_or_is_not_needed(
+    client: AsyncClient, config_file, docker_stub, setup_helper
+):
+    # Docker answers: nothing to install.
+    resp = await client.post("/api/config/sandbox/setup")
+    assert resp.status_code == status.HTTP_409_CONFLICT
+    assert resp.json()["message"]["code"] == "setup_not_needed"
+
+    # Installed and not running is not something the installer mends.
+    docker_stub["probe"] = SandboxEngineStatus(
+        state=engine.ENGINE_NOT_RUNNING, image="python:slim", bundle_available=True, account="flocks")
+    resp = await client.post("/api/config/sandbox/setup")
+    assert resp.status_code == status.HTTP_409_CONFLICT
+    assert resp.json()["message"]["code"] == "setup_unavailable"
+    assert setup_helper() == 0
+
+
+async def test_setup_without_a_helper_is_refused(client: AsyncClient, config_file, docker_stub):
+    docker_stub["probe"] = SandboxEngineStatus(
+        state=engine.ENGINE_NOT_INSTALLED, image="python:slim", bundle_available=True, account="flocks")
+
+    resp = await client.post("/api/config/sandbox/setup")
+
+    assert resp.status_code == status.HTTP_409_CONFLICT
+    assert resp.json()["message"]["code"] == "setup_unavailable"

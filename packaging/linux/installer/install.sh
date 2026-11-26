@@ -32,7 +32,13 @@
 #   FLOCKS_OFFLINE_ALLOW_DOWNGRADE=1  install over a newer version (not needed to recover from an online upgrade that never finished)
 #   FLOCKS_OFFLINE_SANDBOX=1          also make the machine able to run sandbox mode: install the Docker the package
 #                                     carries when the machine has none, let the service user use it, load the sandbox
-#                                     image (sandbox/install-docker.sh; without this it is run by hand when wanted)
+#                                     image (sandbox/install-docker.sh; without this it is done later, from the
+#                                     settings page or by hand)
+#   FLOCKS_OFFLINE_SANDBOX_BUTTON=0   leave the root helper behind the settings page's one-click install of Docker
+#                                     off (sandbox/setup-helper.sh). With the helper on, the service account can
+#                                     have Docker installed and itself let onto it by asking, and an account on
+#                                     Docker can act as root on the machine. Off holds across later installs;
+#                                     =1 turns it on again
 
 set -Eeuo pipefail
 # makeself runs the installer with umask 077; everything we create must be world-readable
@@ -1143,8 +1149,83 @@ report_migration() {
 # Sandbox mode is off until an administrator turns it on, and what it needs is not this
 # install's to decide: it is done only when asked for, and a failure does not fail the install.
 SANDBOX_INSTALLER="$INSTALL_ROOT/sandbox/install-docker.sh"
+SANDBOX_HELPER="$INSTALL_ROOT/sandbox/setup-helper.sh"
+SANDBOX_HELPER_STATE="${FLOCKS_SANDBOX_SETUP_DIR:-/var/lib/flocks-sandbox-setup}"   # where setup-helper.sh keeps "off"
 SANDBOX_NOTE=""
+SANDBOX_BUTTON=0
+
+# $1 and every directory above it: root's, and no one else may write there.
+sandbox_way_is_roots() {
+  local way="$1" found
+  while :; do
+    # A look that fails has not shown the place to be root's.
+    found="$(find "$way" -prune \( ! -user root -o \( ! -type l \( -perm -020 -o -perm -002 \) \) \) -print 2>/dev/null)" || return 1
+    [[ -z "$found" ]] || return 1
+    [[ "$way" != / ]] || return 0
+    way="$(dirname "$way")"
+  done
+}
+# What root runs from sandbox/, and what an administrator is told to run with sudo, has to be root's
+# alone: the directory, everything in it and every directory above it. An install under a base
+# directory another account can write (FLOCKS_OFFLINE_BASE on a shared disk) is not. There this
+# install runs nothing of sandbox/, leaves no helper, and names no command into it.
+sandbox_dir_is_roots() {
+  local dir="$INSTALL_ROOT/sandbox" real found
+  found="$(find "$dir" \( ! -user root -o \( ! -type l \( -perm -020 -o -perm -002 \) \) \) -print 2>/dev/null)" || return 1
+  [[ -z "$found" ]] || return 1
+  sandbox_way_is_roots "$(dirname "$dir")" || return 1
+  # Reached through a link (a base directory that is one), the place it leads to counts as well.
+  real="$(cd "$dir" 2>/dev/null && pwd -P)" || return 1
+  [[ "$real" == "$dir" ]] || sandbox_way_is_roots "$real"
+}
+SANDBOX_TRUSTED=0
 if [[ -f "$SANDBOX_INSTALLER" ]]; then
+  if sandbox_dir_is_roots; then
+    SANDBOX_TRUSTED=1
+  else
+    # A helper an earlier install left for this place is not to go on listening.
+    [[ "$HAVE_SYSTEMD" -ne 1 ]] || systemctl disable --now flocks-sandbox-setup.socket >/dev/null 2>&1 || true
+    # "No button" said here cannot be recorded by the helper's own disable (nothing of sandbox/ is
+    # run). It is kept where the helper looks for it, in root's own directory: an upgrade after this
+    # place has been made root's alone then leaves the helper off.
+    if [[ "$HAVE_SYSTEMD" -eq 1 && "${FLOCKS_OFFLINE_SANDBOX_BUTTON:-}" == "0" ]]; then
+      if mkdir -p "$SANDBOX_HELPER_STATE" && printf 'off\n' >"$SANDBOX_HELPER_STATE/mode"; then
+        log "没有启用设置页的一键安装 Docker（FLOCKS_OFFLINE_SANDBOX_BUTTON=0），已记下，以后升级也保持停用"
+      else
+        log "没能记下「不启用设置页的一键安装 Docker」（${SANDBOX_HELPER_STATE}/mode 写不进去）：以后升级时请再带上 FLOCKS_OFFLINE_SANDBOX_BUTTON=0"
+      fi
+    fi
+    SANDBOX_NOTE="沙箱模式要用的 Docker 这次没有准备，网页上也不会给安装命令：${INSTALL_ROOT} 或它的上级目录不归 root 独占，root 不该执行其中的脚本。要用沙箱模式，请管理员把安装包解到只有 root 能写的目录（bash flocks-offline.run --noexec --target /root/flocks-offline），执行其中的 sandbox/install-docker.sh --user ${SERVICE_USER}"
+  fi
+fi
+# The settings page's one-click install: the service account asks, root's helper installs. Left on
+# unless the administrator says no; a machine without systemd has no such helper.
+if [[ "$SANDBOX_TRUSTED" -eq 1 && -f "$SANDBOX_HELPER" && "$HAVE_SYSTEMD" -eq 1 ]]; then
+  if [[ "${FLOCKS_OFFLINE_SANDBOX_BUTTON:-}" == "0" ]]; then
+    sh "$SANDBOX_HELPER" disable >/dev/null 2>&1 || true
+    log "没有启用设置页的一键安装 Docker（FLOCKS_OFFLINE_SANDBOX_BUTTON=0）"
+  else
+    SANDBOX_HELPER_RC=0
+    sh "$SANDBOX_HELPER" install --user "$SERVICE_USER" --restart flocks.service >>"$LOG_FILE" 2>&1 || SANDBOX_HELPER_RC=$?
+    # 3: an administrator turned it off before (setup-helper.sh disable). That holds across upgrades,
+    # unless this install says yes in so many words.
+    if [[ "$SANDBOX_HELPER_RC" -eq 3 && "${FLOCKS_OFFLINE_SANDBOX_BUTTON:-}" == "1" ]]; then
+      SANDBOX_HELPER_RC=0
+      sh "$SANDBOX_HELPER" enable >>"$LOG_FILE" 2>&1 || SANDBOX_HELPER_RC=$?
+    fi
+    case "$SANDBOX_HELPER_RC" in
+      0)
+        SANDBOX_BUTTON=1
+        log "设置页可以一键安装沙箱模式要用的 Docker（由 root 的助手 flocks-sandbox-setup 执行；不想要：sudo sh ${SANDBOX_HELPER} disable）"
+        ;;
+      3) log "设置页的一键安装 Docker 之前被管理员停用，保持停用（要启用：sudo sh ${SANDBOX_HELPER} enable）" ;;
+      # 4: the install lies where another account could change what root would run.
+      4) log "没有启用设置页的一键安装 Docker：安装目录或它的上级目录不归 root 独占（详见 ${LOG_FILE}）" ;;
+      *) log "设置页的一键安装 Docker 没有装好（原因见 ${LOG_FILE}），不影响其它功能" ;;
+    esac
+  fi
+fi
+if [[ "$SANDBOX_TRUSTED" -eq 1 ]]; then
   if [[ "${FLOCKS_OFFLINE_SANDBOX:-0}" == "1" ]]; then
     log "准备沙箱模式要用的 Docker 和镜像（FLOCKS_OFFLINE_SANDBOX=1）"
     if sh "$SANDBOX_INSTALLER" --user "$SERVICE_USER" 2>&1 | tee -a "$LOG_FILE"; then
@@ -1154,6 +1235,9 @@ if [[ -f "$SANDBOX_INSTALLER" ]]; then
     fi
   elif ! sh "$SANDBOX_INSTALLER" --check >/dev/null 2>&1; then
     SANDBOX_NOTE="要用沙箱模式（智能体的命令在 Docker 容器里执行）：安装包自带 Docker 和镜像，执行 sudo sh ${SANDBOX_INSTALLER} --user ${SERVICE_USER} 装好，再重启服务"
+    if [[ "$SANDBOX_BUTTON" -eq 1 ]]; then
+      SANDBOX_NOTE="要用沙箱模式（智能体的命令在 Docker 容器里执行）：安装包自带 Docker 和镜像，到网页的「设置 → 偏好设置 → 使用沙箱模式执行」点「一键安装」；也可以执行 sudo sh ${SANDBOX_INSTALLER} --user ${SERVICE_USER} 再重启服务"
+    fi
   fi
 fi
 

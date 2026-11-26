@@ -279,6 +279,18 @@ class SandboxEngineInfo(BaseModel):
     detail: Optional[str] = None
 
 
+class SandboxSetupInfo(BaseModel):
+    """Whether Docker can be installed from the settings page, and how a run stands."""
+
+    model_config = {"populate_by_name": True}
+
+    available: bool = False
+    state: str = "idle"
+    detail: Optional[str] = None
+    restarts_service: bool = Field(False, alias="restartsService")
+    restarting: bool = False
+
+
 class SandboxPreference(BaseModel):
     """Sandbox mode and what it needs, as the settings page shows them."""
 
@@ -292,6 +304,7 @@ class SandboxPreference(BaseModel):
     install_command: Optional[str] = Field(None, alias="installCommand")
     start_command: Optional[str] = Field(None, alias="startCommand")
     account: Optional[str] = None
+    setup: SandboxSetupInfo = Field(default_factory=SandboxSetupInfo)
 
 
 class SandboxPreferenceUpdate(BaseModel):
@@ -821,6 +834,7 @@ async def _sandbox_state():
     """The sandbox configuration in effect and what this server's Docker says of it."""
     from flocks.sandbox.config import resolve_sandbox_config_for_agent
     from flocks.sandbox.engine import probe_sandbox_engine
+    from flocks.sandbox.setup import setup_status
 
     config = await Config.get()
     config_data = config.model_dump(by_alias=True, exclude_none=True)
@@ -833,6 +847,7 @@ async def _sandbox_state():
         if probe.state == "not_running" and sys.platform.startswith("linux")
         else None
     )
+    setup = await setup_status(probe.state, probe.account, probe.bundle_available)
     preference = SandboxPreference(
         enabled=sandbox.mode == "on",
         engine=SandboxEngineInfo(state=probe.state, version=probe.version, detail=probe.detail),
@@ -842,6 +857,13 @@ async def _sandbox_state():
         installCommand=probe.install_command,
         startCommand=start_command,
         account=probe.account,
+        setup=SandboxSetupInfo(
+            available=setup.available,
+            state=setup.state,
+            detail=setup.detail,
+            restartsService=setup.restarts_service,
+            restarting=setup.restarting,
+        ),
     )
     return sandbox, preference
 
@@ -890,6 +912,40 @@ async def get_sandbox_preference(_admin: object = Depends(require_admin)) -> San
     except Exception as e:
         log.error("config.sandbox.get.error", {"error": str(e)})
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/sandbox/setup",
+    response_model=SandboxPreference,
+    status_code=202,
+    summary="Install the packaged Docker for sandbox mode",
+)
+async def start_sandbox_setup(_admin: object = Depends(require_admin)) -> SandboxPreference:
+    """Have the Docker the offline package carries installed on this server.
+
+    Returns once the install is under way; ``GET /sandbox`` follows it in
+    ``setup``. Only where the server can have it done: it runs as root, or
+    root left the helper for its account (``flocks/sandbox/setup.py``).
+    """
+    from flocks.sandbox.setup import SetupRunning, SetupUnavailable, start_setup
+
+    _sandbox, current = await _sandbox_state()
+    if current.engine.state == "ready":
+        raise _sandbox_refusal("setup_not_needed", "Docker is usable on this server already.")
+    try:
+        await start_setup(current.engine.state, current.account, current.bundle_available)
+    except SetupRunning as e:
+        raise _sandbox_refusal("setup_running", str(e))
+    except SetupUnavailable as e:
+        raise _sandbox_refusal("setup_unavailable", str(e))
+    except OSError as e:
+        log.error("config.sandbox.setup.error", {"error": str(e)})
+        raise _sandbox_refusal("setup_unavailable", "The install could not be asked for.", str(e))
+    # Answered from what was just seen, without asking Docker again: the install may restart this
+    # service within the second, and the answer should be out by then.
+    current.setup = SandboxSetupInfo(
+        available=current.setup.available, state="running", restartsService=current.setup.restarts_service)
+    return current
 
 
 @router.patch(
