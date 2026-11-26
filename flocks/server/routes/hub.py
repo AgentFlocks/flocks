@@ -330,9 +330,10 @@ def _suite_workspace_id(plugin_id: str) -> Optional[str]:
 
 @router.get("/hub/scene-suites", response_model=list[SceneSuiteEntry])
 async def hub_scene_suites(user: AuthUser = Depends(require_user)):
-    """Scene suites with the install state of the Hub catalog, their instance and what policies say."""
+    """Scene suites with the install state of the Hub catalog, their instance and what policies say,
+    and which of them the user pinned to the top navigation."""
     try:
-        return await scene_service.list_suites(user)
+        return await scene_service.with_pins(await scene_service.list_suites(user), user)
     except scene_service.SceneError as exc:
         raise _scene_http(exc) from exc
 

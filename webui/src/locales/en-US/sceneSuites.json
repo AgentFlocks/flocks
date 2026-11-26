@@ -1,6 +1,7 @@
 {
   "title": "Scene management",
   "subtitle": "Manage and configure scene suites",
+  "pinHint": "Use the pin on a card, or the + at the end of the top bar, to put scenes in the top bar",
   "searchPlaceholder": "Search scenes...",
   "source": {
     "all": "All",
@@ -92,7 +93,10 @@
     "installFirst": "Install it first",
     "busy": "An operation is running",
     "needsMaintainer": "This account cannot maintain scenes",
-    "update": "Update now"
+    "update": "Update now",
+    "pin": "Pin to the top bar",
+    "unpin": "Unpin",
+    "pinNeedsReady": "Configure and enable it before pinning"
   },
   "table": {
     "type": "Type",
@@ -148,7 +152,10 @@
     "disabled": "{{name}} disabled",
     "actionFailed": "Action failed",
     "groupFailed": "Group change failed",
-    "useFailed": "Could not open the scene"
+    "useFailed": "Could not open the scene",
+    "pinned": "{{name}} pinned: open it from the top bar",
+    "unpinned": "{{name}} unpinned",
+    "pinFailed": "The pin was not saved"
   },
   "drawer": {
     "detail": "Details",
@@ -301,16 +308,6 @@
   },
   "use": {
     "creating": "Creating the scene conversation…"
-  },
-  "soc": {
-    "title": "SOC workspace",
-    "empty": "No scene installed yet",
-    "uncategorized": "Uncategorized",
-    "needsConfig": "Needs configuration",
-    "disabled": "Disabled",
-    "enter": "Open",
-    "back": "Back to scene management",
-    "maintenanceOnly": "This scene needs configuring; ask an account that can maintain scenes"
   },
   "notice": {
     "workspaceUnconfigured": "{{name}} has not passed its configuration check yet; its workspace opens once it does."

@@ -26,6 +26,7 @@ from flocks.hub.scenes.models import (
     SceneGroups,
     SceneInstance,
     SceneOperationRecord,
+    ScenePins,
 )
 from flocks.storage.storage import Storage
 from flocks.utils.log import Log
@@ -219,6 +220,23 @@ async def update_groups(
     change: Callable[[SceneGroups], SceneGroups | Awaitable[SceneGroups]],
 ) -> SceneGroups:
     return await _mutate(_key("groups", user_id), SceneGroups, SceneGroups, change)
+
+
+# ── pins ─────────────────────────────────────────────────────────────────────
+
+
+async def get_pins(user_id: str) -> Optional[ScenePins]:
+    """The user's pins; None until the user first chooses them (the default applies until then)."""
+    return await _read(_key("pins", user_id), ScenePins)
+
+
+async def update_pins(user_id: str, change: Callable[[Optional[ScenePins]], ScenePins]) -> ScenePins:
+    """*change* gets the stored pins, None when the user never chose any."""
+    key = _key("pins", user_id)
+    async with _lock(key):
+        result = change(await _read(key, ScenePins))
+        await Storage.set(key, result)
+        return result
 
 
 # ── one-off intents ──────────────────────────────────────────────────────────

@@ -137,6 +137,11 @@ export interface SceneGroups {
   members: Record<string, string>;
 }
 
+/** The scenes the user pinned to the top navigation, in the order of their tabs. */
+export interface ScenePins {
+  ids: string[];
+}
+
 export interface SceneUse {
   kind: 'webui' | 'session';
   route?: string | null;
@@ -189,4 +194,6 @@ export const sceneSuitesAPI = {
   deleteGroup: (groupId: string) => client.delete<SceneGroups>(`/api/hub/scene-groups/${encodeURIComponent(groupId)}`),
   moveToGroup: (suiteId: string, groupId: string | null) =>
     client.put<SceneGroups>(`/api/hub/scene-groups/members/${encodeURIComponent(suiteId)}`, { groupId }),
+  pin: (suiteId: string) => client.put<ScenePins>(`/api/hub/scene-pins/${encodeURIComponent(suiteId)}`),
+  unpin: (suiteId: string) => client.delete<ScenePins>(`/api/hub/scene-pins/${encodeURIComponent(suiteId)}`),
 };
