@@ -1,7 +1,7 @@
 import { AlertTriangle, CheckCircle2, Circle, Download, Loader2, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { HubInstallProgressEvent, HubInstallProgressItem } from '@/api/hub';
-import type { OperationKind } from '../model';
+import { isRemoval, runningKey, type OperationKind } from '../model';
 
 export type StepStatus = 'pending' | 'running' | 'success' | 'failed';
 
@@ -29,6 +29,16 @@ const STEPS: Record<OperationKind, string[]> = {
   install: ['check', 'parse', 'deps', 'install', 'register'],
   update: ['check', 'parse', 'update', 'keepConfig'],
   uninstall: ['check', 'removeParts', 'removeEntry'],
+  uninstallDelete: ['check', 'removeParts', 'removeEntry', 'deletePackage'],
+  delete: ['check', 'deletePackage'],
+};
+
+const SUCCESS_HINT: Record<OperationKind, string> = {
+  install: 'progress.installedHint',
+  update: 'progress.updateHint',
+  uninstall: 'progress.uninstallHint',
+  uninstallDelete: 'progress.deleteHint',
+  delete: 'progress.deleteHint',
 };
 
 export function createOperation(kind: OperationKind, suiteId: string, name: string, version?: string | null): OperationProgress {
@@ -130,7 +140,7 @@ function StepIcon({ status }: { status: StepStatus | HubInstallProgressItem['sta
   return <Circle className="h-3.5 w-3.5 shrink-0 text-gray-300" aria-hidden="true" />;
 }
 
-const KIND_ICON = { install: Download, update: RefreshCw, uninstall: Trash2 } as const;
+const KIND_ICON = { install: Download, update: RefreshCw, uninstall: Trash2, uninstallDelete: Trash2, delete: Trash2 } as const;
 
 function OperationCard({ progress, onClose, onRetry }: {
   progress: OperationProgress;
@@ -146,7 +156,7 @@ function OperationCard({ progress, onClose, onRetry }: {
       : progress.status === 'cancelled' ? 'text-gray-600 bg-gray-50 border-gray-200'
         : 'text-amber-700 bg-amber-50 border-amber-200';
   const statusText = progress.status === 'running'
-    ? t(`progress.${progress.kind === 'install' ? 'installing' : progress.kind === 'update' ? 'updating' : 'uninstalling'}`)
+    ? t(`progress.${runningKey(progress.kind)}`)
     : progress.status === 'success'
       ? t(`progress.${progress.kind}Success`)
       : t(`progress.${progress.status}`);
@@ -194,7 +204,7 @@ function OperationCard({ progress, onClose, onRetry }: {
           ))}
         </ol>
       </div>
-      {progress.kind !== 'uninstall' && (
+      {!isRemoval(progress.kind) && (
         <div className="mt-2 border-t border-gray-100 px-4 py-2 text-xs">
           <p className="mb-1 font-semibold text-gray-700">{t('progress.components')}</p>
           {progress.items.length === 0 ? (
@@ -228,7 +238,7 @@ function OperationCard({ progress, onClose, onRetry }: {
         {progress.status === 'success' && (
           <p className="mt-2 flex items-start gap-1.5 rounded-md bg-green-50 px-2 py-1.5 text-xs text-green-800">
             <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            {progress.kind === 'install' ? t('progress.installedHint') : progress.kind === 'update' ? t('progress.updateHint') : t('progress.uninstallHint')}
+            {t(SUCCESS_HINT[progress.kind])}
           </p>
         )}
         <div className="mt-2 flex justify-end gap-2">
@@ -287,7 +297,7 @@ export default function OperationDock({ operations, onHide, onRetry }: {
             key={operation.key}
             progress={operation}
             onClose={() => onHide(operation.key)}
-            onRetry={operation.kind !== 'uninstall' || operation.status === 'failed' ? () => onRetry(operation) : undefined}
+            onRetry={!isRemoval(operation.kind) || operation.status === 'failed' ? () => onRetry(operation) : undefined}
           />
         ))}
       </div>
