@@ -303,13 +303,15 @@ describe('Layout chrome', () => {
           // A scene whose workspace cannot be opened is not listed, and not counted.
           scene('c', '丙', '风险与漏洞', { hasWebui: true, workspaceId: 'c_ui' }),
           scene('d', '丁', '风险与漏洞'),
+          // Nothing to fill in, but its check failed: said so, not 待配置.
+          scene('e', '戊', '风险与漏洞', { configured: false, configState: 'failed' }),
         ],
       });
       await act(async () => { renderAt('/'); });
       expect(entries()).toEqual([
         'flocksHome', 'socWorkspace',
         '安全运营 2', '甲', '乙socNeedsConfig',
-        '风险与漏洞 1', '丁',
+        '风险与漏洞 2', '丁', '戊socCheckFailed',
         'newChat', 'tasks3', 'workspace',
       ]);
       const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });

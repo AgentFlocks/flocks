@@ -27,7 +27,7 @@ export default function SocWorkspacePage() {
   const open = async (suite: HubSceneSuite) => {
     if (suite.configured === false) {
       navigate(`${SCENE_SUITES_PATH}?scene=${encodeURIComponent(suite.id)}&tab=${suite.canMaintain ? 'workbench' : 'detail'}&detail=overview`);
-      if (!suite.canMaintain) toast.warning(t('soc.maintenanceOnly'));
+      if (!suite.canMaintain) toast.warning(t(suite.configState === 'failed' ? 'soc.maintenanceCheckFailed' : 'soc.maintenanceOnly'));
       return;
     }
     setOpening(suite.id);
@@ -73,7 +73,7 @@ export default function SocWorkspacePage() {
                 </span>
                 <span className={`shrink-0 text-xs ${suite.configured === false ? 'text-amber-600' : 'text-gray-500'}`}>
                   {opening === suite.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    : suite.configured === false ? t('soc.needsConfig') : t('soc.enter')}
+                    : suite.configured === false ? t(suite.configState === 'failed' ? 'soc.checkFailed' : 'soc.needsConfig') : t('soc.enter')}
                 </span>
               </button>
             ))}

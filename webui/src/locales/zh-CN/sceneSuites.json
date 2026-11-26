@@ -284,10 +284,12 @@
     "empty": "暂无已安装场景",
     "uncategorized": "未分类",
     "needsConfig": "待配置",
+    "checkFailed": "验证未通过",
     "disabled": "已停用",
     "enter": "进入使用",
     "back": "返回场景管理",
-    "maintenanceOnly": "场景待配置，请联系有维护权限的账号完成配置"
+    "maintenanceOnly": "场景待配置，请联系有维护权限的账号完成配置",
+    "maintenanceCheckFailed": "场景验证未通过，请联系有维护权限的账号处理"
   },
   "notice": {
     "workspaceUnconfigured": "「{{name}}」还没完成配置验证，验证通过后才能进入场景工作区。"

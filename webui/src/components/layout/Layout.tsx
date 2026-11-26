@@ -844,7 +844,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
             name: label,
             href: `${SCENE_SUITES_PATH}?scene=${encodeURIComponent(suite.id)}&tab=${suite.canMaintain ? 'workbench' : 'detail'}&detail=overview`,
             icon: Layers,
-            status: t('socNeedsConfig', { defaultValue: '待配置' }),
+            // Waiting for its configuration, or (nothing to fill in) its check did not pass.
+            status: suite.configState === 'failed'
+              ? t('socCheckFailed', { defaultValue: '验证未通过' })
+              : t('socNeedsConfig', { defaultValue: '待配置' }),
             plain: true,
           } as NavItem];
         }

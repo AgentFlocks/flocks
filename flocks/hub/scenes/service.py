@@ -688,8 +688,9 @@ async def after_install(
 ) -> None:
     """An install of the suite succeeded: start (or keep) its instance.
 
-    A fresh install files the scene under the SOC menu, switched on and
-    waiting for its configuration.  Repairing a suite that was already there
+    A fresh install files the scene under the SOC menu, switched on; it waits
+    for its configuration only when there is something to fill in (otherwise
+    it is checked at once).  Repairing a suite that was already there
     keeps how it was listed, whether it was on and whether it was checked; a
     suite installed before instances existed keeps its top-level tab and
     checked state.  An install that replaced the installed version with
@@ -739,10 +740,33 @@ async def after_install(
         instance = await store.update_instance(suite_id, change)
         if not was_installed_before:
             await _enable_workspace(suite_id, True)
+            # Only a scene with something to fill in waits for its configuration (待配置).
+            try:
+                if await _nothing_to_fill(instance):
+                    await _run_validation(suite_id, None, record_operation=False)
+            except Exception as exc:  # noqa: BLE001 - the install stands; it waits for a check as before
+                log.warning("hub.scenes.first_check_failed", {"suite": suite_id, "error": str(exc)})
         elif had_instance_before:
             # The reinstalled page package registers its workspace switched on:
             # a scene switched off stays off.
             await _enable_workspace(suite_id, instance.enabled)
+
+
+async def _nothing_to_fill(instance: SceneInstance) -> bool:
+    """Whether the installed version asks for nothing: no configuration declared, or no required
+    value missing (nor an invalid one) with what is saved. Not known (declaration unreadable): no."""
+    if instance.installedDeclared is None:
+        return False
+    if not instance.installedDeclared or instance.installedDeclaration is None:
+        return True
+    declared = scene_meta_mod.parse_declaration(instance.installedDeclaration, "installed")
+    if declared.error or declared.declaration is None:
+        return False
+    stored = await store.get_config(instance.suiteId)
+    current = next((item for item in stored.versions if item.version == stored.current), None)
+    values = dict(current.values) if current else {}
+    missing = await asyncio.to_thread(scene_config.missing_fields, instance.suiteId, declared.declaration, values)
+    return not missing and not scene_config.problems(declared.declaration, values)
 
 
 async def after_update(suite_id: str, staged_snapshot: Optional[tuple[str, Snapshot]] = None) -> SceneValidationResult | None:

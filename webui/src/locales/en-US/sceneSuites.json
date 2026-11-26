@@ -284,10 +284,12 @@
     "empty": "No scene installed yet",
     "uncategorized": "Uncategorized",
     "needsConfig": "Needs configuration",
+    "checkFailed": "Check failed",
     "disabled": "Disabled",
     "enter": "Open",
     "back": "Back to scene management",
-    "maintenanceOnly": "This scene needs configuring; ask an account that can maintain scenes"
+    "maintenanceOnly": "This scene needs configuring; ask an account that can maintain scenes",
+    "maintenanceCheckFailed": "This scene did not pass its check; ask an account that can maintain scenes"
   },
   "notice": {
     "workspaceUnconfigured": "{{name}} has not passed its configuration check yet; its workspace opens once it does."
