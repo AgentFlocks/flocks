@@ -2,6 +2,8 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __resetSceneSuiteUpdatesForTesting, notifySceneSuitesChanged, useSceneSuiteUpdates } from './useSceneSuiteUpdates';
 import { setupSSEMock } from '@/test/mocks/sse';
+import { AuthContext, type AuthContextValue } from '@/contexts/authState';
+import type { ReactNode } from 'react';
 
 const { sceneSuites } = vi.hoisted(() => ({ sceneSuites: vi.fn() }));
 vi.mock('@/api/hub', () => ({ hubAPI: { sceneSuites } }));
@@ -264,5 +266,23 @@ describe('useSceneSuiteUpdates', () => {
     resumed.unmount();
     await act(() => vi.advanceTimersByTimeAsync(2000));
     expect(sceneSuites).toHaveBeenCalledTimes(2);
+  });
+
+  it('never shows one account the suites read for the account before it', async () => {
+    const auth = { current: { user: { id: 'alice' } } as unknown as AuthContextValue };
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <AuthContext.Provider value={auth.current}>{children}</AuthContext.Provider>
+    );
+    sceneSuites.mockResolvedValue({ data: [{ ...suite, id: 'alice-private' }] });
+    const hook = renderHook(() => useSceneSuiteUpdates(), { wrapper });
+    await waitFor(() => expect(hook.result.current.suites.map((item) => item.id)).toEqual(['alice-private']));
+
+    let resolveBob: (value: unknown) => void = () => {};
+    sceneSuites.mockImplementation(() => new Promise((resolve) => { resolveBob = resolve; }));
+    auth.current = { user: { id: 'bob' } } as unknown as AuthContextValue;
+    hook.rerender();
+    expect(hook.result.current.suites).toEqual([]);
+    await act(async () => { resolveBob({ data: [{ ...suite, id: 'bob-scene' }] }); });
+    await waitFor(() => expect(hook.result.current.suites.map((item) => item.id)).toEqual(['bob-scene']));
   });
 });

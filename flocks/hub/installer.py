@@ -12,7 +12,9 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
+
+from pydantic import ValidationError
 
 from flocks.config.config import Config
 from flocks.hub import local, providers
@@ -38,10 +40,19 @@ from flocks.hub.update_protection import (
     tree_hashes,
 )
 from flocks.utils.file_modes import ensure_owner_writable, remove_tree
+from flocks.utils.log import Log
+
+if TYPE_CHECKING:
+    from flocks.contracts.webui.store import WebUIWorkspacePackage
+
+log = Log.create(service="hub.installer")
 
 
 _TOOL_TYPE_DIRS = {"api", "device", "python", "mcp", "generated"}
 InstallProgressCallback = Callable[[HubInstallProgressEvent], Awaitable[None]]
+# Called with the manifest and the directory of the package an install is about to put in
+# place (as staged for the operation), before any file moves; raising refuses the install.
+PackageCheck = Callable[[HubPluginManifest, Path], Awaitable[None]]
 
 
 def _validate_uninstall_plugin_id(plugin_id: str) -> None:
@@ -571,6 +582,111 @@ def _remove_attached_access_contracts(
     return True
 
 
+def _manifest_problem(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        return "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors())
+    return str(exc) or type(exc).__name__
+
+
+def _check_webui_workspace(plugin_id: str, package: Path, *, required: bool = False) -> None:
+    """Refuse a package whose workspace, or a page it names, the page store could not list.
+
+    Such a package installs without a word and then has no way in, or one with
+    a page gone: the store skips what it cannot read.  *required* (the
+    workspace a suite opens): it has to be there under its own id, with a page
+    to open.
+    """
+    from flocks.contracts.webui.store import WORKSPACE_MANIFEST_FILE, WebUIPagesStore
+
+    if not (package / WORKSPACE_MANIFEST_FILE).is_file():
+        if required:
+            raise RuntimeError(f"WebUI package {plugin_id} has no {WORKSPACE_MANIFEST_FILE}: its suite would have no way in")
+        return
+    try:
+        found = WebUIPagesStore.read_workspace_package(package)
+    except Exception as exc:
+        raise RuntimeError(f"WebUI package {plugin_id} has an invalid {WORKSPACE_MANIFEST_FILE}: {_manifest_problem(exc)}") from exc
+    for page_id, problem in found.unreadable.items():
+        raise RuntimeError(f"WebUI page {plugin_id}/{page_id} has an invalid manifest.json: {_manifest_problem(problem)}") from problem
+    if required and found.workspace.id != plugin_id:
+        raise RuntimeError(
+            f"WebUI package {plugin_id} has a {WORKSPACE_MANIFEST_FILE} of another id ({found.workspace.id}): its suite would have no way in"
+        )
+    if required:
+        _require_page_to_open(plugin_id, package, found)
+
+
+def _require_page_to_open(plugin_id: str, package: Path, found: WebUIWorkspacePackage) -> None:
+    """One of the pages the workspace shows can be served: it has its source, or a bundle to use as it is."""
+    from flocks.contracts.webui.builder import prebuilt_bundle_problem
+    from flocks.contracts.webui.store import WebUIPagesStore
+
+    store = WebUIPagesStore(root=package, project_root=None, legacy_root=None)
+    unserved = None
+    for page_id, page_dir in found.pages.items():
+        if not found.shows(page_id):
+            continue
+        if (page_dir / WebUIPagesStore.parse_page_manifest(page_dir, page_id).entry).is_file():
+            return
+        problem = prebuilt_bundle_problem(store, page_id)
+        if problem is None:
+            return
+        unserved = unserved or f"WebUI page {plugin_id}/{page_id} ships no source, and its bundle {problem}"
+    raise RuntimeError(
+        unserved or f"WebUI package {plugin_id} has a workspace without a page to open: its suite would have no way in"
+    )
+
+
+def _suite_workspace(manifest: HubPluginManifest) -> HubComponentRef | None:
+    """The workspace a suite opens: its first WebUI part (an optional one is skipped like any optional part)."""
+    ref = next((ref for ref in manifest.components if ref.type == "webui"), None)
+    return None if ref is None or ref.optional else ref
+
+
+def _check_workspace_opens(ref: HubComponentRef) -> None:
+    """Before anything moves: the workspace a suite will open -- the one it is about to bring, or a
+    copy already there that it keeps -- opens."""
+    existing = local.infer_local_install(ref.type, ref.id)
+    if existing is None or _component_ref_is_outdated(ref, existing, local.get_record(ref.type, ref.id)):
+        existing = plugin_root(ref.type, ref.id, prefer_bundled=True)
+    _check_webui_workspace(ref.id, existing, required=True)
+
+
+def _check_workspace_listed(ref: HubComponentRef) -> None:
+    """Once everything is in place: it is the one this server lists under its id."""
+    from flocks.contracts.webui.store import WebUIPagesStore
+
+    copy, listed = local.infer_local_install(ref.type, ref.id), WebUIPagesStore().workspace_dir(ref.id)
+    if copy is None or listed is None or listed.resolve() != copy.resolve():
+        raise RuntimeError(f"WebUI workspace {ref.id} is not the one listed after the install: its suite would have no way in")
+
+
+async def _check_suite_workspace(
+    check: Callable[[HubComponentRef], None], manifest: HubPluginManifest, progress: InstallProgressCallback | None,
+    items: list[HubInstallProgressItem] | None = None,
+) -> None:
+    """Run *check* on the workspace a suite opens; what it finds is told next to that part.
+
+    *items*: the progress already started (None: not yet).
+    """
+    ref = _suite_workspace(manifest)
+    if ref is None:
+        return
+    try:
+        await asyncio.to_thread(check, ref)
+    except Exception as exc:
+        shown = component_install_items(manifest) if items is None else items
+        item = next((item for item in shown if (item.type, item.id) == (ref.type, ref.id)), None)
+        if item is not None:
+            item.status = "failed"
+            item.message = str(exc)
+        if items is None:
+            await _emit_component_progress(progress, manifest, "start", items=shown)
+        elif item is not None:
+            await _emit_component_progress(progress, manifest, "item", item=item)
+        raise
+
+
 def _build_webui_pages(plugin_id: str, install_dir: Path) -> None:
     from flocks.contracts.webui.builder import WebUIPageBuilder, prebuilt_bundle_problem
     from flocks.contracts.webui.store import WebUIPagesStore
@@ -618,6 +734,7 @@ def _copy_webui_package_with_build(
     tmp = Path(tempfile.mkdtemp(prefix=f".{dst.name}.", dir=str(parent)))
     try:
         _copy_package_contents(src, tmp)
+        _check_webui_workspace(plugin_id, tmp)
         _build_webui_pages(plugin_id, tmp)
         # Pages admins added keep their own build output: a broken one must
         # not block the release, and the page store rebuilds stale bundles.
@@ -890,16 +1007,132 @@ def _refuse_managed_definition_name(plugin_type: str, plugin_id: str, source: Pa
         raise PermissionError(f"agent {name} is managed by the deployment; a local copy would never load")
 
 
+def _undo_restore(target: Path, original: Path | None, aside: Path) -> None:
+    """Undo one ``_rollback_replacement`` made under *aside*: the original goes back where it was
+    kept and the new content (preserved under *aside*) back in place."""
+    preserved = next(iter(sorted(aside.glob("tree-*/content"))), None)
+    if original is not None and (target.exists() or target.is_symlink()):
+        _replace_with_retry(target, original)
+    if preserved is not None:
+        _replace_with_retry(preserved, target)
+
+
+def _undo_stopped_restore(target: Path, aside: Path) -> None:
+    """A root whose ``_rollback_replacement`` stopped half way -- its new content set aside under
+    *aside*, the original not put back: the new content goes back in place."""
+    preserved = next(iter(sorted(aside.glob("tree-*/content"))), None)
+    if preserved is not None and not (target.exists() or target.is_symlink()):
+        _replace_with_retry(preserved, target)
+
+
+async def _restore_updated_refs(
+    updated: list[tuple[PluginType, str, InstalledPluginRecord | None]],
+    protection_plan: dict | None,
+    *, recovery_root: Path | None = None,
+) -> None:
+    """Put back the children a suite updated before it failed: their files and their records.
+
+    The originals wait under the plan's retained roots (``install_plugin`` gives them to the
+    children of a suite); a part the plan saw nothing of before (no files under that root)
+    is taken out again, one it saw files of comes back from what was kept -- and is left as
+    it is, reported, when nothing was kept.  Consumes *updated*: a second call (an outer
+    rollback after an inner one) has nothing left to put back.
+    """
+    if not updated or protection_plan is None:
+        updated.clear()
+        return
+    recovery_root = recovery_root if recovery_root is not None else _new_recovery_root()
+    errors: list[str] = []
+    entries = list(updated)
+    updated.clear()
+    for plugin_type, plugin_id, previous in reversed(entries):
+        item = next(
+            (entry for entry in protection_plan["items"] if (entry["type"], entry["id"]) == (plugin_type, plugin_id)),
+            None,
+        )
+        retained = (item or {}).get("_retainedRoots") or {}
+        if item is None or not retained:
+            errors.append(f"{plugin_type}/{plugin_id}: no original was kept")
+            continue
+        try:
+            # What each root needs, decided for all of them before any moves: a part's roots (a
+            # WebUI package and its access contract) go back together or not at all.
+            moves: list[tuple[str, Path, Path | None]] = []
+            unkept: list[str] = []
+            for label, target in item["_roots"].items():
+                original = retained.get(label)
+                if original is None:
+                    continue
+                target, original = Path(target), Path(original)
+                had_files = any(key.startswith(label + "/") for key in (item.get("_current") or {}))
+                if original.exists() or original.is_symlink():
+                    moves.append((label, target, original))
+                elif had_files:
+                    unkept.append(label)
+                elif target.exists() or target.is_symlink():
+                    moves.append((label, target, None))
+            if unkept:
+                # Files were there and nothing of them was kept: what is there now stays -- every root
+                # of the part, and its record (an old record over new files would mislead what follows).
+                errors.append(f"{plugin_type}/{plugin_id}: the original {', '.join(unkept)} was not kept; left as it is")
+                continue
+            done: list[tuple[Path, Path | None, Path]] = []
+            under_way: tuple[Path, Path] | None = None
+            try:
+                for label, target, original in moves:
+                    aside = recovery_root / "restored" / plugin_type / plugin_id / label
+                    under_way = (target, aside)
+                    _rollback_replacement(target, original, recovery_root=aside)
+                    done.append((target, original, aside))
+                    under_way = None
+                # The record goes back with the files: one that cannot be written takes them along.
+                if previous is None:
+                    local.remove_installed_record(plugin_type, plugin_id)
+                else:
+                    local.save_installed_record(previous)
+            except Exception:
+                # One root could not go back (or the record could not be written): the root that was
+                # being moved gets its new content back, and those already back take the new version
+                # again -- the part stays whole, at the version its record tells.
+                if under_way is not None:
+                    try:
+                        _undo_stopped_restore(*under_way)
+                    except Exception as undo_error:
+                        errors.append(f"{plugin_type}/{plugin_id}: {under_way[0]} could not take the new version again ({undo_error})")
+                for target, original, aside in reversed(done):
+                    try:
+                        _undo_restore(target, original, aside)
+                    except Exception as undo_error:
+                        errors.append(f"{plugin_type}/{plugin_id}: {target} could not take the new version again ({undo_error})")
+                raise
+            clear_catalog_caches()
+            try:
+                await _refresh_runtime(plugin_type, Path(item["_roots"]["package"]))
+            except Exception:
+                pass
+        except Exception as exc:
+            errors.append(f"{plugin_type}/{plugin_id}: {exc}")
+    if errors:
+        raise RuntimeError("Dependency restore incomplete; " + "; ".join(errors))
+
+
 async def _install_component_refs(
     manifest: HubPluginManifest,
     *,
     scope: str,
     progress: InstallProgressCallback | None = None,
     protection_plan: dict | None = None,
+    updated: list[tuple[PluginType, str, InstalledPluginRecord | None]] | None = None,
 ) -> list[tuple[PluginType, str]]:
+    """Install or update what the suite references; returns the ones installed new.
+
+    *updated* collects the children brought to a newer version (with their records before),
+    so the caller can put them back when the suite itself fails afterwards.
+    """
     seen: set[tuple[PluginType, str]] = set()
     component_key = f"component:{manifest.id}"
     rollback_refs: list[tuple[PluginType, str]] = []
+    updated = updated if updated is not None else []
     adopted_records: list[InstalledPluginRecord] = []
     progress_items = component_install_items(manifest)
     await _emit_component_progress(progress, manifest, "start", items=progress_items)
@@ -944,6 +1177,7 @@ async def _install_component_refs(
                     await _emit_component_progress(progress, manifest, "item", item=item)
                     try:
                         await _install_plugin(ref.type, ref.id, scope=scope, installed_by=component_key, protection_plan=protection_plan)
+                        updated.append((ref.type, ref.id, existing_record))
                     except Exception as exc:
                         if ref.optional:
                             item.status = "skipped"
@@ -983,6 +1217,8 @@ async def _install_component_refs(
                     or (access is not None and (access.exists() or access.is_symlink()))
                 )
                 await _install_plugin(ref.type, ref.id, scope=scope, installed_by=component_key, protection_plan=protection_plan)
+                # A damaged copy repaired stays repaired if the suite then fails (putting the damage
+                # back helps nobody; test_suite_repair_failure_never_uninstalls_preexisting_content).
                 if not had_previous_state:
                     rollback_refs.append(key)
             except Exception as exc:
@@ -999,9 +1235,18 @@ async def _install_component_refs(
                 raise
             item.status = "installed"
             await _emit_component_progress(progress, manifest, "item", item=item)
-    except Exception:
+        if scope == "global":
+            # A project's own pages are listed by the server that runs there.
+            await _check_suite_workspace(_check_workspace_listed, manifest, progress, progress_items)
+    except BaseException:
+        # Cancelled too (the operation interrupted): what was changed for the suite goes back -- each
+        # part on its own, one that cannot be put back does not keep the others from it.
         for original_record in reversed(adopted_records):
             local.save_installed_record(original_record)
+        try:
+            await _restore_updated_refs(updated, protection_plan, recovery_root=(protection_plan or {}).get("_recoveryRoot"))
+        except Exception as restore_error:
+            log.error("hub.component_refs.restore_incomplete", {"component": manifest.id, "error": str(restore_error)})
         await _rollback_component_ref_installs(
             rollback_refs, component_key, recovery_root=(protection_plan or {}).get("_recoveryRoot"),
         )
@@ -1023,9 +1268,13 @@ async def _uninstall_component_refs(manifest: HubPluginManifest) -> bool:
             install_path = local.infer_local_install(ref.type, ref.id)
             if install_path is None or _is_project_install_path(ref.type, install_path):
                 continue
+            if ref.optional:
+                # Skipped when the suite was installed (an installed part is recorded): this copy came later, from elsewhere.
+                continue
         elif record.installedBy != component_key:
             install_path = Path(record.installPath) if record.installPath else local.infer_local_install(ref.type, ref.id)
-            if not _can_adopt_existing_ref(ref, record, component_key, install_path):
+            # Nor is an optional part taken over now that the suite did not take over when it was installed.
+            if ref.optional or not _can_adopt_existing_ref(ref, record, component_key, install_path):
                 continue
         removed = True
         try:
@@ -1059,6 +1308,10 @@ def _record_kind(plugin_type: str, plugin_id: str, manifest: HubPluginManifest) 
     return "bundled"
 
 
+def _planned_item(plan: dict, plugin_type: str, plugin_id: str) -> dict:
+    return next(item for item in plan["items"] if (item["type"], item["id"]) == (plugin_type, plugin_id))
+
+
 async def preview_plan(plugin_type: PluginType, plugin_id: str, scope: str = "global") -> dict:
     """The update plan for a plugin, with the files of whatever a provider
     delivers of it staged for the length of the preview."""
@@ -1075,6 +1328,7 @@ async def install_plugin(
     progress: InstallProgressCallback | None = None,
     confirmation_token: str | None = None,
     confirm_changes: bool = False,
+    before_files: PackageCheck | None = None,
 ) -> InstalledPluginRecord:
     if _is_managed_ref(plugin_type, plugin_id):
         # Before staging or planning: neither can make a local copy load.
@@ -1083,6 +1337,16 @@ async def install_plugin(
         )
     async with mutation_lock(), providers.operation(plugin_type, plugin_id):
         plan = build_plan(plugin_type, plugin_id, scope)
+        if before_files is not None:
+            # What is checked is what goes in: the package as staged for this operation, read after
+            # the plan (whose official hashes and version then hold the copy to it).  Before any plan
+            # is sent back for confirmation: a refused package is never named in one.
+            await before_files(
+                load_manifest(plugin_type, plugin_id), plugin_root(plugin_type, plugin_id, prefer_bundled=True),
+            )
+        if plugin_type == "component":
+            # Nor does anything move for a suite whose workspace could not be opened (no backup either).
+            await _check_suite_workspace(_check_workspace_opens, load_manifest(plugin_type, plugin_id), progress)
         # Block the whole operation before replacing any suite child when an
         # earlier failure left an unresolved original in a temporary backup.
         for item in plan["items"]:
@@ -1104,11 +1368,19 @@ async def install_plugin(
                 if backup is not None:
                     raise RuntimeError("Files changed after backup; retry the update")
                 raise UpdateConfirmationRequired(public_plan(refreshed))
+            retained: Path | None = None
             if backup is not None:
                 for index, item in enumerate(plan["items"]):
                     item["_retainedRoots"] = {
                         label: backup / "replaced" / str(index) / label for label in item["_roots"]
                     }
+            elif plugin_type == "component":
+                # Children the suite updates keep their originals until the suite itself is in
+                # place: a suite that fails after them puts them back (not only the ones it added).
+                retained = recovery_root.parent / "retained"
+                for index, item in enumerate(plan["items"]):
+                    if (item["type"], item["id"]) != (plugin_type, plugin_id):
+                        item["_retainedRoots"] = {label: retained / str(index) / label for label in item["_roots"]}
             record = await _install_plugin(
                 plugin_type, plugin_id, scope=scope, installed_by=installed_by,
                 progress=progress, protection_plan=plan,
@@ -1116,6 +1388,9 @@ async def install_plugin(
             if backup is not None:
                 record = record.model_copy(update={"backupPath": str(backup)})
                 local.save_installed_record(record)
+            if retained is not None and not recovery_root.exists():
+                # The suite is in place: the originals kept for putting the children back go.
+                _commit_replacement(recovery_root.parent if recovery_root.parent.exists() else None)
             return record
         except Exception as exc:
             saved_backup = backup if backup is not None else recovery_root.parent if recovery_root.exists() else None
@@ -1148,9 +1423,12 @@ async def _install_plugin(
     access_dst = _contracts_access_dir(plugin_id, scope) if plugin_type == "webui" and (src / "access").is_dir() else None
     expected = None
     if protection_plan is not None:
-        expected = next(item for item in protection_plan["items"] if (item["type"], item["id"]) == (plugin_type, plugin_id))
+        expected = _planned_item(protection_plan, plugin_type, plugin_id)
         if payload_hashes(plugin_type, dst, access_dst) != expected["_current"]:
             raise RuntimeError(f"Plugin files changed during update: {plugin_type}/{plugin_id}; retry the update")
+        if expected.get("version") and manifest.version != expected["version"]:
+            # A release moved after the plan (and its checks) was made: not recorded under the new one.
+            raise RuntimeError(f"Official package changed during update: {plugin_type}/{plugin_id}; retry the update")
 
     def verify_root(label: str, target: Path) -> None:
         if expected is None:
@@ -1168,13 +1446,16 @@ async def _install_plugin(
     recovery_root = (protection_plan or {}).get("_recoveryRoot") or _new_recovery_root()
     component_key = f"component:{plugin_id}"
     component_ref_installs: list[tuple[PluginType, str]] = []
+    component_ref_updates: list[tuple[PluginType, str, InstalledPluginRecord | None]] = []
     previous_record = local.get_record(plugin_type, plugin_id)
     package_backup: Path | None = None
     package_replaced = False
     access_replacement: tuple[Path, Path | None] | None = None
     try:
         if plugin_type == "component":
-            component_ref_installs = await _install_component_refs(manifest, scope=scope, progress=progress, protection_plan=protection_plan)
+            component_ref_installs = await _install_component_refs(
+                manifest, scope=scope, progress=progress, protection_plan=protection_plan, updated=component_ref_updates,
+            )
         if plugin_type == "webui":
             keep_pages = expected.get("keepPages") if expected is not None else None
             if keep_pages is None:
@@ -1237,7 +1518,8 @@ async def _install_plugin(
         if "package" not in retained_roots:
             _commit_replacement(package_backup)
         return record
-    except Exception:
+    except BaseException:
+        # Cancelled too (the operation interrupted): the files and records go back as they were.
         if access_replacement is not None:
             _rollback_replacement(
                 *access_replacement, recovery_root=recovery_root / plugin_type / plugin_id / "access",
@@ -1252,6 +1534,10 @@ async def _install_plugin(
             local.save_installed_record(previous_record)
         clear_catalog_caches()
         if plugin_type == "component":
+            try:
+                await _restore_updated_refs(component_ref_updates, protection_plan, recovery_root=recovery_root)
+            except Exception as restore_error:
+                log.error("hub.component_refs.restore_incomplete", {"component": plugin_id, "error": str(restore_error)})
             await _rollback_component_ref_installs(
                 component_ref_installs, component_key, recovery_root=recovery_root,
             )
@@ -1266,11 +1552,14 @@ async def _install_plugin(
 async def update_plugin(
     plugin_type: PluginType, plugin_id: str, *, scope: str = "global",
     confirmation_token: str | None = None, confirm_changes: bool = False,
+    progress: InstallProgressCallback | None = None,
+    before_files: PackageCheck | None = None,
 ) -> InstalledPluginRecord:
     previous_record = local.get_record(plugin_type, plugin_id)
     installed_by = previous_record.installedBy if previous_record and previous_record.scope == scope else None
     return await install_plugin(plugin_type, plugin_id, scope=scope, installed_by=installed_by,
-                                confirmation_token=confirmation_token, confirm_changes=confirm_changes)
+                                confirmation_token=confirmation_token, confirm_changes=confirm_changes,
+                                progress=progress, before_files=before_files)
 
 
 def _collect_storage_keys(install_path: Path) -> list[str]:

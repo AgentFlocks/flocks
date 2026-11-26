@@ -62,6 +62,16 @@ export function isOpenSceneWorkspace(workspace: WebUIContractWorkspaceListItem):
   return workspace.placement === 'sceneWorkspace' && workspace.enabled && !workspace.locked;
 }
 
+/**
+ * Open scene workspaces that keep a top-level tab: those installed before the
+ * workbench's SOC menu (scenes installed since are listed there only).
+ */
+export function hasTopLevelTab(workspace: WebUIContractWorkspaceListItem): boolean {
+  return isOpenSceneWorkspace(workspace) && workspace.navPlacement !== 'soc';
+}
+
+export const SOC_OVERVIEW_PATH = '/soc';
+
 export type NavRoute =
   | { kind: 'workspace'; workspace: NavWorkspaceId }
   | { kind: 'settings' }
@@ -91,8 +101,11 @@ export function resolveNavRoute(
   const workspaceId = workspaceIdFromPath(pathname);
   if (workspaceId) {
     const workspace = workspaces?.find((item) => item.id === workspaceId);
-    // Workbench-placed workspaces render their pages under the Agent menu.
-    if (workspace?.placement === 'aiWorkbench') return { kind: 'workspace', workspace: AGENT_WORKSPACE };
+    // Workbench-placed workspaces render their pages under the Agent menu, and
+    // so do scenes listed in its SOC menu (installed with no top-level tab).
+    if (workspace?.placement === 'aiWorkbench' || workspace?.navPlacement === 'soc') {
+      return { kind: 'workspace', workspace: AGENT_WORKSPACE };
+    }
     return { kind: 'workspace', workspace: sceneNavWorkspace(workspaceId) };
   }
   // Custom pages outside any workspace sit in the Agent menu.

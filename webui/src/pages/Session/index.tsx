@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams, useParams } from 'react-router-dom';
+import SceneUseDock from '@/features/scene/SceneUseDock';
+import { sceneUseState } from '@/pages/SceneSuites/useScene';
 import SessionComposerMenu, { SessionComposerMenuHeader, SessionModeOption } from './SessionComposerMenu';
 import { sessionPath } from '@/utils/sessionUrl';
 import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
@@ -733,6 +735,11 @@ export default function SessionPage() {
     ?? (selectedSessionFallback?.id === selectedSessionId ? selectedSessionFallback : null);
   const activeSessionError = sessionLoadError?.sessionId === selectedSessionId ? sessionLoadError : null;
   const activeChatSessionId = selectedSession && !activeSessionError ? selectedSessionId : null;
+  // A session 立即使用 opened for a scene without a WebUI offers 开始使用场景 until its first message.
+  const sceneUse = sceneUseState(location.state, activeChatSessionId);
+  const clearSceneUse = useCallback(() => {
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+  }, [location.pathname, location.search, navigate]);
   const resolvingSelectedSession = legacyNavigationPending || Boolean(selectedSessionId && !selectedSession && !activeSessionError);
   const pinnedModelKey = selectedSession?.model_pinned && selectedSession.provider && selectedSession.model
     ? makeModelKey(selectedSession.provider, selectedSession.model)
@@ -1909,6 +1916,9 @@ export default function SessionPage() {
               }}
             />
           )}
+          conversationBottomSlot={sceneUse ? ({ sending, setInput }) => (
+            <SceneUseDock name={sceneUse.name} sending={sending} setInput={setInput} onSent={clearSceneUse} />
+          ) : undefined}
           onComposerAddMenuOpenChange={(open) => {
             setShowAgentOptions(false);
             setShowWorkflowOptions(false);

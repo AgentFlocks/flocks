@@ -114,6 +114,17 @@ def pages(tmp_path, monkeypatch):
         "sections": [{"id": "main", "label": "main", "pageIds": [PAGE], "defaultPageId": PAGE}],
     }), encoding="utf-8")
     monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", lambda: {WORKSPACE: SUITE})
+    # The scene manager serves a suite's workspace once the suite is installed in full (its own
+    # tests: tests/hub/test_scene_manager.py); here the acme suite counts as installed, so only
+    # the policy decides.
+    from types import SimpleNamespace
+
+    from flocks.hub.scenes import service as scene_service
+
+    async def installed_suites():
+        return [SimpleNamespace(id=SUITE, installed=True, state="installed", workspaceId=None)]
+
+    monkeypatch.setattr(scene_service, "_all_suites", installed_suites)
     yield store
     webui_routes.reset_route_dependencies()
 
