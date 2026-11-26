@@ -502,7 +502,8 @@ class StreamProcessor:
             del self.reasoning_parts[event.id]
             if reasoning_call_attempt:
                 raise TextToolCallError(
-                    "模型返回的工具调用格式不正确，调用未执行，本轮任务未完成。"
+                    # flocks_autotest's DSML regression matches "reasoning" here.
+                    "模型返回的工具调用出现在思考过程（reasoning）中，调用未执行，本轮任务未完成。"
                     "请重试；仍失败请更换模型。",
                     kind="reasoning",
                 )
