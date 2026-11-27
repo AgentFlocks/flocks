@@ -287,6 +287,12 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "segmentScale": "各活动段独立刻度",
+    "omitted": "已折叠无事件时长",
+    "idleGap": "省略间隔",
+    "activitySegment": "活动段",
+    "modelLane": "模型",
+
     "chat": "会话",
     "view": "会话视图",
     "title": "会话轨迹",

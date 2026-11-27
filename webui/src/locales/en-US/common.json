@@ -287,6 +287,12 @@
     "handlers": "handlers"
   },
   "trajectory": {
+    "segmentScale": "Independent scale per activity segment",
+    "omitted": "Idle time omitted",
+    "idleGap": "Idle gap",
+    "activitySegment": "Activity",
+    "modelLane": "Model",
+
     "chat": "Chat",
     "view": "Session view",
     "title": "Session trajectory",

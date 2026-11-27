@@ -1,3 +1,8 @@
+import {
+  trajectorySegments,
+  clockLabel,
+  elapsedLabel,
+} from "./trajectoryTimeline";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
@@ -30,7 +35,11 @@ const colors: Record<string, string> = {
   tool: "bg-emerald-500",
 };
 
-export default function SessionTrajectory({ sessionId }: { sessionId: string }) {
+export default function SessionTrajectory({
+  sessionId,
+}: {
+  sessionId: string;
+}) {
   const { t } = useTranslation("common");
   const tr = (key: string) => t(`trajectory.${key}`);
   const scroller = useRef<HTMLDivElement>(null);
@@ -117,10 +126,11 @@ export default function SessionTrajectory({ sessionId }: { sessionId: string }) 
     overscan: 8,
     getItemKey: (index) => rows[index].key,
   });
-  const timed = filtered.filter((r) => r.start != null);
-  const start = Math.min(...timed.map((r) => r.start!));
-  const end = Math.max(...timed.map((r) => r.end ?? r.start!));
-  const span = Math.max(1, end - start);
+  const segments = useMemo(() => trajectorySegments(filtered), [filtered]);
+  const omittedMs = segments.reduce(
+    (sum, segment) => sum + segment.gapBeforeMs,
+    0,
+  );
   const tokens = records.reduce(
     (sum, r) =>
       sum +
@@ -264,29 +274,123 @@ export default function SessionTrajectory({ sessionId }: { sessionId: string }) 
             {error}
           </div>
         )}
-        {timed.length > 0 && (
+        {segments.length > 0 && (
           <div className="mx-5 mb-3 rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
-            <div className="mb-2 flex justify-between text-[11px] text-zinc-500">
-              <span>
-                {tr("overview")} · {new Date(start).toLocaleTimeString()}
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+              <span className="font-medium">
+                {tr("overview")} ·{" "}
+                {new Date(segments[0].start).toLocaleDateString()}
               </span>
-              <span>{duration(end - start)}</span>
+              <span>
+                {tr("segmentScale")}
+                {omittedMs > 0 &&
+                  ` · ${tr("omitted")} ${elapsedLabel(omittedMs)}`}
+              </span>
             </div>
-            <div className="relative h-14" aria-label={tr("overview")}>
-              {timed.map((r) => (
-                <button
-                  key={r.id}
-                  aria-label={`${r.title} ${duration(r.durationMs)}`}
-                  title={`${r.title} · ${new Date(r.start!).toLocaleTimeString()} · ${duration(r.durationMs)}`}
-                  onClick={() => select(r)}
-                  className={`absolute h-3 min-w-1 rounded-sm ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === r.id ? "ring-2 ring-zinc-900 dark:ring-white" : "opacity-75 hover:opacity-100"}`}
-                  style={{
-                    left: `${Math.min(99.5, ((r.start! - start) / span) * 100)}%`,
-                    width: `${Math.min(100 - ((r.start! - start) / span) * 100, Math.max(0.4, ((r.durationMs ?? 0) / span) * 100))}%`,
-                    top: r.kind === "tool" ? 38 : r.kind === "user" ? 0 : 19,
-                  }}
-                />
-              ))}
+            <div
+              className="flex overflow-x-auto pb-1"
+              aria-label={tr("overview")}
+            >
+              {segments.map((segment, index) => {
+                const span = Math.max(1, segment.end - segment.start);
+                return (
+                  <div
+                    key={segment.start}
+                    className="flex flex-1"
+                    style={{ minWidth: segment.gapBeforeMs > 0 ? 380 : 280 }}
+                  >
+                    {segment.gapBeforeMs > 0 && (
+                      <div
+                        className="mx-2 flex w-20 shrink-0 flex-col items-center justify-center gap-1 border-x border-dashed border-zinc-300 px-1 text-center text-[10px] text-zinc-500 dark:border-zinc-700"
+                        title={`${new Date(segments[index - 1].end).toLocaleString()} → ${new Date(segment.start).toLocaleString()}`}
+                      >
+                        <span className="text-base" aria-hidden="true">
+                          //
+                        </span>
+                        <span>{tr("idleGap")}</span>
+                        <span>{elapsedLabel(segment.gapBeforeMs)}</span>
+                      </div>
+                    )}
+                    <div className="min-w-[280px] flex-1 px-1">
+                      <div className="mb-2 flex justify-between text-[10px] text-zinc-500">
+                        <span>
+                          {tr("activitySegment")} {index + 1}
+                        </span>
+                        <span>{elapsedLabel(segment.end - segment.start)}</span>
+                      </div>
+                      <div className="flex gap-2">
+                        <div className="flex w-10 shrink-0 flex-col gap-[5px] text-[10px] leading-[14px] text-zinc-500">
+                          <span>{tr("kinds.user")}</span>
+                          <span>{tr("modelLane")}</span>
+                          <span>{tr("kinds.tool")}</span>
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="relative h-14">
+                            {[0, 0.5, 1].map((fraction) => (
+                              <div
+                                key={fraction}
+                                className="pointer-events-none absolute inset-y-0 border-l border-dashed border-zinc-200 dark:border-zinc-800"
+                                style={{ left: `${fraction * 100}%` }}
+                              />
+                            ))}
+                            {segment.records.map((r) => {
+                              const left = Math.max(
+                                0,
+                                Math.min(
+                                  99.5,
+                                  ((r.start! - segment.start) / span) * 100,
+                                ),
+                              );
+                              const length =
+                                r.end == null
+                                  ? 0
+                                  : Math.max(0, r.end - r.start!);
+                              return (
+                                <button
+                                  key={r.id}
+                                  aria-label={`${r.title} ${duration(r.durationMs)}`}
+                                  title={`${r.title} · ${new Date(r.start!).toLocaleString()}${r.end != null ? ` → ${clockLabel(r.end)}` : ""} · ${duration(r.durationMs)}`}
+                                  onClick={() => select(r)}
+                                  className={`absolute h-3 min-w-1 rounded-sm ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === r.id ? "ring-2 ring-zinc-900 dark:ring-white" : "opacity-75 hover:opacity-100"}`}
+                                  style={{
+                                    left: `${left}%`,
+                                    width: `${Math.min(100 - left, Math.max(0.4, (length / span) * 100))}%`,
+                                    top:
+                                      r.kind === "tool"
+                                        ? 38
+                                        : r.kind === "user"
+                                          ? 0
+                                          : 19,
+                                  }}
+                                />
+                              );
+                            })}
+                          </div>
+                          <div className="mt-1 flex justify-between gap-2 text-[10px] tabular-nums text-zinc-500">
+                            <span
+                              title={new Date(segment.start).toLocaleString()}
+                            >
+                              {clockLabel(segment.start)}
+                            </span>
+                            {segment.end - segment.start >= 2000 && (
+                              <span>
+                                {clockLabel(segment.start + span / 2)}
+                              </span>
+                            )}
+                            {segment.end > segment.start && (
+                              <span
+                                title={new Date(segment.end).toLocaleString()}
+                              >
+                                {clockLabel(segment.end)}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
