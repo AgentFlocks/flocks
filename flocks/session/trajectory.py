@@ -93,9 +93,26 @@ async def read_trajectory(session_id: str, *, before: str | None = None, limit: 
         before=before,
         include_archived=True,
     )
+    # Number against the complete message index, not the current page/filter.
+    # Loading metadata only avoids materialising older message parts.
+    history = sorted(
+        await Message.list(session_id, include_archived=True),
+        key=lambda info: (int((info.time or {}).get("created") or 0), info.id),
+    )
+    turn_numbers: dict[str, int] = {}
+    current_turn = None
+    for info in history:
+        if info.role == "user":
+            current_turn = info.id
+        turn_id = getattr(info, "parentID", None) or current_turn or info.id
+        if turn_id not in turn_numbers:
+            turn_numbers[turn_id] = len(turn_numbers) + 1
+    records = project_records(messages)
+    for record in records:
+        record["turnNumber"] = turn_numbers.get(record["turnID"])
     return {
         "sessionID": session_id,
-        "records": project_records(messages),
+        "records": records,
         "hasOlder": older,
         "before": cursor,
         "hasNewer": newer,

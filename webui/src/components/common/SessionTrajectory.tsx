@@ -521,7 +521,7 @@ export default function SessionTrajectory({
                           ) : (
                             <ChevronDown size={14} />
                           )}
-                          {tr("turn")} · {row.turn.slice(-8)}{" "}
+                          {tr("turn")} {records.find(record => record.turnID === row.turn)?.turnNumber ?? "—"} · {row.turn.slice(-8)}{" "}
                           <span className="text-zinc-500">
                             ({row.count} {tr("records")})
                           </span>

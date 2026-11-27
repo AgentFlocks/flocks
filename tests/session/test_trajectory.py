@@ -83,10 +83,15 @@ async def test_page_includes_compacted_history_and_preserves_cursor(monkeypatch)
 
     load = AsyncMock(return_value=([message()], True, "msg_a", False, None))
     monkeypatch.setattr(Message, "list_page_with_parts", load)
+    monkeypatch.setattr(Message, "list", AsyncMock(return_value=[
+        message(id="msg_previous", parentID="user_previous", time={"created": 10}).info,
+        message().info,
+    ]))
     result = await read_trajectory("ses_test", before="msg_b", limit=20)
     load.assert_awaited_once_with("ses_test", limit=20, before="msg_b", include_archived=True)
     assert result["before"] == "msg_a"
     assert result["hasOlder"] is True
+    assert all(record["turnNumber"] == 2 for record in result["records"])
 
 
 @pytest.mark.asyncio

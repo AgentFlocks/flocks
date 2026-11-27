@@ -5,6 +5,7 @@ export interface TrajectoryRecord {
   sessionID: string;
   messageID: string;
   turnID: string;
+  turnNumber?: number | null;
   kind: string;
   title: string;
   text: string;
