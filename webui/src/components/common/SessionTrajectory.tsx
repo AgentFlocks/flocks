@@ -1,3 +1,4 @@
+import { projectCalls, type CallRecord } from "./trajectoryCalls";
 import {
   trajectorySegments,
   clockLabel,
@@ -31,6 +32,8 @@ const duration = (value: number | null) =>
 const colors: Record<string, string> = {
   user: "bg-blue-500",
   assistant: "bg-violet-500",
+  "model-call": "bg-violet-500",
+  reply: "bg-violet-500",
   reasoning: "bg-amber-500",
   tool: "bg-emerald-500",
 };
@@ -85,19 +88,23 @@ export default function SessionTrajectory({
     };
   }, [sessionId, before, refresh, live]);
 
-  const records = page?.records ?? [];
+  const [collapsedCalls, setCollapsedCalls] = useState<Set<string>>(new Set());
+  const records = useMemo(() => projectCalls(page?.records ?? []), [page]);
   const selected = records.find((record) => record.id === selectedID);
   const filtered = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
-    return (page?.records ?? []).filter(
+    const matched = records.filter(
       (r) =>
         (kind === "all" || r.kind === kind) &&
         (!failedOnly || r.status === "error") &&
         (!term || json(r).toLocaleLowerCase().includes(term)),
     );
-  }, [page, query, kind, failedOnly]);
+    const included = new Set(matched.map((r) => r.id));
+    for (const r of matched) if (r.parentCallID) included.add(r.parentCallID);
+    return records.filter((r) => included.has(r.id));
+  }, [records, query, kind, failedOnly]);
   const groups = useMemo(() => {
-    const grouped = new Map<string, TrajectoryRecord[]>();
+    const grouped = new Map<string, CallRecord[]>();
     filtered.forEach((r) =>
       grouped.set(r.turnID, [...(grouped.get(r.turnID) ?? []), r]),
     );
@@ -107,17 +114,26 @@ export default function SessionTrajectory({
     {
       key: `turn:${id}`,
       turn: id,
-      record: null as TrajectoryRecord | null,
+      record: null as CallRecord | null,
       count: items.length,
     },
     ...(!query && collapsed.has(id)
       ? []
-      : items.map((record) => ({
-          key: record.id,
-          turn: id,
-          record,
-          count: 0,
-        }))),
+      : items
+          .filter(
+            (record) =>
+              query ||
+              kind !== "all" ||
+              failedOnly ||
+              !record.parentCallID ||
+              !collapsedCalls.has(record.parentCallID),
+          )
+          .map((record) => ({
+            key: record.id,
+            turn: id,
+            record,
+            count: 0,
+          }))),
   ]);
   const virtualizer = useVirtualizer({
     count: rows.length,
@@ -126,7 +142,19 @@ export default function SessionTrajectory({
     overscan: 8,
     getItemKey: (index) => rows[index].key,
   });
-  const segments = useMemo(() => trajectorySegments(filtered), [filtered]);
+  const segments = useMemo(() => {
+    const included = new Set(filtered.map((r) => r.id));
+    const timedMessages = new Set((page?.records ?? []).filter(r => r.kind === "step-start").map(r => r.messageID));
+    return trajectorySegments(
+      (page?.records ?? []).filter((r) =>
+        r.kind === "step-start"
+          ? included.has(r.messageID)
+          : (r.kind !== "assistant" || !timedMessages.has(r.messageID)) &&
+            r.kind !== "step-finish" &&
+            included.has(r.id),
+      ),
+    );
+  }, [page, filtered]);
   const omittedMs = segments.reduce(
     (sum, segment) => sum + segment.gapBeforeMs,
     0,
@@ -141,7 +169,15 @@ export default function SessionTrajectory({
   );
   const select = (r: TrajectoryRecord) => {
     setLive(false);
-    setSelectedID(r.id);
+    const target = r.kind === "step-start" ? r.messageID : r.id;
+    setSelectedID(target);
+    const parent = records.find((item) => item.id === target)?.parentCallID;
+    if (parent)
+      setCollapsedCalls((old) => {
+        const next = new Set(old);
+        next.delete(parent);
+        return next;
+      });
     setCollapsed((old) => {
       const next = new Set(old);
       next.delete(r.turnID);
@@ -157,12 +193,13 @@ export default function SessionTrajectory({
     if (!selectedID) return;
     const index = rows.findIndex((row) => row.record?.id === selectedID);
     if (index >= 0) virtualizer.scrollToIndex(index, { align: "auto" });
-  }, [selectedID, collapsed]);
+  }, [selectedID, collapsed, collapsedCalls]);
   const navigate = (cursor?: string) => {
     setLoading(true);
     setPage(null);
     setSelectedID(undefined);
     setCollapsed(new Set());
+    setCollapsedCalls(new Set());
     setBefore(cursor);
     setRefresh((n) => n + 1);
     scroller.current?.scrollTo({ top: 0 });
@@ -351,7 +388,7 @@ export default function SessionTrajectory({
                                   aria-label={`${r.title} ${duration(r.durationMs)}`}
                                   title={`${r.title} · ${new Date(r.start!).toLocaleString()}${r.end != null ? ` → ${clockLabel(r.end)}` : ""} · ${duration(r.durationMs)}`}
                                   onClick={() => select(r)}
-                                  className={`absolute h-3 min-w-1 rounded-sm ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === r.id ? "ring-2 ring-zinc-900 dark:ring-white" : "opacity-75 hover:opacity-100"}`}
+                                  className={`absolute h-3 min-w-1 rounded-sm ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === (r.kind === "step-start" ? r.messageID : r.id) ? "ring-2 ring-zinc-900 dark:ring-white" : "opacity-75 hover:opacity-100"}`}
                                   style={{
                                     left: `${left}%`,
                                     width: `${Math.min(100 - left, Math.max(0.4, (length / span) * 100))}%`,
@@ -475,41 +512,78 @@ export default function SessionTrajectory({
                             <ChevronDown size={14} />
                           )}
                           {tr("turn")} · {row.turn.slice(-8)}{" "}
-                          <span className="text-zinc-500">({row.count})</span>
+                          <span className="text-zinc-500">
+                            ({row.count} {tr("records")})
+                          </span>
                         </button>
                       ) : (
-                        <button
-                          onClick={() => select(r)}
-                          aria-pressed={selectedID === r.id}
-                          className={`flex w-full items-start gap-3 border-b border-zinc-100 px-4 py-3 text-left hover:bg-violet-50 dark:border-zinc-800 dark:hover:bg-zinc-900 ${selectedID === r.id ? "bg-violet-50 dark:bg-zinc-900" : ""}`}
+                        <div
+                          className={`flex items-stretch ${r.parentCallID ? "ml-7 border-l border-zinc-200 dark:border-zinc-700" : ""}`}
                         >
-                          <span
-                            className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")}`}
-                          />
-                          <span className="min-w-0 flex-1">
-                            <span className="flex flex-wrap gap-2 text-xs font-semibold">
-                              {t(`trajectory.kinds.${r.title}`, {
-                                defaultValue: r.title,
-                              })}
-                              <span className="font-normal text-zinc-500">
-                                {t(`trajectory.status.${r.status}`, {
-                                  defaultValue: r.status,
+                          {r.kind === "model-call" && (
+                            <button
+                              type="button"
+                              aria-label={tr("toggleCall")}
+                              aria-expanded={!collapsedCalls.has(r.id)}
+                              className="px-2 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                              onClick={() =>
+                                setCollapsedCalls((old) => {
+                                  const next = new Set(old);
+                                  next.has(r.id)
+                                    ? next.delete(r.id)
+                                    : next.add(r.id);
+                                  return next;
+                                })
+                              }
+                            >
+                              {collapsedCalls.has(r.id) ? (
+                                <ChevronRight size={14} />
+                              ) : (
+                                <ChevronDown size={14} />
+                              )}
+                            </button>
+                          )}
+                          <button
+                            onClick={() => select(r)}
+                            aria-pressed={selectedID === r.id}
+                            className={`flex min-w-0 w-full items-start gap-3 border-b border-zinc-100 px-4 py-3 text-left hover:bg-violet-50 dark:border-zinc-800 dark:hover:bg-zinc-900 ${selectedID === r.id ? "bg-violet-50 dark:bg-zinc-900" : ""}`}
+                          >
+                            <span
+                              className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")}`}
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="flex flex-wrap gap-2 text-xs font-semibold">
+                                {t(`trajectory.kinds.${r.title}`, {
+                                  defaultValue: r.title,
                                 })}
-                                {r.archived ? ` · ${tr("archived")}` : ""}
+                                <span className="font-normal text-zinc-500">
+                                  {t(`trajectory.status.${r.status}`, {
+                                    defaultValue: r.status,
+                                  })}
+                                  {r.archived ? ` · ${tr("archived")}` : ""}
+                                </span>
+                              </span>
+                              <span className="mt-1 block truncate text-xs text-zinc-500">
+                                {r.kind === "model-call"
+                                  ? `${r.model || tr("unknownModel")} · ${r.childCount} ${tr("records")}${r.tokens ? ` · ${r.tokens.input + r.tokens.output + r.tokens.reasoning} tokens` : ""}`
+                                  : r.text ||
+                                    json(
+                                      r.error ??
+                                        r.output ??
+                                        r.input ??
+                                        undefined,
+                                    )}
                               </span>
                             </span>
-                            <span className="mt-1 block truncate text-xs text-zinc-500">
-                              {r.text || (r.kind === "step-start" ? tr("modelActivityHint") : json(r.error ?? r.output ?? r.input ?? undefined))}
+                            <span className="shrink-0 text-right text-[11px] text-zinc-500">
+                              {duration(r.durationMs)}
+                              <br />
+                              {r.start == null
+                                ? "—"
+                                : new Date(r.start).toLocaleTimeString()}
                             </span>
-                          </span>
-                          <span className="shrink-0 text-right text-[11px] text-zinc-500">
-                            {duration(r.durationMs)}
-                            <br />
-                            {r.start == null
-                              ? "—"
-                              : new Date(r.start).toLocaleTimeString()}
-                          </span>
-                        </button>
+                          </button>
+                        </div>
                       )}
                     </div>
                   );
@@ -526,7 +600,9 @@ export default function SessionTrajectory({
               <>
                 <div className="mb-3 flex items-center gap-2">
                   <h3 className="min-w-0 flex-1 truncate text-sm font-semibold">
-                    {selected.title}
+                    {t(`trajectory.kinds.${selected.title}`, {
+                      defaultValue: selected.title,
+                    })}
                   </h3>
                   {(["summary", "raw"] as const).map((value) => (
                     <button
@@ -545,8 +621,20 @@ export default function SessionTrajectory({
                 ) : (
                   <>
                     <dl className="mb-4 grid grid-cols-2 gap-2 text-xs">
-                      <dt className="text-zinc-500">{tr("duration")}</dt>
+                      <dt className="text-zinc-500">
+                        {tr(
+                          selected.kind === "model-call"
+                            ? "modelDuration"
+                            : "duration",
+                        )}
+                      </dt>
                       <dd>{duration(selected.durationMs)}</dd>
+                      {selected.model && (
+                        <>
+                          <dt>{tr("modelLane")}</dt>
+                          <dd>{selected.model}</dd>
+                        </>
+                      )}
                       <dt className="text-zinc-500">{tr("start")}</dt>
                       <dd>
                         {selected.start == null

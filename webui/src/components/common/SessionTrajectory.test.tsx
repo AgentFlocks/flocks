@@ -95,3 +95,21 @@ it("shows request failures and retries without hiding the error", async () => {
   await screen.findByText("test_tool");
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
+
+it('folds model-call children and searches their content without showing timing rows', async () => {
+  const base = page.records[0];
+  vi.mocked(getTrajectory).mockResolvedValueOnce({ ...page, records: [
+    { ...base, id: 'msg_1', kind: 'assistant', title: 'assistant', status: 'completed', error: undefined, input: undefined, text: '', raw: { info: { modelID: 'test-model' } } },
+    { ...base, id: 'marker', kind: 'step-start', title: 'step-start', error: undefined, input: undefined },
+    { ...base, id: 'thought', kind: 'reasoning', title: 'reasoning', error: undefined, input: undefined, text: 'unique thought content' },
+  ] });
+  render(<SessionTrajectory sessionId="ses_1" />);
+  await screen.findByText('unique thought content');
+  expect(screen.queryByText('step-start')).not.toBeInTheDocument();
+  expect(screen.queryByText('assistant')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText('trajectory.toggleCall'));
+  expect(screen.queryByText('unique thought content')).not.toBeInTheDocument();
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'unique thought' } });
+  expect(screen.getByText('unique thought content')).toBeInTheDocument();
+  expect(screen.getByText('model-call', { selector: 'span' })).toBeInTheDocument();
+});

@@ -287,6 +287,10 @@
     "handlers": "handlers"
   },
   "trajectory": {
+    "toggleCall": "Expand or collapse model call",
+    "unknownModel": "Model not recorded",
+    "modelDuration": "Model activity duration",
+
     "modelActivityHint": "Timing record for model stream activity; no separate text.",
     "segmentScale": "Independent scale per activity segment",
     "omitted": "Idle time omitted",
@@ -327,6 +331,8 @@
     "output": "Output",
     "error": "Error",
     "kinds": {
+      "model-call": "Model call",
+      "reply": "Reply",
       "user": "User",
       "assistant": "Assistant",
       "reasoning": "Reasoning",

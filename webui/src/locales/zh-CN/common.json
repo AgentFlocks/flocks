@@ -287,6 +287,10 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "toggleCall": "展开或折叠模型调用",
+    "unknownModel": "模型未记录",
+    "modelDuration": "模型活动耗时",
+
     "modelActivityHint": "模型流式处理的计时记录，无独立正文。",
     "segmentScale": "各活动段独立刻度",
     "omitted": "已折叠无事件时长",
@@ -327,6 +331,8 @@
     "output": "输出",
     "error": "错误",
     "kinds": {
+      "model-call": "模型调用",
+      "reply": "回复",
       "user": "用户",
       "assistant": "助手",
       "reasoning": "思考",
