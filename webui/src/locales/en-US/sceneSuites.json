@@ -1,7 +1,7 @@
 {
   "title": "Scene management",
   "subtitle": "Manage and configure scene suites",
-  "pinHint": "Use the pin on a card, or the + at the end of the top bar, to put scenes in the top bar",
+  "pinHint": "Use the + at the end of the top bar to put scenes in the top bar",
   "searchPlaceholder": "Search scenes...",
   "source": {
     "all": "All",
@@ -93,10 +93,7 @@
     "installFirst": "Install it first",
     "busy": "An operation is running",
     "needsMaintainer": "This account cannot maintain scenes",
-    "update": "Update now",
-    "pin": "Pin to the top bar",
-    "unpin": "Unpin",
-    "pinNeedsReady": "Configure and enable it before pinning"
+    "update": "Update now"
   },
   "table": {
     "type": "Type",
@@ -152,10 +149,7 @@
     "disabled": "{{name}} disabled",
     "actionFailed": "Action failed",
     "groupFailed": "Group change failed",
-    "useFailed": "Could not open the scene",
-    "pinned": "{{name}} pinned: open it from the top bar",
-    "unpinned": "{{name}} unpinned",
-    "pinFailed": "The pin was not saved"
+    "useFailed": "Could not open the scene"
   },
   "drawer": {
     "detail": "Details",

@@ -1,7 +1,7 @@
 {
   "title": "场景管理",
   "subtitle": "管理和配置场景套件",
-  "pinHint": "点卡片上的图钉，或顶部导航末尾的「+」，把常用场景放到顶部",
+  "pinHint": "点顶部导航末尾的「+」，把常用场景放到顶部",
   "searchPlaceholder": "搜索场景...",
   "source": {
     "all": "全部",
@@ -93,10 +93,7 @@
     "installFirst": "安装后可启用",
     "busy": "操作进行中",
     "needsMaintainer": "当前账号没有场景维护权限",
-    "update": "立即更新",
-    "pin": "置顶到顶部导航",
-    "unpin": "取消置顶",
-    "pinNeedsReady": "配置完成并启用后才能置顶"
+    "update": "立即更新"
   },
   "table": {
     "type": "类型",
@@ -152,10 +149,7 @@
     "disabled": "已停用 {{name}}",
     "actionFailed": "操作失败",
     "groupFailed": "分组操作失败",
-    "useFailed": "无法打开场景",
-    "pinned": "已置顶「{{name}}」，可从顶部导航直接进入",
-    "unpinned": "已取消置顶「{{name}}」",
-    "pinFailed": "置顶设置没有保存"
+    "useFailed": "无法打开场景"
   },
   "drawer": {
     "detail": "详情",
