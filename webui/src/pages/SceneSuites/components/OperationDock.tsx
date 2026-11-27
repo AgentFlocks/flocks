@@ -1,4 +1,5 @@
 import { AlertTriangle, CheckCircle2, Circle, Download, Loader2, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
+import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { HubInstallProgressEvent, HubInstallProgressItem } from '@/api/hub';
 import { isRemoval, runningKey, type OperationKind } from '../model';
@@ -142,12 +143,26 @@ function StepIcon({ status }: { status: StepStatus | HubInstallProgressItem['sta
 
 const KIND_ICON = { install: Download, update: RefreshCw, uninstall: Trash2, uninstallDelete: Trash2, delete: Trash2 } as const;
 
+/** How long the card of a finished operation stays before it closes by itself. */
+export const AUTO_CLOSE_MS = 3000;
+
 function OperationCard({ progress, onClose, onRetry }: {
   progress: OperationProgress;
   onClose: () => void;
   onRetry?: () => void;
 }) {
   const { t } = useTranslation('sceneSuites');
+  // A finished operation asks nothing of the user: its card closes by itself after a moment. One
+  // that failed or was interrupted stays until closed (its reason is to be read, it may be retried).
+  // Not held open by the pointer: the window comes up over the bottom-right cards, often right
+  // under the pointer that just pressed 安装 there, and would then never close by itself.
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    if (progress.status !== 'success') return undefined;
+    const timer = window.setTimeout(() => close.current(), AUTO_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [progress.status]);
   const KindIcon = KIND_ICON[progress.kind];
   const done = progress.steps.filter((step) => step.status === 'success').length;
   const total = progress.steps.length;
@@ -258,6 +273,7 @@ function OperationCard({ progress, onClose, onRetry }: {
 /**
  * The bottom-right window of install, update and uninstall progress. Closing
  * it hides the card only: the operation keeps running, and 查看进度 shows it again.
+ * The card of an operation that succeeded closes by itself (see ``AUTO_CLOSE_MS``).
  */
 export default function OperationDock({ operations, onHide, onRetry }: {
   operations: OperationProgress[];
