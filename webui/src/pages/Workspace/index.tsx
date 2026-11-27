@@ -15,7 +15,7 @@ import {
   workspaceAPI, WorkspaceNode, WorkspaceProject, formatBytes, formatDate, fileIcon,
 } from '@/api/workspace';
 import { FilePreviewRenderer, PreviewModal, type PreviewFileAccess } from '@/components/common/FilePreview';
-import { WorkspaceFileSplit, FileListTable, FileListRow, FileListActions, PreviewPanelHeader, fileActionClass, previewActionClass } from '@/components/common/WorkspaceFileView';
+import { WorkspaceFileSplit, FileListTable, FileListRow, FileListRows, FileListActions, PreviewPanelHeader, FILE_LIST_WINDOW_FROM, fileActionClass, previewActionClass } from '@/components/common/WorkspaceFileView';
 import { extractErrorMessage } from '@/utils/error';
 
 // ─── Types ────────────────────────────────────────────────────────────────
@@ -27,6 +27,8 @@ const WORKSPACE_PREVIEW_FILE_ACCESS: PreviewFileAccess = {
   previewUrl: (path) => workspaceAPI.previewUrl(path),
   downloadUrl: (path) => workspaceAPI.downloadUrl(path),
 };
+
+const workspaceNodePath = (node: WorkspaceNode) => node.path;
 
 const MEMORY_PREVIEW_FILE_ACCESS: PreviewFileAccess = {
   previewUrl: (path) => workspaceAPI.memoryPreviewUrl(path),
@@ -209,6 +211,7 @@ function FilesTab() {
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [listScroll, setListScroll] = useState<HTMLDivElement | null>(null);
   const latestDirRequestIdRef = useRef(0);
   const didInitRef = useRef(false);
 
@@ -408,6 +411,15 @@ function FilesTab() {
   const renderList = (fileListWidth: number) => {
     const showSizeColumn = fileListWidth >= 560;
     const showModifiedColumn = fileListWidth >= 760;
+    // A directory this large renders only the rows around the viewport (FileListRows),
+    // so its columns get fixed widths that hold the longest size and date; sized by
+    // their content they would shift as rows come and go while it scrolls.
+    const windowed = sortedItems.length >= FILE_LIST_WINDOW_FROM;
+    const columnWidth = windowed
+      ? { icon: 'w-[50px]', size: 'w-28', modified: 'w-44', actions: 'w-24' }
+      : { icon: 'w-8', size: 'w-24', modified: 'w-36', actions: 'w-20' };
+    // A fixed column does not grow: text drawn larger than expected (a minimum font size) ends in an ellipsis.
+    const fixedCell = windowed ? ' overflow-hidden text-ellipsis' : '';
     return (
       <>
         {/* Toolbar */}
@@ -485,6 +497,7 @@ function FilesTab() {
         )}
 
         <div
+          ref={setListScroll}
           className={`min-h-0 flex-1 overflow-y-auto relative ${dragOver ? 'ring-2 ring-sky-400 ring-inset bg-sky-50/80' : ''}`}
           onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
           onDragLeave={() => setDragOver(false)}
@@ -507,25 +520,27 @@ function FilesTab() {
               <p className="text-sm">{t('files.emptyDir')}</p>
             </div>
           ) : (
-            <FileListTable header={<>
-                  <th className="w-8 px-4 py-2 text-left text-xs font-medium text-gray-500 dark:text-zinc-500"></th>
+            <FileListTable className={windowed ? 'table-fixed' : ''} aria-rowcount={windowed ? sortedItems.length + 1 : undefined} header={<>
+                  <th className={`${columnWidth.icon} px-4 py-2 text-left text-xs font-medium text-gray-500 dark:text-zinc-500`}></th>
                   <th className="px-2 py-2 text-left text-xs font-medium text-gray-500 dark:text-zinc-500" aria-sort={sort.field === 'name' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
                     <SortHeaderButton label={t('files.columns.name')} field="name" sort={sort} onClick={handleSort} />
                   </th>
                   {showSizeColumn && (
-                    <th className="w-24 px-4 py-2 text-right text-xs font-medium text-gray-500 dark:text-zinc-500" aria-sort={sort.field === 'size' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                    <th className={`${columnWidth.size} px-4 py-2 text-right text-xs font-medium text-gray-500 dark:text-zinc-500`} aria-sort={sort.field === 'size' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
                       <SortHeaderButton label={t('files.columns.size')} field="size" sort={sort} onClick={handleSort} align="right" />
                     </th>
                   )}
                   {showModifiedColumn && (
-                    <th className="w-36 px-4 py-2 text-right text-xs font-medium text-gray-500 dark:text-zinc-500" aria-sort={sort.field === 'modified' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
+                    <th className={`${columnWidth.modified} px-4 py-2 text-right text-xs font-medium text-gray-500 dark:text-zinc-500`} aria-sort={sort.field === 'modified' ? (sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
                       <SortHeaderButton label={t('files.columns.modified')} field="modified" sort={sort} onClick={handleSort} align="right" />
                     </th>
                   )}
-                  <th className="w-20"></th>
+                  <th className={columnWidth.actions}></th>
             </>}>
-                {sortedItems.map((item) => (
+              <FileListRows items={sortedItems} rowKey={workspaceNodePath} scrollElement={listScroll}>
+                {(item, row) => (
                   <FileListRow
+                    {...row}
                     key={item.path}
                     onClick={() => handleSelectNode(item)}
                     selected={panel.node?.path === item.path}
@@ -535,12 +550,15 @@ function FilesTab() {
                       <span className="block truncate">{item.name}</span>
                     </td>
                     {showSizeColumn && (
-                      <td className="whitespace-nowrap px-4 py-2 text-right tabular-nums text-gray-400 dark:text-zinc-500">
+                      <td className={`whitespace-nowrap px-4 py-2 text-right tabular-nums text-gray-400 dark:text-zinc-500${fixedCell}`}>
                         {item.type === 'file' ? formatBytes(item.size ?? 0) : '—'}
                       </td>
                     )}
                     {showModifiedColumn && (
-                      <td className="whitespace-nowrap px-4 py-2 text-right text-xs text-gray-400 dark:text-zinc-500">
+                      <td
+                        className={`whitespace-nowrap px-4 py-2 text-right text-xs text-gray-400 dark:text-zinc-500${fixedCell}`}
+                        title={windowed ? formatDate(item.modified_at) : undefined}
+                      >
                         {formatDate(item.modified_at)}
                       </td>
                     )}
@@ -560,7 +578,8 @@ function FilesTab() {
                       </FileListActions>
                     </td>
                   </FileListRow>
-                ))}
+                )}
+              </FileListRows>
             </FileListTable>
           )}
         </div>

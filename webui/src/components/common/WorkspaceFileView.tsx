@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useVirtualizer } from '@tanstack/react-virtual';
 
 const PREVIEW_PANEL_DEFAULT_RATIO = 0.5;
 const PREVIEW_PANEL_MIN_WIDTH = 420;
@@ -122,16 +123,89 @@ export function WorkspaceFileSplit({ list, preview, className = '' }: {
 }
 
 export function FileListTable({ header, children, className = '', ...props }: ComponentPropsWithoutRef<'table'> & { header: ReactNode }) {
+  // A table that states its row count (FileListRows renders only some of them) numbers its rows, the header first.
   return <table {...props} className={`w-full text-sm ${className}`}>
-    <thead className="sticky top-0 bg-gray-50 dark:bg-zinc-900/95"><tr>{header}</tr></thead>
+    <thead className="sticky top-0 bg-gray-50 dark:bg-zinc-900/95"><tr aria-rowindex={props['aria-rowcount'] === undefined ? undefined : 1}>{header}</tr></thead>
     <tbody>{children}</tbody>
   </table>;
 }
 
-export function FileListRow({ selected = false, className = '', ...props }: ComponentPropsWithoutRef<'tr'> & { selected?: boolean }) {
+export function FileListRow({ selected = false, className = '', ...props }: ComponentProps<'tr'> & { selected?: boolean }) {
   return <tr {...props} className={`group border-t border-gray-50 cursor-pointer transition-colors ${selected
     ? 'bg-slate-100 dark:bg-zinc-800/70'
     : 'hover:bg-gray-50 dark:hover:bg-zinc-900/70'} ${className}`} />;
+}
+
+/**
+ * From this many rows on, FileListRows keeps only the rows around the viewport
+ * in the page. Below it every row is rendered as before, so the browser's
+ * find-in-page still reaches the whole of an ordinary directory.
+ */
+export const FILE_LIST_WINDOW_FROM = 1000;
+const FILE_LIST_ROW_HEIGHT = 39;
+const FILE_LIST_SPACER_STYLE = { padding: 0, border: 0 } as const;
+
+/** What FileListRows hands to each row it renders; spread it onto the FileListRow. */
+export interface FileListRowSlot {
+  ref?: (node: HTMLTableRowElement | null) => void;
+  'data-index'?: number;
+  'aria-rowindex'?: number;
+}
+
+/**
+ * The rows of a FileListTable, for a list without an upper bound. A directory
+ * of thousands of files rendered a row for every one of them: 12000 files
+ * took 5 s to draw and as long again for each re-sort. From
+ * FILE_LIST_WINDOW_FROM rows on, only those around the viewport of
+ * `scrollElement` exist, between two spacer rows that keep the scroll height.
+ *
+ * `scrollElement` is the element the table scrolls in, held in state (a
+ * callback ref): a ref object of an ancestor is still empty when these rows
+ * first mount.
+ *
+ * A table with this many rows needs `table-fixed` and widths on its header
+ * cells: columns sized by their content would change width with the rows
+ * that happen to be rendered, and shift while the list scrolls.
+ */
+export function FileListRows<T>({ items, rowKey, scrollElement, children }: {
+  items: T[];
+  rowKey: (item: T) => string;
+  scrollElement: HTMLElement | null;
+  children: (item: T, row: FileListRowSlot) => ReactNode;
+}) {
+  const windowed = items.length >= FILE_LIST_WINDOW_FROM;
+  const startRef = useRef<HTMLTableRowElement>(null);
+  // The rows start below whatever precedes them in the scroll area: the sticky header.
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const getItemKey = useCallback((index: number) => rowKey(items[index]), [items, rowKey]);
+  const virtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollElement,
+    getItemKey,
+    estimateSize: () => FILE_LIST_ROW_HEIGHT,
+    overscan: 12,
+    scrollMargin,
+    enabled: windowed,
+  });
+  useLayoutEffect(() => {
+    const start = startRef.current;
+    if (!windowed || !start || !scrollElement) return;
+    setScrollMargin(start.getBoundingClientRect().top - scrollElement.getBoundingClientRect().top + scrollElement.scrollTop);
+  }, [windowed, scrollElement]);
+
+  if (!windowed) return <>{items.map(item => children(item, {}))}</>;
+  const rows = virtualizer.getVirtualItems();
+  const before = rows.length ? rows[0].start - scrollMargin : 0;
+  const after = rows.length ? virtualizer.getTotalSize() - (rows[rows.length - 1].end - scrollMargin) : 0;
+  return <>
+    <tr ref={startRef} aria-hidden="true"><td style={{ ...FILE_LIST_SPACER_STYLE, height: before }} /></tr>
+    {rows.map(row => children(items[row.index], {
+      ref: virtualizer.measureElement,
+      'data-index': row.index,
+      'aria-rowindex': row.index + 2,
+    }))}
+    <tr aria-hidden="true"><td style={{ ...FILE_LIST_SPACER_STYLE, height: after }} /></tr>
+  </>;
 }
 
 export function FileListActions({ className = '', onClick, ...props }: ComponentPropsWithoutRef<'div'>) {

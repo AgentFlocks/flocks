@@ -764,6 +764,10 @@ describe('WorkspacePage', () => {
     expect(beta.compareDocumentPosition(delta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(delta.compareDocumentPosition(gamma) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
+    // An ordinary directory keeps its content-sized columns and plain rows.
+    expect(screen.getByRole('table')).not.toHaveClass('table-fixed');
+    expect(screen.getByRole('table')).not.toHaveAttribute('aria-rowcount');
+
     await user.click(screen.getByRole('button', { name: 'Name' }));
     expect(gamma.compareDocumentPosition(delta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(delta.compareDocumentPosition(beta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -788,6 +792,45 @@ describe('WorkspacePage', () => {
     expect(delta.compareDocumentPosition(beta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(beta.compareDocumentPosition(gamma) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(gamma.compareDocumentPosition(alpha) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('几千个文件的目录只渲染视口附近的行，排序和打开文件照旧', async () => {
+    // jsdom lays nothing out: the sizes the list pane and its rows have in a browser.
+    const offsetHeight = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === 'TR') return this.dataset.index === undefined ? 0 : 39;
+      return this.classList.contains('overflow-y-auto') ? 390 : 0;
+    });
+    const reports = Array.from({ length: 6000 }, (_, index) => {
+      const name = `report-${String(index).padStart(5, '0')}.md`;
+      return file(name, `outputs-big/${name}`);
+    });
+    mocks.list.mockImplementation((path = '') => Promise.resolve({
+      data: path === '' ? [directory('outputs-big', 'outputs-big')] : reports,
+    }));
+    mocks.readFile.mockResolvedValue({ data: { content: '# last report' } });
+
+    const user = userEvent.setup();
+    renderWithRouter(<WorkspacePage />);
+    await user.click(await screen.findByText('outputs-big'));
+
+    expect(await screen.findByText('report-00000.md')).toBeInTheDocument();
+    expect(screen.getAllByRole('row').length).toBeLessThan(60);
+    const table = screen.getByRole('table');
+    expect(table).toHaveAttribute('aria-rowcount', '6001');
+    expect(within(table).getAllByRole('row')[0]).toHaveAttribute('aria-rowindex', '1');
+    // Columns sized by the rendered rows would shift while the list scrolls.
+    expect(table).toHaveClass('table-fixed');
+    expect(screen.queryByText('report-05999.md')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Name' }));
+    const last = await screen.findByText('report-05999.md');
+    expect(screen.queryByText('report-00000.md')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('row').length).toBeLessThan(60);
+
+    await user.click(last);
+    await waitFor(() => expect(mocks.readFile).toHaveBeenCalledWith('outputs-big/report-05999.md'));
+    expect(await screen.findByRole('button', { name: 'Fullscreen preview' })).toBeInTheDocument();
+    offsetHeight.mockRestore();
   });
 
   it('文本文件保存后预览面板保持打开并显示新内容', async () => {
