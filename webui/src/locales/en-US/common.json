@@ -287,6 +287,7 @@
     "handlers": "handlers"
   },
   "trajectory": {
+    "modelActivityHint": "Timing record for model stream activity; no separate text.",
     "segmentScale": "Independent scale per activity segment",
     "omitted": "Idle time omitted",
     "idleGap": "Idle gap",
@@ -331,7 +332,7 @@
       "reasoning": "Reasoning",
       "tool": "Tool",
       "compaction": "Compaction",
-      "step-start": "Step start",
+      "step-start": "Model activity",
       "step-finish": "Step finish",
       "file": "Attachment",
       "retry": "Retry"

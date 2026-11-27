@@ -287,6 +287,7 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "modelActivityHint": "模型流式处理的计时记录，无独立正文。",
     "segmentScale": "各活动段独立刻度",
     "omitted": "已折叠无事件时长",
     "idleGap": "省略间隔",
@@ -331,7 +332,7 @@
       "reasoning": "思考",
       "tool": "工具",
       "compaction": "上下文压缩",
-      "step-start": "步骤开始",
+      "step-start": "模型活动",
       "step-finish": "步骤结束",
       "file": "附件",
       "retry": "重试"

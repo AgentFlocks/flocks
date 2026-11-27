@@ -499,7 +499,7 @@ export default function SessionTrajectory({
                               </span>
                             </span>
                             <span className="mt-1 block truncate text-xs text-zinc-500">
-                              {r.text || json(r.error ?? r.output ?? r.input)}
+                              {r.text || (r.kind === "step-start" ? tr("modelActivityHint") : json(r.error ?? r.output ?? r.input ?? undefined))}
                             </span>
                           </span>
                           <span className="shrink-0 text-right text-[11px] text-zinc-500">
