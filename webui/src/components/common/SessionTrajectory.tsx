@@ -138,7 +138,7 @@ export default function SessionTrajectory({
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scroller.current,
-    estimateSize: () => 68,
+    estimateSize: () => 40,
     overscan: 8,
     getItemKey: (index) => rows[index].key,
   });
@@ -521,7 +521,7 @@ export default function SessionTrajectory({
                           className={`relative flex items-stretch ${r.parentCallID ? "ml-12 border-l-2 border-violet-200 bg-violet-50/30 pl-5 dark:border-violet-800 dark:bg-violet-950/10" : ""}`}
                         >
                           {r.parentCallID && (
-                            <span aria-hidden="true" className="pointer-events-none absolute left-0 top-5 w-5 border-t-2 border-violet-200 dark:border-violet-800" />
+                            <span aria-hidden="true" className="pointer-events-none absolute left-0 top-1/2 w-5 border-t-2 border-violet-200 dark:border-violet-800" />
                           )}
                           {r.kind === "model-call" && (
                             <button
@@ -549,13 +549,13 @@ export default function SessionTrajectory({
                           <button
                             onClick={() => select(r)}
                             aria-pressed={selectedID === r.id}
-                            className={`flex min-w-0 w-full items-start gap-3 border-b border-zinc-100 px-4 py-3 text-left hover:bg-violet-50 dark:border-zinc-800 dark:hover:bg-zinc-900 ${selectedID === r.id ? "bg-violet-50 dark:bg-zinc-900" : ""}`}
+                            className={`flex h-10 min-w-0 w-full items-center gap-3 border-b border-zinc-100 px-4 py-2 text-left hover:bg-violet-50 dark:border-zinc-800 dark:hover:bg-zinc-900 ${selectedID === r.id ? "bg-violet-50 dark:bg-zinc-900" : ""}`}
                           >
                             <span
-                              className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")}`}
+                              className={`h-2 w-2 shrink-0 rounded-full ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")}`}
                             />
-                            <span className="min-w-0 flex-1">
-                              <span className="flex flex-wrap gap-2 text-xs font-semibold">
+                            <span className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden whitespace-nowrap">
+                              <span className="flex shrink-0 items-center gap-2 text-xs font-semibold">
                                 {t(`trajectory.kinds.${r.title}`, {
                                   defaultValue: r.title,
                                 })}
@@ -566,7 +566,7 @@ export default function SessionTrajectory({
                                   {r.archived ? ` · ${tr("archived")}` : ""}
                                 </span>
                               </span>
-                              <span className="mt-1 block truncate text-xs text-zinc-500">
+                              <span className="min-w-0 truncate text-xs text-zinc-500">
                                 {r.kind === "model-call"
                                   ? `${r.model || tr("unknownModel")} · ${r.childCount} ${tr("records")}${r.tokens ? ` · ${r.tokens.input + r.tokens.output + r.tokens.reasoning} tokens` : ""}`
                                   : r.text ||
@@ -578,12 +578,12 @@ export default function SessionTrajectory({
                                     )}
                               </span>
                             </span>
-                            <span className="shrink-0 text-right text-[11px] text-zinc-500">
-                              {duration(r.durationMs)}
-                              <br />
-                              {r.start == null
+                            <span className="flex shrink-0 items-center gap-2 whitespace-nowrap text-right text-[11px] tabular-nums text-zinc-500">
+                              <span>{duration(r.durationMs)}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{r.start == null
                                 ? "—"
-                                : new Date(r.start).toLocaleTimeString()}
+                                : new Date(r.start).toLocaleTimeString()}</span>
                             </span>
                           </button>
                         </div>
