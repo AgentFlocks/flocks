@@ -151,10 +151,10 @@ def _linux_machine_id() -> str:
         except FileNotFoundError:
             continue
         except OSError as exc:
-            raise MachineIdUnreadable(f"读不了 {path}：{exc}") from exc
+            raise MachineIdUnreadable(f"无法读取 {path}：{exc}") from exc
         except UnicodeDecodeError as exc:
             # A damaged file names no host this module can digest as the core does: it cannot be read.
-            raise MachineIdUnreadable(f"{path} 的内容不是文本，机器标识读不出来：{exc}") from exc
+            raise MachineIdUnreadable(f"{path} 的内容不是文本，无法读取机器标识：{exc}") from exc
         if text:
             return text
     return ""

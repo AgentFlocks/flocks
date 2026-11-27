@@ -82,7 +82,7 @@ def test_check_only_says_what_console_offers(machine):
 
 @pytest.mark.parametrize(
     ("setting", "said"),
-    [(None, "没有企业版授权"), ("", "没有配置 Console")],
+    [(None, "没有企业版授权"), ("", "未配置 Console 地址")],
     ids=["unset-asks-the-default-console", "set-empty-means-no-console"],
 )
 def test_a_shell_without_a_console_setting_asks_what_the_page_asks(monkeypatch, setting, said):
@@ -164,7 +164,7 @@ def test_run_installer_runs_it_with_the_installers_environment_and_records_the_r
 def test_an_upgrade_under_way_elsewhere_is_refused(machine):
     with enterprise.upgrade_lock():
         result = runner.invoke(cli_main.app, ["enterprise", "upgrade", "--yes"])
-    assert result.exit_code == 1 and "已经在升级了" in result.output
+    assert result.exit_code == 1 and "正在升级" in result.output
     assert machine["downloaded"] is False
 
 
@@ -186,7 +186,7 @@ async def test_the_page_is_refused_while_the_terminal_upgrades(monkeypatch):
         return None
 
     with enterprise.upgrade_lock():
-        with pytest.raises(enterprise.EnterpriseUpgradeError, match="已经在升级了"):
+        with pytest.raises(enterprise.EnterpriseUpgradeError, match="正在升级"):
             await enterprise.upgrade(progress)
 
 

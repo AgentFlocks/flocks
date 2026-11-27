@@ -296,7 +296,7 @@ describe('SOC dashboard contract page runtime', () => {
     expect(activeCard.querySelector('b.animated-number')).toHaveAttribute('title', '9');
     expect(workflowCard).toHaveAttribute(
       'title',
-      '优先来自 workflow_stats.call_count；今日为当天 call_count 增量，缺少快照时回退执行记录数',
+      '优先取 Workflow 调用次数；今日为当天新增次数，缺少数据时取执行记录数',
     );
 
     const workflowStats = container.querySelector('.task-center-stats.workflow-stats') as HTMLElement;

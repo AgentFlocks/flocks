@@ -502,8 +502,9 @@ class StreamProcessor:
             del self.reasoning_parts[event.id]
             if reasoning_call_attempt:
                 raise TextToolCallError(
-                    "模型将 DSML 工具调用写入了 reasoning，调用未执行。"
-                    "请重试并要求模型通过原生工具调用通道发送；本轮不能视为任务完成。",
+                    # flocks_autotest's DSML regression matches "reasoning" here.
+                    "模型返回的工具调用出现在思考过程（reasoning）中，调用未执行，本轮任务未完成。"
+                    "请重试；仍失败请更换模型。",
                     kind="reasoning",
                 )
     
@@ -1885,8 +1886,8 @@ class StreamProcessor:
             self.current_text_part = None
             if malformed_dsml:
                 raise TextToolCallError(
-                    "模型返回了不完整或无效的 DSML 工具调用，本段调用未执行。"
-                    "请重试并要求模型使用原生工具调用；残余文本已保留。",
+                    "模型返回的工具调用不完整或无效，该调用未执行，其余文本已保留。"
+                    "请重试；仍失败请更换模型。",
                     kind="malformed",
                 )
 
