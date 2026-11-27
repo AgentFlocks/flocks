@@ -14,6 +14,7 @@ import {
   Radio,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Layers,
   Pin,
   ShieldCheck,
@@ -89,6 +90,7 @@ import { useWorkspacePageOrders } from '@/hooks/useWorkspacePageOrders';
 import { useLayoutOpenTabs } from '@/hooks/useLayoutOpenTabs';
 import { useSidebarResize } from '@/hooks/useSidebarResize';
 import { findActiveTabHref, resolveOpenTabs } from '@/utils/layoutTabs';
+import { standaloneSceneHref, standaloneSceneOfTab } from '@/utils/standaloneScene';
 import {
   AGENT_WORKSPACE,
   AGENT_WORKSHOP,
@@ -131,6 +133,16 @@ const UPDATE_CHECK_INITIAL_DELAY_MS = 250;
 const TRANSIENT_PANE_HREF = '__current__';
 // A scene in the scene management menu starts where the name of its category does (after the header's arrow).
 const PLAIN_NAV_ITEM_CLASS = 'pl-8';
+// The button that opens a scene in a browser tab of its own. The scene that is open here always shows it, as
+// the tab on screen always shows its close button. Any other scene shows it while its entry is pointed at or
+// holds the keyboard focus, as the actions of a session's row do: the sidebar is too narrow to give every
+// entry the room at rest. Where there is no pointer to hover with (a phone), it is always there. An entry
+// makes room for the button while it shows; the pin mark of a pinned scene gives it its place meanwhile.
+const STANDALONE_ROOM_CLASS = 'pr-9';
+const STANDALONE_ROOM_ON_DEMAND_CLASS = 'group-hover/scene:pr-9 group-focus-within/scene:pr-9 [@media(hover:none)]:pr-9';
+const STANDALONE_PIN_CLASS = 'group-hover/scene:hidden group-focus-within/scene:hidden [@media(hover:none)]:!inline';
+const STANDALONE_BUTTON_CLASS = 'absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ui-secondary transition-colors hover:bg-black/10 hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus dark:hover:bg-white/[0.12]';
+const STANDALONE_BUTTON_ON_DEMAND_CLASS = 'pointer-events-none opacity-0 group-hover/scene:pointer-events-auto group-hover/scene:opacity-100 group-focus-within/scene:pointer-events-auto group-focus-within/scene:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100';
 
 interface NavItem {
   name: string;
@@ -151,6 +163,10 @@ interface NavItem {
   plain?: boolean;
   /** A scene with a tab of its own in the top navigation. */
   pinned?: boolean;
+  /** A scene of the scene management menu that has a workspace: the address that opens it in a browser tab of its own. */
+  standaloneHref?: string;
+  /** A scene of the scene management menu that is open here, its pages listed under it. */
+  open?: boolean;
 }
 
 interface NavSection {
@@ -256,7 +272,9 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const confirm = useConfirm();
   const { t, i18n } = useTranslation('nav');
   const { t: tAuth } = useTranslation('auth');
-  const { productName, logoUrl } = useProductName();
+  const { productName, logoUrl, setPageTitle } = useProductName();
+  // A browser tab opened for one scene shows that scene on its own (utils/standaloneScene).
+  const [standaloneSceneId] = useState(standaloneSceneOfTab);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(readSidebarCollapsed);
@@ -686,6 +704,13 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     () => new Set(pinnedSceneWorkspaces.map((workspace) => workspace.id)),
     [pinnedSceneWorkspaces],
   );
+  // The scenes shown with a sidebar of their own: the pinned ones, and the one this browser tab was opened for.
+  const moduleSceneIds = useMemo(
+    () => (standaloneSceneId && !tabbedSceneIds.has(standaloneSceneId)
+      ? new Set([...tabbedSceneIds, standaloneSceneId])
+      : tabbedSceneIds),
+    [standaloneSceneId, tabbedSceneIds],
+  );
   const headerWorkspaces = useMemo<HeaderWorkspace[]>(() => [
     // WorkspaceModuleNav adds scene management last and applies the browser's custom header order.
     { id: AGENT_WORKSPACE, name: t('workbench'), icon: Home },
@@ -714,22 +739,34 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   // Validate remembered paths against the workspace's current placement.
   const pathNavigation = useCallback((path: string | undefined): NavWorkspaceId | null => {
     if (!path) return null;
-    const route = resolveNavRoute(path, webuiContractWorkspaces, workshopPaths, tabbedSceneIds);
+    const route = resolveNavRoute(path, webuiContractWorkspaces, workshopPaths, moduleSceneIds);
     return route.kind === 'workspace' ? route.workspace : null;
-  }, [tabbedSceneIds, webuiContractWorkspaces, workshopPaths]);
+  }, [moduleSceneIds, webuiContractWorkspaces, workshopPaths]);
 
   // Remember the module to return to when leaving settings.
   const routeNav = resolveNavRoute(
     `${location.pathname}${location.search}`,
     navStateReady ? webuiContractWorkspaces : null,
     workshopPaths,
-    navStateReady ? tabbedSceneIds : null,
+    navStateReady ? moduleSceneIds : null,
   );
   const [rememberedWorkspace, setRememberedWorkspace] = useState<NavWorkspaceId>(readCurrentWorkspace);
   const routeWorkspace = routeNav.kind === 'workspace' ? routeNav.workspace : null;
   const inHeader = (workspaceId: NavWorkspaceId | null) => workspaceId === SCENE_MANAGEMENT
     || headerWorkspaces.some((workspace) => workspace.id === workspaceId);
   const currentWorkspace = routeWorkspace ?? (inHeader(rememberedWorkspace) ? rememberedWorkspace : AGENT_WORKSPACE);
+  // On its own: the scene this browser tab was opened for is on screen. Its sidebar is all the
+  // navigation there is; the module tabs come back on any page outside the scene.
+  const standalone = standaloneSceneId !== null && routeWorkspace === sceneNavWorkspace(standaloneSceneId);
+  const standaloneWorkspace = standalone
+    ? openSceneWorkspaces.find((workspace) => workspace.id === standaloneSceneId)
+    : undefined;
+  // With the tabs gone, the browser tab's title is what names the scene.
+  const standaloneTitle = standaloneWorkspace ? getLocalizedWebUIContractTitle(standaloneWorkspace, i18n.language) : null;
+  useEffect(() => {
+    setPageTitle(standaloneTitle);
+    return () => setPageTitle(null);
+  }, [setPageTitle, standaloneTitle]);
   useEffect(() => {
     if (!routeWorkspace || !navStateReady) return;
     // Only remember scene modules that are open.
@@ -874,12 +911,19 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     // pinned one keeps its own sidebar) the links of its own sidebar under it.
     const workspaceEntries = (workspace: WebUIContractWorkspaceListItem, name: string): NavItem[] => {
       const pinned = tabbedSceneIds.has(workspace.id);
-      const item: NavItem = { name, href: workspace.route, icon: sceneHeaderIcon(workspace), plain: true, pinned };
+      const item: NavItem = {
+        name,
+        href: workspace.route,
+        icon: sceneHeaderIcon(workspace),
+        plain: true,
+        pinned,
+        standaloneHref: standaloneSceneHref(workspace.route),
+      };
       if (pinned || activeWorkspaceId !== workspace.id) return [item];
       const pages = (sceneSections.get(sceneNavWorkspace(workspace.id)) ?? [])
         .flatMap((group) => group.items)
         .map((page) => ({ ...page, indent: true }));
-      return [item, ...pages];
+      return [{ ...item, open: true }, ...pages];
     };
     // Scene workspaces no suite ships (a project's own, under development) are listed with the uncategorized scenes.
     const unclaimed = openSceneWorkspaces
@@ -1156,7 +1200,9 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         </button>
       );
     }
-    return (
+    // The folded sidebar has room for the scene's icon only.
+    const standaloneHref = collapsed ? undefined : item.standaloneHref;
+    const link = (
       <Link
         key={item.href}
         to={navItemPath(item.href)}
@@ -1164,14 +1210,14 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         aria-current={active ? 'page' : undefined}
         title={collapsed ? item.name : undefined}
         data-tip={collapsed ? item.name : undefined}
-        className={`${navLinkClass(active)} ${item.indent && !collapsed ? 'ml-6' : ''} ${plain ? PLAIN_NAV_ITEM_CLASS : ''}`}
+        className={`${navLinkClass(active)} ${item.indent && !collapsed ? 'ml-6' : ''} ${plain ? PLAIN_NAV_ITEM_CLASS : ''} ${standaloneHref ? (item.open ? STANDALONE_ROOM_CLASS : STANDALONE_ROOM_ON_DEMAND_CLASS) : ''}`}
       >
         {!plain && <item.icon aria-hidden="true" className={item.indent ? 'h-4 w-4 shrink-0 stroke-[1.75] text-ui-secondary' : iconClass} />}
         {!collapsed && (
           <>
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
             {item.pinned ? (
-              <span className="shrink-0 text-ui-muted" title={t('pinnedScene')}>
+              <span className={`shrink-0 text-ui-muted ${standaloneHref ? STANDALONE_PIN_CLASS : ''}`} title={t('pinnedScene')}>
                 <Pin aria-hidden="true" className="h-3.5 w-3.5 stroke-[1.75]" />
                 <span className="sr-only">{t('pinnedScene')}</span>
               </span>
@@ -1181,6 +1227,25 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
           </>
         )}
       </Link>
+    );
+    if (!standaloneHref) return link;
+    const standaloneLabel = t('openSceneStandalone', { name: item.name });
+    // Next to the scene's own link, not inside it: a link cannot hold another one.
+    return (
+      <div key={item.href} className="group/scene relative">
+        {link}
+        <Link
+          to={standaloneHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={standaloneLabel}
+          aria-label={standaloneLabel}
+          data-scene-standalone
+          className={`${STANDALONE_BUTTON_CLASS} ${item.open ? '' : STANDALONE_BUTTON_ON_DEMAND_CLASS}`}
+        >
+          <ExternalLink aria-hidden="true" className="h-3.5 w-3.5 stroke-[1.75]" />
+        </Link>
+      </div>
     );
   };
 
@@ -1302,6 +1367,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         currentWorkspace={routeNav.kind === 'workspace' && (navStateReady || !pathWorkspaceId) ? currentWorkspace : null}
         onSelectWorkspace={selectWorkspace}
         hasUnseenSuites={hasUnseenSuites}
+        modulesHidden={standalone}
         moduleActions={<ScenePinMenu suites={sceneSuites} />}
         notifications={notifications}
         onOpenNotification={(notification) => {
