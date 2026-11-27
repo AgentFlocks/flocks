@@ -46,6 +46,11 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+async function expandKnowledge(title = session.dataset.title) {
+  const toggle = await screen.findByRole('button', { name: title });
+  if (toggle.getAttribute('aria-expanded') === 'false') await userEvent.click(toggle);
+}
+
 describe('SessionDatasetSection', () => {
   beforeEach(async () => { vi.resetAllMocks(); await i18n.changeLanguage('en-US'); });
 
@@ -54,6 +59,8 @@ describe('SessionDatasetSection', () => {
     api.sessionDatasets.mockResolvedValue({ session_id: 'sess-1', dataset_ids: [] });
     api.datasets.mockResolvedValue({ items: [], total: 0, page: 1 });
     const { container } = render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    expect(await screen.findByRole('button', { name: session.dataset.title })).toHaveAttribute('aria-expanded', 'false');
+    await expandKnowledge();
     await screen.findByRole('button', { name: session.dataset.select });
     const heading = screen.getByRole('heading', { name: session.dataset.title });
     const hint = screen.getByText(session.dataset.scope);
@@ -75,6 +82,7 @@ describe('SessionDatasetSection', () => {
     api.datasets.mockResolvedValue({ items: [dataset('alpha', 'Alpha')], total: 1, page: 1 });
     api.setSessionDatasets.mockResolvedValue({ session_id: 'sess-1', dataset_ids: ['alpha'] });
     render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    await expandKnowledge(messages.dataset.title);
     await user.click(await screen.findByRole('button', { name: messages.dataset.select }));
     await user.click(screen.getByRole('checkbox', { name: 'Alpha' }));
     expect(screen.queryByText(messages.dataset.addedToSession)).not.toBeInTheDocument();
@@ -108,6 +116,7 @@ describe('SessionDatasetSection', () => {
     api.datasets.mockResolvedValue({ items: [dataset('alpha', 'Alpha'), dataset('beta', 'Beta')], total: 2, page: 1 });
     api.setSessionDatasets.mockReturnValue(saved.promise);
     const view = render(<SessionDatasetSection sessionId="sess-a" />, { wrapper: Providers });
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     await user.click(screen.getByRole('checkbox', { name: 'Alpha' }));
     await user.click(screen.getByRole('button', { name: session.dataset.apply }));
@@ -217,6 +226,7 @@ describe('SessionDatasetSection', () => {
     expect(screen.getByRole('status')).toHaveTextContent(session.dataset.loading);
     expect(screen.queryByRole('button', { name: session.dataset.select })).not.toBeInTheDocument();
     await act(async () => workspaceLoaded.resolve());
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     expect(screen.getByRole('dialog', { name: session.dataset.picker })).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: 'Alpha' })).not.toBeChecked();
@@ -262,6 +272,7 @@ describe('SessionDatasetSection', () => {
     api.datasets.mockResolvedValue({ items: [dataset('alpha', 'Alpha')], total: 1, page: 1 });
     api.setSessionDatasets.mockReturnValue(saved.promise);
     render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     await user.click(screen.getByRole('checkbox', { name: 'Alpha' }));
     await user.click(screen.getByRole('button', { name: session.dataset.apply }));
@@ -288,6 +299,7 @@ describe('SessionDatasetSection', () => {
     api.datasets.mockResolvedValue({ items: [{ id: 'alpha', name: 'Alpha', description: '', document_count: 0, chunk_count: 0 }], total: 1, page: 1 });
     api.setSessionDatasets.mockResolvedValue({ session_id: 'sess-1', dataset_ids: ['alpha'] });
     render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     await user.click(screen.getByRole('checkbox', { name: 'Alpha' }));
     await user.click(screen.getByRole('button', { name: session.dataset.apply }));
@@ -321,6 +333,7 @@ describe('SessionDatasetSection', () => {
     }));
     api.setSessionDatasets.mockResolvedValue({ session_id: 'sess-1', dataset_ids: [`d${total}`] });
     render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     expect(screen.getAllByRole('checkbox')).toHaveLength(total);
     await user.click(screen.getByRole('checkbox', { name: `Dataset ${total}` }));
@@ -341,6 +354,7 @@ describe('SessionDatasetSection', () => {
     api.datasets.mockResolvedValue({ items: [dataset('other', 'Other')], total: 1, page: 1 });
     api.setSessionDatasets.mockResolvedValue({ session_id: 'sess-1', dataset_ids: [] });
     render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     const name = withMetadata ? 'Missing dataset' : 'missing';
     expect(screen.getByRole('checkbox', { name })).toBeChecked();
@@ -363,6 +377,7 @@ describe('SessionDatasetSection', () => {
     api.datasets.mockResolvedValue({ items: [], total: 0, page: 1 });
     api.setSessionDatasets.mockResolvedValue({ session_id: 'sess-1', dataset_ids: ['named'] });
     render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     expect(screen.getByRole('checkbox', { name: 'Named dataset' })).toBeChecked();
     expect(screen.getByRole('checkbox', { name: 'unnamed' })).toBeChecked();
@@ -381,6 +396,7 @@ describe('SessionDatasetSection', () => {
       .mockResolvedValueOnce({ items: [dataset('d1'), dataset('d101')], total: 400, page: 2 })
       .mockResolvedValueOnce({ items: [], total: 400, page: 3 });
     render(<SessionDatasetSection sessionId="sess-1" />, { wrapper: Providers });
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     expect(screen.getAllByRole('checkbox')).toHaveLength(101);
     expect(screen.getAllByRole('checkbox', { name: 'd1' })).toHaveLength(1);
@@ -401,6 +417,7 @@ describe('SessionDatasetSection', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Second page failed');
     expect(screen.queryByRole('button', { name: session.dataset.select })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: session.dataset.retry }));
+    await expandKnowledge();
     await user.click(await screen.findByRole('button', { name: session.dataset.select }));
     expect(screen.getByRole('checkbox', { name: 'd101' })).toBeInTheDocument();
     expect(api.datasets.mock.calls.map(([options]) => options?.page)).toEqual([1, 2, 1, 2]);

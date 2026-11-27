@@ -550,6 +550,7 @@
     "emptyFolder": "文件夹为空",
     "project": "项目",
     "folder": "文件夹",
+    "folderUnavailable": "无法浏览",
     "loaded": "已加载",
     "loading": "加载中",
     "failed": "加载失败",

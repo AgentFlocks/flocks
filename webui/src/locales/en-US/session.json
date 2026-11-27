@@ -549,6 +549,7 @@
     "emptyFolder": "This folder is empty",
     "project": "Project",
     "folder": "Folder",
+    "folderUnavailable": "Unavailable",
     "loaded": "Loaded",
     "loading": "Loading",
     "failed": "Failed",

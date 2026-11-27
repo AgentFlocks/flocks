@@ -591,9 +591,18 @@ describe('SessionHistoryPanel', () => {
     });
   });
 
+  it('offers only project configuration in a project session menu', async () => {
+    setSessions([session('s1', 'prj_a', '项目会话')]);
+    renderPanel();
+    await screen.findByText('产品设计');
+    fireEvent.click(screen.getByRole('button', { name: 'history.sessionActions:项目会话' }));
+    expect(await screen.findByRole('button', { name: 'history.renameFolder' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'history.rename' })).not.toBeInTheDocument();
+  });
+
   it('opens the row menu of the open older session and renames it in place', async () => {
     setSessions([session('s9', 'prj_a', '新会话')]);
-    sessionApi.get.mockResolvedValue({ ...session('s1', 'prj_a', '很早的会话') });
+    sessionApi.get.mockResolvedValue({ ...session('s1', '', '很早的会话') });
     sessionApi.update.mockResolvedValue({});
     renderPanel();
     fireEvent.click(await screen.findByRole('button', { name: 'history.sessionActions:很早的会话' }));

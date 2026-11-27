@@ -1108,6 +1108,39 @@ def session_resource_metadata(resource: ResolvedSessionFile) -> dict[str, Any]:
     )
 
 
+async def project_context_references(session: Any) -> list[dict[str, str]]:
+    """Expose project-selected paths as references without granting HTTP file access."""
+    from flocks.project.project import DEFAULT_PROJECT_ID, TASK_SESSION_GROUP_ID, Project
+
+    project_id = getattr(session, "project_id", None)
+    if not project_id or project_id in {DEFAULT_PROJECT_ID, TASK_SESSION_GROUP_ID}:
+        return []
+    owner = Project.get_owner_user_id(project_id)
+    if not owner:
+        return []
+    project = await Project.get(project_id, owner_id=owner)
+    if not project or (owner != getattr(session, "owner_user_id", None) and not project.is_shared):
+        return []
+
+    from flocks.utils.http_file_read_guard import resolve_path_for_http_file_access
+
+    cfg = await Config.get()
+    seen: set[Path] = set()
+    references = []
+    for kind, path in [("folder", project.worktree), *((ref.kind, ref.path) for ref in project.references)]:
+        if Path(path) not in seen:
+            ref = {"kind": kind, "path": path}
+            if kind == "folder":
+                try:
+                    safe = await resolve_path_for_http_file_access(path, cfg)
+                    ref["status"] = await asyncio.to_thread(Project._directory_access, Path(safe))
+                except (OSError, RuntimeError, ValueError):
+                    ref["status"] = "unreadable"
+            references.append(ref)
+            seen.add(Path(path))
+    return references
+
+
 async def build_session_context(
     session: Any,
     *,
@@ -1190,7 +1223,10 @@ async def build_session_context(
         reverse=True,
     )
     skills = _skill_descriptors(all_parts)
-    count = len(outputs) + len(context_files) + len(roots) + (1 if progress else 0)
+    references = await project_context_references(session) if include_roots else []
+    if any(root["id"] == "project" for root in roots):
+        references = [ref for ref in references if Path(ref["path"]) != Path(session.directory)]
+    count = len(references) + len(outputs) + len(context_files) + len(roots) + (1 if progress else 0)
     return {
         "sessionID": str(session.id),
         "messageIDs": [str(message.info.id) for message in messages],
@@ -1202,6 +1238,7 @@ async def build_session_context(
         "progress": progress,
         "progressKnown": progress_known,
         "roots": roots,
+        "projectReferences": references,
         "skills": skills,
         "counts": {
             "total": count,

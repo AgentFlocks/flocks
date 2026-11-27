@@ -147,6 +147,11 @@ class ProjectTime(BaseModel):
     initialized: Optional[int] = None
 
 
+class ProjectReference(BaseModel):
+    kind: Literal["file", "folder"]
+    path: str = Field(min_length=1)
+
+
 class ProjectInfo(BaseModel):
     """Project information returned by project and session APIs."""
 
@@ -156,6 +161,8 @@ class ProjectInfo(BaseModel):
     worktree: str
     source_kind: Optional[Literal["local", "git", "zip", "url", "website"]] = Field(None, alias="sourceKind")
     scope: Optional[ProjectScope] = None
+    description: str = ""
+    references: List[ProjectReference] = Field(default_factory=list)
     vcs: Optional[str] = None
     name: Optional[str] = None
     icon: Optional[ProjectIcon] = None
@@ -185,6 +192,8 @@ class ProjectRegistryEntry(BaseModel):
     worktree: str
     source_kind: Optional[Literal["local", "git", "zip", "url", "website"]] = Field(None, alias="sourceKind")
     scope: Optional[ProjectScope] = None
+    description: str = ""
+    references: List[ProjectReference] = Field(default_factory=list)
     created_at: int = Field(alias="createdAt")
     updated_at: int = Field(alias="updatedAt")
     owner_user_id: Optional[str] = Field(None, alias="ownerUserID")
@@ -571,6 +580,8 @@ class Project:
             id=entry.id,
             worktree=entry.worktree,
             name=entry.name,
+            description=entry.description,
+            references=entry.references,
             sourceKind=entry.source_kind,
             scope=entry.scope or WORKBENCH_PROJECT_SCOPE,
             vcs=cls._detect_vcs(entry.worktree),
@@ -606,6 +617,8 @@ class Project:
         worktree: str,
         source_kind: Literal["local", "git", "zip", "url", "website"] = "local",
         scope: str = WORKBENCH_PROJECT_SCOPE,
+        description: Optional[str] = None,
+        references: Optional[List[ProjectReference]] = None,
     ) -> ProjectInfo:
         """Register an existing directory for a user."""
 
@@ -657,6 +670,10 @@ class Project:
                     and scope == WORKBENCH_PROJECT_SCOPE
                     and (removed_entry.scope or WORKBENCH_PROJECT_SCOPE) == WORKBENCH_PROJECT_SCOPE
                 ):
+                    if description is not None:
+                        removed_entry.description = description
+                    if references is not None:
+                        removed_entry.references = references
                     removed_entry.scope = scope
                     removed_entry.source_kind = source_kind
                     removed_entry.name = normalized_name
@@ -674,6 +691,8 @@ class Project:
                 entry = ProjectRegistryEntry(
                     id=project_id,
                     name=normalized_name,
+                    description=description or "",
+                    references=references or [],
                     worktree=normalized_worktree,
                     createdAt=now,
                     updatedAt=now,
@@ -836,7 +855,10 @@ class Project:
         return cls._entry_to_info(entry) if entry else None
 
     @classmethod
-    async def update(cls, project_id: str, *, owner_id: str, name: str) -> ProjectInfo:
+    async def update(
+        cls, project_id: str, *, owner_id: str, name: str,
+        description: Optional[str] = None, references: Optional[List[ProjectReference]] = None,
+    ) -> ProjectInfo:
         """Rename a registered project."""
 
         if project_id == DEFAULT_PROJECT_ID:
@@ -869,6 +891,10 @@ class Project:
                     raise ProjectNameConflictError(f"Project name '{normalized_name}' already exists")
 
                 entry.name = normalized_name
+                if description is not None:
+                    entry.description = description
+                if references is not None:
+                    entry.references = references
                 entry.updated_at = cls._now_ms()
                 cls._write_registry(owner_id, registry)
             cls.invalidate_session_stats(owner_id)
