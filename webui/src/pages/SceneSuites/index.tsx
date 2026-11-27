@@ -49,7 +49,6 @@ import SceneGroupsPanel, { SCENE_DRAG_TYPE } from './components/SceneGroupsPanel
 import SceneTable from './components/SceneTable';
 import UninstallDialog, { type UninstallMode } from './components/UninstallDialog';
 import { openSceneForUse } from './useScene';
-import { setScenePinned } from './pins';
 
 const EMPTY_GROUPS: SceneGroups = { groups: [], members: {} };
 
@@ -75,7 +74,6 @@ export default function SceneSuitesPage() {
   const [view, setView] = usePluginViewMode('scene-suites', 'cards');
   const [operations, setOperations] = useState<OperationProgress[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [pinBusyId, setPinBusyId] = useState<string | null>(null);
   const [groupDialog, setGroupDialog] = useState<GroupDialogState | null>(null);
   const [groupBusy, setGroupBusy] = useState(false);
   const [groupError, setGroupError] = useState<string | null>(null);
@@ -388,21 +386,6 @@ export default function SceneSuitesPage() {
     }
   }, [confirm, finished, t, toast, zh]);
 
-  // A pinned scene gets a tab of its own in the top navigation (the layout reads the pins from the list).
-  const togglePin = useCallback(async (suite: HubSceneSuite) => {
-    const name = displayName(suite, zh);
-    const pinned = isPinned(suite);
-    setPinBusyId(suite.id);
-    try {
-      await setScenePinned(suite.id, !pinned);
-      toast.success(pinned ? t('toast.unpinned', { name }) : t('toast.pinned', { name }));
-    } catch (err) {
-      toast.error(t('toast.pinFailed'), sceneSuiteErrorMessage(err, t('toast.pinFailed')));
-    } finally {
-      if (mounted.current) setPinBusyId(null);
-    }
-  }, [t, toast, zh]);
-
   const use = useCallback(async (suite: HubSceneSuite) => {
     try {
       await openSceneForUse(suite, navigate);
@@ -431,8 +414,7 @@ export default function SceneSuitesPage() {
     onUninstall: (suite) => { void runUninstall(suite); },
     onDelete: (suite) => { void runDelete(suite); },
     onGroup: (suite) => { setGroupError(null); setGroupDialog({ mode: 'move', suiteId: suite.id }); },
-    onPin: (suite) => { void togglePin(suite); },
-  }), [runDelete, runInstall, runUninstall, setDrawer, showProgress, toggle, togglePin]);
+  }), [runDelete, runInstall, runUninstall, setDrawer, showProgress, toggle]);
 
   const groupAction = useCallback(async (run: () => Promise<{ data: SceneGroups }>) => {
     setGroupBusy(true);
@@ -570,7 +552,7 @@ export default function SceneSuitesPage() {
               <button type="button" onClick={resetFilters} className="rounded-lg border border-gray-200 px-3 py-1.5 text-gray-700 hover:bg-gray-50">{t('filters.reset')}</button>
             </div>
           ) : view === 'list' ? (
-            <SceneTable suites={visible} running={running} busyId={busyId} pinBusyId={pinBusyId} zh={zh} handlers={handlers} />
+            <SceneTable suites={visible} running={running} busyId={busyId} zh={zh} handlers={handlers} />
           ) : (
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
               {visible.map((suite) => (
@@ -579,7 +561,6 @@ export default function SceneSuitesPage() {
                   suite={suite}
                   running={running(suite.id)}
                   busy={busyId === suite.id}
-                  pinBusy={pinBusyId === suite.id}
                   zh={zh}
                   handlers={handlers}
                   draggable
