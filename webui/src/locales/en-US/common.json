@@ -287,6 +287,8 @@
     "handlers": "handlers"
   },
   "trajectory": {
+    "collapseCalls": "Collapse model calls",
+    "expandCalls": "Expand model calls",
     "toggleCall": "Expand or collapse model call",
     "unknownModel": "Model not recorded",
     "modelDuration": "Model activity duration",

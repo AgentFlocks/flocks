@@ -136,6 +136,14 @@ it("folds model-call children and searches their content without showing timing 
   await screen.findByText("unique thought content");
   expect(screen.queryByText("step-start")).not.toBeInTheDocument();
   expect(screen.queryByText("assistant")).not.toBeInTheDocument();
+  const collapseCalls = screen.getByRole("button", { name: "trajectory.collapseCalls" });
+  const collapseTurns = screen.getByRole("button", { name: "trajectory.collapse" });
+  expect(collapseCalls.compareDocumentPosition(collapseTurns) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(collapseCalls);
+  expect(screen.queryByText("unique thought content")).not.toBeInTheDocument();
+  expect(screen.getByText("independent_tool")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "trajectory.expandCalls" }));
+  expect(screen.getByText("unique thought content")).toBeVisible();
   fireEvent.click(screen.getByLabelText("trajectory.toggleCall"));
   expect(screen.queryByText("unique thought content")).not.toBeInTheDocument();
   expect(screen.getByText("independent_tool")).toBeVisible();

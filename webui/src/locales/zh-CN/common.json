@@ -287,6 +287,8 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "collapseCalls": "折叠模型调用",
+    "expandCalls": "展开模型调用",
     "toggleCall": "展开或折叠模型调用",
     "unknownModel": "模型未记录",
     "modelDuration": "模型活动耗时",

@@ -90,6 +90,8 @@ export default function SessionTrajectory({
 
   const [collapsedCalls, setCollapsedCalls] = useState<Set<string>>(new Set());
   const records = useMemo(() => projectCalls(page?.records ?? []), [page]);
+  const modelCalls = records.filter(record => record.kind === "model-call" && (record.childCount ?? 0) > 0);
+  const allCallsCollapsed = modelCalls.length > 0 && modelCalls.every(record => collapsedCalls.has(record.id));
   const selected = records.find((record) => record.id === selectedID);
   const filtered = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
@@ -292,6 +294,14 @@ export default function SessionTrajectory({
             />
             {tr("live")}
           </label>
+          <button
+            type="button"
+            className={button}
+            disabled={modelCalls.length === 0}
+            onClick={() => setCollapsedCalls(new Set(allCallsCollapsed ? [] : modelCalls.map(record => record.id)))}
+          >
+            {tr(allCallsCollapsed ? "expandCalls" : "collapseCalls")}
+          </button>
           <button
             className={button}
             onClick={() =>
