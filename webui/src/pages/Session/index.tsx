@@ -32,6 +32,7 @@ import LoadingSpinner from '@/components/common/LoadingSpinner';
 import { useToast } from '@/components/common/Toast';
 import SessionChat, { buildInstructionDisplayText, type ComposerPrefill, type PromptDisplayOptions, type SendWelcomePrompt, type SSEChatEvent, type SSEConnectionStatus } from '@/components/common/SessionChat';
 import SessionContextPanel from './SessionContextPanel';
+import SessionTrajectory from '@/components/common/SessionTrajectory';
 import { getInitialSidePanelWidth, getMaxSidePanelWidth, SIDE_PANEL_MIN_WIDTH } from '@/components/common/sidePanelSizing';
 import SuiteInstallProgressPanel, {
   applySuiteInstallProgressEvent,
@@ -1814,7 +1815,8 @@ export default function SessionPage() {
           )}
           {activeChatSessionId && <SSEStatusIndicator status={sseStatus} t={t} />}
 
-          <div className="ml-auto flex items-center">
+          <div className="ml-auto flex items-center gap-1">
+            {activeChatSessionId && <SessionTrajectory key={activeChatSessionId} sessionId={activeChatSessionId} />}
             <button
               type="button"
               disabled={!activeChatSessionId}

@@ -46,9 +46,10 @@ export default function SessionTrajectory({
         title={t("trajectory.title")}
         aria-label={t("trajectory.title")}
         onClick={() => setOpen(true)}
-        className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+        className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text"
       >
-        <Activity size={16} />
+        <Activity className="h-3.5 w-3.5" />
+        <span>{t("trajectory.title")}</span>
       </button>
       {open &&
         createPortal(
