@@ -1,3 +1,4 @@
+import SessionTrajectory from './SessionTrajectory';
 /**
  * SessionChat — shared Agent Session conversation component.
  *
@@ -5583,6 +5584,7 @@ export default function SessionChat({
                   <div className="mx-1 h-4 w-px bg-zinc-200 dark:bg-zinc-800 shrink-0" />
 
                   {toolbarSlot}
+                  {sessionId && <SessionTrajectory sessionId={sessionId} />}
 
                   <ExtensionSlot
                     name="chat.composer"

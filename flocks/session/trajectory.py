@@ -1,0 +1,104 @@
+"""Read-only trajectory projection of canonical messages (including compacted history).
+
+Inspired by DeepSeek Harness' ledger/inspector separation. No provider calls,
+message mutations, or inference of missing timing are performed here.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from flocks.session.message import Message, MessageWithParts
+
+
+def _timing(time: dict[str, Any], start_key: str = "start", end_key: str = "end") -> dict[str, Any]:
+    start, end = time.get(start_key), time.get(end_key)
+    start = start if isinstance(start, (int, float)) else None
+    end = end if isinstance(end, (int, float)) else None
+    return {
+        "start": start,
+        "end": end,
+        "durationMs": end - start if start is not None and end is not None and end >= start else None,
+    }
+
+
+def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
+    records = []
+    turn_id = None
+    for message in messages:
+        info = message.info.model_dump(mode="json", by_alias=True)
+        if info["role"] == "user":
+            turn_id = info["id"]
+        turn = info.get("parentID") or turn_id or info["id"]
+        timing = _timing(info.get("time") or {}, "created", "completed")
+        parts = [part.model_dump(mode="json", by_alias=True) for part in message.parts]
+        text = "\n".join(p.get("text", "") for p in parts if p["type"] == "text")
+        status = (
+            "error"
+            if info.get("error")
+            else "completed"
+            if info["role"] == "user" or timing["end"] is not None
+            else "pending"
+        )
+        base = {
+            "sessionID": info["sessionID"],
+            "messageID": info["id"],
+            "turnID": turn,
+            "archived": bool(info.get("compacted")),
+        }
+        records.append(
+            {
+                **base,
+                "id": info["id"],
+                "kind": info["role"],
+                "title": info["role"],
+                "text": text,
+                "status": status,
+                **timing,
+                "tokens": info.get("tokens"),
+                "cost": info.get("cost"),
+                "raw": {"info": info, "parts": [p for p in parts if p["type"] in ("text", "file")]},
+            }
+        )
+        for part in parts:
+            kind = part["type"]
+            if kind == "text":
+                continue
+            state = part.get("state") or {}
+            part_time = state.get("time") if kind == "tool" else part.get("time")
+            detail = _timing(part_time or {})
+            records.append(
+                {
+                    **base,
+                    "id": part["id"],
+                    "kind": kind,
+                    "title": part.get("tool") or part.get("filename") or kind,
+                    "text": part.get("text", ""),
+                    "status": state.get("status", "recorded"),
+                    **detail,
+                    "input": state.get("input"),
+                    "output": state.get("output"),
+                    "error": state.get("error"),
+                    "callID": part.get("callID"),
+                    "raw": part,
+                }
+            )
+    return records
+
+
+async def read_trajectory(session_id: str, *, before: str | None = None, limit: int = 50) -> dict[str, Any]:
+    messages, older, cursor, newer, next_cursor = await Message.list_page_with_parts(
+        session_id,
+        limit=limit,
+        before=before,
+        include_archived=True,
+    )
+    return {
+        "sessionID": session_id,
+        "records": project_records(messages),
+        "hasOlder": older,
+        "before": cursor,
+        "hasNewer": newer,
+        "after": next_cursor,
+        "messageCount": len(messages),
+    }
