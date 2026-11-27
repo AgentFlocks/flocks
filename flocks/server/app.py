@@ -511,6 +511,14 @@ async def _serving_lifespan(app: FastAPI):
     except Exception as e:
         log.warning("webui_pages.watcher.init_failed", {"error": str(e)})
 
+    # Scenes an earlier version left at 待配置 though they ask for no configuration are checked once.
+    try:
+        from flocks.hub.scenes.service import check_waiting_scenes
+
+        _schedule_startup_phase(app, log, "hub.scenes.check_waiting", check_waiting_scenes)
+    except Exception as e:
+        log.warning("hub.scenes.check_waiting.init_failed", {"error": str(e)})
+
     # Start Channel Gateway (connect enabled IM channels)
     try:
         from flocks.channel.gateway.manager import default_manager
