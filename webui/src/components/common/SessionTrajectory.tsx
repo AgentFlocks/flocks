@@ -518,8 +518,11 @@ export default function SessionTrajectory({
                         </button>
                       ) : (
                         <div
-                          className={`flex items-stretch ${r.parentCallID ? "ml-7 border-l border-zinc-200 dark:border-zinc-700" : ""}`}
+                          className={`relative flex items-stretch ${r.parentCallID ? "ml-12 border-l-2 border-violet-200 bg-violet-50/30 pl-5 dark:border-violet-800 dark:bg-violet-950/10" : ""}`}
                         >
+                          {r.parentCallID && (
+                            <span aria-hidden="true" className="pointer-events-none absolute left-0 top-5 w-5 border-t-2 border-violet-200 dark:border-violet-800" />
+                          )}
                           {r.kind === "model-call" && (
                             <button
                               type="button"
