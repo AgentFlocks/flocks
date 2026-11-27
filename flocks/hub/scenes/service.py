@@ -748,16 +748,69 @@ async def after_install(
         instance = await store.update_instance(suite_id, change)
         if not was_installed_before:
             await _enable_workspace(suite_id, True)
-            # Only a scene with something to fill in waits for its configuration (待配置).
-            try:
-                if await _nothing_to_fill(instance):
-                    await _run_validation(suite_id, None, record_operation=False)
-            except Exception as exc:  # noqa: BLE001 - the install stands; it waits for a check as before
-                log.warning("hub.scenes.first_check_failed", {"suite": suite_id, "error": str(exc)})
         elif had_instance_before:
             # The reinstalled page package registers its workspace switched on:
             # a scene switched off stays off.
             await _enable_workspace(suite_id, instance.enabled)
+        # Only a scene with something to fill in waits for its configuration (待配置): a first
+        # install, and a repair of one an earlier version left waiting.
+        await _check_when_nothing_to_fill(suite_id)
+
+
+async def _check_when_nothing_to_fill(suite_id: str, *, keep_failure: bool = True) -> None:
+    """A scene still waiting for its configuration (待配置) is checked at once when its installed
+    version asks for nothing: only one with something to fill in waits.  Caller holds the scene's lock.
+
+    The scene's own switch being off does not fail this check: the scene shows as off, not as
+    failed, and switching it on checks it again with the switch counted (``set_enabled``).  Only
+    that switch, the one the gate reads (``_runtime_block_once``): a scene switched on but shown off
+    for its workspace is checked in full.  A check that cannot run leaves the scene waiting as
+    before; with *keep_failure* False so does one that does not pass (the pass over what earlier
+    versions left, at startup).
+    """
+    try:
+        instance = await store.get_instance(suite_id)
+        if instance is None or instance.configState != "unconfigured":
+            return
+        if await _nothing_to_fill(instance):
+            await _run_validation(
+                suite_id, None, record_operation=False, switch_counts=instance.enabled, keep_failure=keep_failure,
+            )
+    except Exception as exc:  # noqa: BLE001 - what was done stands; it waits for a check as before
+        # Neither the scene nor the error's own words: every signed-in user reads the log, and the
+        # scene may be one only its owner sees.
+        log.warning("hub.scenes.first_check_failed", {"error_type": type(exc).__name__})
+
+
+async def check_waiting_scenes() -> list[str]:
+    """Startup: scenes an earlier version left waiting for a configuration they do not ask for
+    (待配置 with nothing to fill in) are checked once; returns the ones that passed.
+
+    Only a first install was checked that way (since 11-26); a scene installed before, or switched
+    off then, kept waiting.  One whose check does not pass here stays as it was.
+    """
+    passed: list[str] = []
+    for suite_id, instance in (await store.list_instances()).items():
+        if instance.configState != "unconfigured":
+            continue
+        async with scene_lock(suite_id):
+            if suite_id in _RUNNING_OPERATIONS:
+                continue
+            await _check_when_nothing_to_fill(suite_id, keep_failure=False)
+            current = await store.get_instance(suite_id)
+        if current is not None and current.configState == "validated":
+            passed.append(suite_id)
+            # A page opened before this ended still shows the scene waiting: told to read again.
+            # A scene not everyone sees is not named (publish_changed), and an event with no user
+            # behind it reaches administrators only: anyone else sees it on their next refresh.
+            try:
+                hub_access.contents_changed()
+                await publish_changed(suite_id, "validate")
+            except Exception as exc:  # noqa: BLE001 - the check stands; (no scene in the log, as below)
+                log.warning("hub.scenes.notify_failed", {"error_type": type(exc).__name__})
+    if passed:
+        log.info("hub.scenes.waiting_checked", {"count": len(passed)})  # how many, not which (see above)
+    return passed
 
 
 async def _nothing_to_fill(instance: SceneInstance) -> bool:
@@ -814,6 +867,8 @@ async def _commit_update(
     await _apply_prepared(suite_id, version, secret_keys)
     if instance.configState in {"validated", "failed", "pending"}:
         return await _run_validation(suite_id, None, record_operation=False)
+    # Still waiting for its configuration: no longer when the new version asks for nothing.
+    await _check_when_nothing_to_fill(suite_id)
     return None
 
 
@@ -1225,6 +1280,10 @@ async def set_enabled(suite_id: str, enabled: bool, user: Any) -> SceneSuiteEntr
                 await _enable_workspace(suite_id, enabled)
             if checked:
                 await _run_validation(suite_id, None, record_operation=False)
+            else:
+                # Still waiting for its configuration: no longer when it has nothing to fill in.
+                # (Switching off never marks a scene failed: it stays waiting if its check does not pass.)
+                await _check_when_nothing_to_fill(suite_id, keep_failure=enabled)
         await finish_record(record, "success")
     await notify_changed(suite_id, "enable" if enabled else "disable")
     return await get_suite(suite_id, user)
@@ -1516,10 +1575,14 @@ async def validate(suite_id: str, user: Any) -> SceneValidationResult:
     return result
 
 
-async def _run_validation(suite_id: str, user: Any, *, record_operation: bool = True) -> SceneValidationResult:
+async def _run_validation(
+    suite_id: str, user: Any, *, record_operation: bool = True, switch_counts: bool = True, keep_failure: bool = True,
+) -> SceneValidationResult:
     """The minimal run check: installed and complete, licensed, on, configured as declared, entry present.
 
-    It runs no business task and reaches no external system.
+    It runs no business task and reaches no external system.  *switch_counts* False: a scene
+    that is off is checked for the rest only (see ``_check_when_nothing_to_fill``); *keep_failure*
+    False: a check that does not pass is answered and nothing is written.
     """
     from flocks.contracts.webui.store import WebUIPagesStore
 
@@ -1544,13 +1607,10 @@ async def _run_validation(suite_id: str, user: Any, *, record_operation: bool = 
             ok=not entry.locked,
             detail="场景未获得有效授权" if entry.locked else None,
         ),
-        SceneCheck(
-            id="enabled",
-            label="已启用",
-            ok=entry.enabled is not False,
-            detail="场景已停用，请先启用" if entry.enabled is False else None,
-        ),
     ]
+    off = entry.enabled is False
+    if switch_counts or not off:
+        checks.append(SceneCheck(id="enabled", label="已启用", ok=not off, detail="场景已停用，请先启用" if off else None))
     declaration = declared.declaration
     if declared.error:
         checks.append(SceneCheck(id="declaration", label="配置声明", ok=False, detail=declared.error))
@@ -1591,10 +1651,12 @@ async def _run_validation(suite_id: str, user: Any, *, record_operation: bool = 
         configVersion=stored.current,
         packageVersion=entry.installedVersion,
         checks=checks,
-        message="验证通过，可以使用" if ok else "验证未通过：" + "；".join(
+        message=("验证通过，启用后可以使用" if off else "验证通过，可以使用") if ok else "验证未通过：" + "；".join(
             check.detail or check.label for check in checks if not check.ok
         ),
     )
+    if not ok and not keep_failure:
+        return result
     record = await start_record(suite_id, "validate", user, from_version=entry.installedVersion) if record_operation else None
 
     def change(instance: SceneInstance) -> SceneInstance:

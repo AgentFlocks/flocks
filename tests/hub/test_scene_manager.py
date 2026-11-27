@@ -39,6 +39,10 @@ Case list (编号 | 场景):
        goes leaves its place
   SM48 a first install waits for its configuration (待配置) only when something is to be filled in:
        nothing declared, no fields, or none required is checked at once and ready to use
+  SM50 a scene still waiting for its configuration (待配置) that asks for nothing is checked wherever
+       it is next touched (a repair, an update, the switch) and once at startup (what an earlier
+       version left); being switched off does not fail that check, and one with something to fill
+       in keeps waiting
   SM49 卸载并删除: a policy deletes a custom scene it lists deletable, only for a maintainer who may
        see it, once no copy is installed and no other operation runs on it; its refusal is answered
        as it said; with no policy nothing is deletable; a deleted private scene is not named
@@ -493,6 +497,213 @@ async def test_first_install_stands_when_its_check_cannot_run(scene_root, secret
         suite = await _suite(client)
     assert installed.status_code == 200, installed.text
     assert suite["installed"] is True and suite["configState"] == "unconfigured"
+
+
+NOTHING_TO_FILL = {"schemaVersion": "scene.config.v1", "fields": []}
+
+
+async def _left_waiting(**update) -> None:
+    """The instance as an earlier version left it: installed, never checked (待配置)."""
+    from flocks.hub.scenes import store
+
+    await store.update_instance(SUITE, lambda current: current.model_copy(update={
+        "configState": "unconfigured", "validation": None, "validatedConfigVersion": None, "validatedPackageVersion": None, **update,
+    }))
+
+
+@pytest.mark.parametrize("declaration, state", [
+    (None, "validated"), (NOTHING_TO_FILL, "validated"), (DECLARATION, "unconfigured"),
+], ids=["undeclared", "no-fields", "required-field"])
+async def test_sm50_scenes_an_earlier_version_left_waiting_are_checked_at_startup(scene_root, secrets, monkeypatch, declaration, state):
+    from flocks.hub.scenes import service
+
+    told: list[tuple[str, str]] = []
+    real_publish = service.publish_changed
+
+    async def publish(suite_id, action, **kwargs):
+        told.append((suite_id, action))
+        await real_publish(suite_id, action, **kwargs)
+
+    async with _client() as client:
+        _write_root(scene_root, declaration=declaration)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        await _left_waiting()
+        assert (await _suite(client))["configState"] == "unconfigured"
+        monkeypatch.setattr(service, "publish_changed", publish)
+        passed = await service.check_waiting_scenes()
+        # Pages already open are told to read the list again, only for what changed.
+        assert told == ([(SUITE, "validate")] if state == "validated" else [])
+        suite = await _suite(client)
+        records = (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()
+    assert suite["configState"] == state and suite["configured"] is (state == "validated")
+    assert passed == ([SUITE] if state == "validated" else [])
+    # Nobody asked for it: no operation of its own in the scene's records.
+    assert [item["type"] for item in records["items"]] == ["install"]
+    # Run again (the next start): nothing left to do.
+    assert await service.check_waiting_scenes() == []
+
+
+async def test_sm50_a_waiting_scene_switched_off_is_not_failed_for_being_off(scene_root, secrets):
+    """Left waiting and switched off: it shows as off, not as waiting nor as failed; it stays closed,
+    and switching it on checks it with the switch counted."""
+    from flocks.hub.scenes import service
+
+    async with _client() as client:
+        _write_root(scene_root, declaration=None)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        await _left_waiting(enabled=False)
+        assert await service.check_waiting_scenes() == [SUITE]
+        off = await _suite(client)
+        config = (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()
+        refused = await client.post(f"/hub/scene-suites/{SUITE}/use")
+        on = await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": True})
+        used = await client.post(f"/hub/scene-suites/{SUITE}/use")
+    assert (off["enabled"], off["configState"], off["configured"]) == (False, "validated", True)
+    assert [check["id"] for check in config["validation"]["checks"]] == ["installed", "licence", "declaration", "entry"]
+    assert config["validation"]["message"] == "验证通过，启用后可以使用"
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "scene_disabled"
+    assert on.status_code == 200 and (on.json()["enabled"], on.json()["configState"]) == (True, "validated")
+    assert used.status_code == 200
+
+
+@pytest.mark.parametrize("declaration, state", [(None, "validated"), (DECLARATION, "unconfigured")], ids=["nothing-to-fill", "required-field"])
+async def test_sm50_the_switch_checks_a_waiting_scene_that_asks_for_nothing(scene_root, secrets, declaration, state):
+    async with _client() as client:
+        _write_root(scene_root, declaration=declaration)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        await _left_waiting()
+        off = await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})
+        assert off.status_code == 200 and (off.json()["enabled"], off.json()["configState"]) == (False, state)
+        await _left_waiting()
+        on = await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": True})
+        assert on.status_code == 200 and (on.json()["enabled"], on.json()["configState"]) == (True, state)
+        kinds = [item["type"] for item in (await client.get(f"/hub/scene-suites/{SUITE}/records")).json()["items"]]
+    # The check is part of the switch, not an operation of its own.
+    assert kinds == ["enable", "disable", "install"]
+
+
+async def test_sm50_a_repair_and_an_update_check_a_waiting_scene_that_asks_for_nothing(scene_root, secrets):
+    async with _client() as client:
+        _write_root(scene_root, declaration=None)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        await _left_waiting()
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await _suite(client))["configState"] == "validated"
+        # Switched off and left waiting, then updated: the new version asks for nothing either.
+        await _left_waiting(enabled=False)
+        _write_root(scene_root, suite_version="1.1.0", declaration=NOTHING_TO_FILL)
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        suite = await _suite(client)
+    assert updated.status_code == 200, updated.text
+    assert (suite["installedVersion"], suite["enabled"], suite["configState"]) == ("1.1.0", False, "validated")
+
+
+async def test_sm50_a_startup_check_that_does_not_pass_leaves_the_scene_as_it_was(scene_root, secrets, monkeypatch):
+    """At startup nobody is there to read a failure: a scene whose check does not pass, or cannot
+    run, keeps waiting as before (the switch and a repair do write what they find)."""
+    from flocks.hub import installer
+    from flocks.hub.scenes import service
+
+    _write_root(scene_root, declaration=None)
+    _add_workspace(scene_root, _NO_TITLE, optional=True)
+    monkeypatch.setattr(installer, "_build_webui_pages", lambda *args: None)
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        assert (await _suite(client))["configState"] == "failed"  # its workspace is not there (SM48)
+        await _left_waiting()
+        assert await service.check_waiting_scenes() == []
+        assert (await _suite(client))["configState"] == "unconfigured"
+
+        async def broken(*args, **kwargs):
+            raise OSError("configuration store unreadable")
+
+        # (only this stub is taken back: the fixtures' own patches -- the temporary home and
+        # directories -- stay for the requests that follow)
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_nothing_to_fill", broken)
+            assert await service.check_waiting_scenes() == []
+        assert (await _suite(client))["configState"] == "unconfigured"
+        # Switching it off does not mark it failed either; switching it on says what it finds.
+        off = await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": False})
+        assert (off.json()["enabled"], off.json()["configState"]) == (False, "unconfigured")
+        on = await client.post(f"/hub/scene-suites/{SUITE}/enabled", json={"enabled": True})
+        assert (on.json()["enabled"], on.json()["configState"]) == (True, "failed")
+
+
+async def test_sm50_the_startup_check_leaves_a_scene_in_an_operation_to_it(scene_root, secrets):
+    from flocks.hub.scenes import service
+
+    async with _client() as client:
+        _write_root(scene_root, declaration=None)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        # (what an interrupted first install left on the instance does not keep it from the check)
+        await _left_waiting(pendingInstall="op_interrupted")
+        # Being installed, updated or uninstalled: left to that operation, checked once it is free.
+        operation = service.claim_operation(SUITE)
+        try:
+            assert await service.check_waiting_scenes() == []
+            assert (await _suite(client))["configState"] == "unconfigured"
+        finally:
+            service.release_operation(SUITE, operation)
+        assert await service.check_waiting_scenes() == [SUITE]
+        assert (await _suite(client))["configState"] == "validated"
+
+
+async def test_sm50_a_scene_shown_off_for_its_workspace_is_not_passed_as_off(scene_root, secrets, monkeypatch):
+    """The scene's own switch is on while its workspace is off on its own (the list shows it off):
+    only the scene's own switch is left out of the check, so this one is not passed -- and its pages
+    stay closed (the gate reads the scene's switch, not the workspace's manifest)."""
+    from flocks.hub.scenes import service, store
+
+    async with _client() as client:
+        _write_root(scene_root, declaration=None)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        await _left_waiting()
+        real = service._all_suites
+
+        async def workspace_off():
+            return [entry.model_copy(update={"enabled": False}) if entry.id == SUITE else entry for entry in await real()]
+
+        monkeypatch.setattr(service, "_all_suites", workspace_off)
+        assert await service.check_waiting_scenes() == []
+        instance = await store.get_instance(SUITE)
+        assert (instance.enabled, instance.configState) == (True, "unconfigured")
+        block = await service.runtime_block(SUITE)
+        assert block is not None and block[1] == "scene_not_configured", block
+
+
+async def test_sm50_the_startup_check_names_no_scene_in_the_log(scene_root, secrets, monkeypatch):
+    """Every signed-in user reads the system log; a scene may be one only its owner sees."""
+    from flocks.hub.scenes import service
+
+    lines: list[str] = []
+
+    class Recorder:
+        def __getattr__(self, level):
+            return lambda event, fields=None: lines.append(f"{level} {event} {fields!r}")
+
+    async with _client() as client:
+        _write_root(scene_root, declaration=None)
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        monkeypatch.setattr(service, "log", Recorder())
+        await _left_waiting()
+        assert await service.check_waiting_scenes() == [SUITE]
+        await _left_waiting()
+
+        async def broken(*args, **kwargs):
+            raise OSError(f"/data/scenes/{SUITE}/config unreadable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_nothing_to_fill", broken)
+            assert await service.check_waiting_scenes() == []
+        # Telling the open pages fails: the check stands, and that goes into the log without the scene too.
+        await _left_waiting()
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "publish_changed", broken)
+            assert await service.check_waiting_scenes() == [SUITE]
+    for event in ("waiting_checked", "first_check_failed", "notify_failed"):
+        assert any(event in line for line in lines), (event, lines)
+    assert not [line for line in lines if SUITE in line], lines
 
 
 def test_changelog_and_value_checks():
