@@ -287,6 +287,8 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "chat": "会话",
+    "view": "会话视图",
     "title": "会话轨迹",
     "records": "条记录",
     "export": "导出当前页 JSON",

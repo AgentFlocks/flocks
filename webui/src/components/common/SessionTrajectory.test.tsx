@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { getTrajectory, type TrajectoryPage } from "@/api/trajectory";
-import { TrajectoryDialog } from "./SessionTrajectory";
+import SessionTrajectory from "./SessionTrajectory";
 vi.mock("@/api/trajectory", () => ({ getTrajectory: vi.fn() }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -49,14 +49,11 @@ const page: TrajectoryPage = {
 };
 beforeEach(() => {
   vi.mocked(getTrajectory).mockResolvedValue(page);
-  HTMLDialogElement.prototype.showModal = function () {
-    this.setAttribute("open", "");
-  };
   HTMLElement.prototype.scrollTo = vi.fn();
 });
 afterEach(() => vi.clearAllMocks());
 it("searches folded tool inputs, opens details and preserves raw payloads", async () => {
-  render(<TrajectoryDialog sessionId="ses_1" onClose={vi.fn()} />);
+  render(<SessionTrajectory sessionId="ses_1" />);
   await screen.findByText("test_tool");
   fireEvent.click(screen.getByText("trajectory.collapse"));
   expect(screen.queryByText("test_tool")).not.toBeInTheDocument();
@@ -69,7 +66,7 @@ it("searches folded tool inputs, opens details and preserves raw payloads", asyn
   expect(screen.getByText(/"raw": true/)).toBeInTheDocument();
 });
 it("paginates older history and returns to live latest page", async () => {
-  render(<TrajectoryDialog sessionId="ses_1" onClose={vi.fn()} />);
+  render(<SessionTrajectory sessionId="ses_1" />);
   await screen.findByText("test_tool");
   fireEvent.click(screen.getByText("trajectory.older"));
   await waitFor(() =>
@@ -92,7 +89,7 @@ it("paginates older history and returns to live latest page", async () => {
 });
 it("shows request failures and retries without hiding the error", async () => {
   vi.mocked(getTrajectory).mockRejectedValueOnce(new Error("network offline"));
-  render(<TrajectoryDialog sessionId="ses_1" onClose={vi.fn()} />);
+  render(<SessionTrajectory sessionId="ses_1" />);
   expect(await screen.findByRole("alert")).toHaveTextContent("network offline");
   fireEvent.click(screen.getByLabelText("trajectory.refresh"));
   await screen.findByText("test_tool");

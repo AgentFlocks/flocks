@@ -1,12 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import {
   Activity,
   ChevronDown,
   ChevronRight,
   Download,
   RefreshCw,
-  X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -32,48 +30,9 @@ const colors: Record<string, string> = {
   tool: "bg-emerald-500",
 };
 
-export default function SessionTrajectory({
-  sessionId,
-}: {
-  sessionId: string;
-}) {
-  const { t } = useTranslation("common");
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button
-        type="button"
-        title={t("trajectory.title")}
-        aria-label={t("trajectory.title")}
-        onClick={() => setOpen(true)}
-        className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text"
-      >
-        <Activity className="h-3.5 w-3.5" />
-        <span>{t("trajectory.title")}</span>
-      </button>
-      {open &&
-        createPortal(
-          <TrajectoryDialog
-            key={sessionId}
-            sessionId={sessionId}
-            onClose={() => setOpen(false)}
-          />,
-          document.body,
-        )}
-    </>
-  );
-}
-
-export function TrajectoryDialog({
-  sessionId,
-  onClose,
-}: {
-  sessionId: string;
-  onClose: () => void;
-}) {
+export default function SessionTrajectory({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation("common");
   const tr = (key: string) => t(`trajectory.${key}`);
-  const dialog = useRef<HTMLDialogElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState<TrajectoryPage | null>(null);
   const [before, setBefore] = useState<string>();
@@ -87,14 +46,6 @@ export function TrajectoryDialog({
   const [selectedID, setSelectedID] = useState<string>();
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [tab, setTab] = useState<"summary" | "raw">("summary");
-
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    dialog.current?.showModal();
-    return () => {
-      previous?.focus();
-    };
-  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -219,14 +170,9 @@ export function TrajectoryDialog({
   const button =
     "rounded-lg border border-zinc-200 px-3 py-1.5 text-xs hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-800";
   return (
-    <dialog
-      ref={dialog}
-      onCancel={(e) => {
-        e.preventDefault();
-        onClose();
-      }}
+    <section
       aria-label={tr("title")}
-      className="fixed inset-0 m-auto h-[90dvh] w-[96vw] max-w-[1440px] max-h-none rounded-2xl border border-zinc-200 bg-white p-0 text-zinc-900 shadow-2xl backdrop:bg-black/50 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+      className="min-h-0 w-full flex-1 overflow-hidden bg-ui-canvas text-ui-text"
     >
       <div className="flex h-full min-h-0 flex-col">
         <header className="flex flex-wrap items-center gap-3 border-b border-zinc-200 px-5 py-4 dark:border-zinc-800">
@@ -252,13 +198,6 @@ export function TrajectoryDialog({
               aria-label={tr("refresh")}
             >
               <RefreshCw size={15} />
-            </button>
-            <button
-              className={button}
-              onClick={onClose}
-              aria-label={tr("close")}
-            >
-              <X size={16} />
             </button>
           </div>
         </header>
@@ -553,6 +492,6 @@ export function TrajectoryDialog({
           </aside>
         </div>
       </div>
-    </dialog>
+    </section>
   );
 }
