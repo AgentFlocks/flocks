@@ -15,7 +15,8 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
   for (const record of source) {
     if (record.kind === "step-start" || record.kind === "step-finish") continue;
     if (record.kind !== "assistant") {
-      if (!calls.has(record.messageID)) result.push({ ...record });
+      if (record.kind !== "reasoning" || !calls.has(record.messageID))
+        result.push({ ...record });
       continue;
     }
     const related = source.filter(
@@ -59,8 +60,8 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
           : null
         : record.durationMs,
       childCount:
-        related.filter((r) => !["step-start", "step-finish"].includes(r.kind))
-          .length + (record.text ? 1 : 0),
+        related.filter((r) => r.kind === "reasoning").length +
+        (record.text ? 1 : 0),
       raw: {
         message: record.raw,
         activity: related
@@ -70,7 +71,7 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
     });
     result.push(
       ...related
-        .filter((r) => !["step-start", "step-finish"].includes(r.kind))
+        .filter((r) => r.kind === "reasoning")
         .map((r) => ({ ...r, parentCallID: record.id })),
     );
     if (record.text)

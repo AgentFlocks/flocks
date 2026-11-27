@@ -23,7 +23,7 @@ const record = (
   ...extra,
 });
 
-it("groups model timing, reasoning, tools and reply without duplicate assistant rows or tokens", () => {
+it("groups reasoning and reply under model calls while keeping tools as peers", () => {
   const source = [
     record("msg1", "assistant", {
       text: "answer",
@@ -39,12 +39,17 @@ it("groups model timing, reasoning, tools and reply without duplicate assistant 
   expect(result.map((r) => r.kind)).toEqual([
     "model-call",
     "reasoning",
-    "tool",
     "reply",
+    "tool",
   ]);
-  expect(result.slice(1).every((r) => r.parentCallID === "msg1")).toBe(true);
+  expect(
+    result
+      .filter((r) => r.kind === "reasoning" || r.kind === "reply")
+      .every((r) => r.parentCallID === "msg1"),
+  ).toBe(true);
+  expect(result.find((r) => r.kind === "tool")?.parentCallID).toBeUndefined();
   expect(result[0].model).toBe("provider / model");
-  expect(result[0].childCount).toBe(3);
+  expect(result[0].childCount).toBe(2);
   expect(result.filter((r) => r.tokens)).toHaveLength(1);
   expect(JSON.stringify(source)).toBe(original);
 });
