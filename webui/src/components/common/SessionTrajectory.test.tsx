@@ -260,3 +260,18 @@ it("shows model failures without a reply in failed-only mode and preserves flat 
   expect(screen.getByRole("heading", { name: "model-error" })).toBeVisible();
   expect(screen.getByText(/model disconnected/, { selector: "pre" })).toBeVisible();
 });
+
+it("zooms the timeline and scopes records to a selected segment without removing overview events", async () => {
+  vi.mocked(getTrajectory).mockResolvedValue({ ...page, records: [page.records[0], { ...page.records[0], id:"other", title:"later_tool", start:20000,end:21000 }] });
+  render(<SessionTrajectory sessionId="ses_1" />);
+  await screen.findByText("later_tool");
+  const overview=screen.getByLabelText("trajectory.overview");
+  const width=(overview.firstElementChild as HTMLElement).style.width;
+  fireEvent.click(screen.getByRole("button",{name:"trajectory.zoomIn"}));
+  expect(parseFloat((overview.firstElementChild as HTMLElement).style.width)).toBeGreaterThan(parseFloat(width));
+  fireEvent.click(screen.getByRole("button",{name:"trajectory.activitySegment 1"}));
+  expect(screen.queryByText("later_tool")).not.toBeInTheDocument();
+  expect(screen.getByRole("button",{name:/later_tool/})).toBeVisible();
+  fireEvent.click(screen.getByRole("button",{name:"trajectory.resetTimeline"}));
+  expect(screen.getByText("later_tool")).toBeVisible();
+});

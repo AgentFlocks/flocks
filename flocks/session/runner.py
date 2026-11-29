@@ -5202,6 +5202,11 @@ class SessionRunner:
                         model_id=self.model_id,
                     )
 
+                # Ignore role/usage/heartbeat frames: first output means observed
+                # reasoning, text, or tool-call content from the provider stream.
+                if (getattr(chunk, "delta", None) or getattr(chunk, "reasoning", None)
+                        or getattr(chunk, "tool_calls", None)):
+                    await model_activity.note_output()
                 chunk_finish = getattr(chunk, 'finish_reason', None)
                 if chunk_finish:
                     stream_finish_reason = chunk_finish
@@ -5460,6 +5465,7 @@ class SessionRunner:
             self._release_budget_slot("stream_finished")
             try:
                 await model_activity.stop()
+                await model_activity.finish_request()
             finally:
                 # Every way out of the stream passes here. A stop landing on
                 # an await of the error branch, or on this one after the

@@ -7,6 +7,8 @@ export function totalInputTokens(tokens: TrajectoryRecord["tokens"]): number {
 
 export interface CallRecord extends TrajectoryRecord {
   model?: string;
+  ttftMs?: number | null;
+  generationMs?: number | null;
   attachments?: TrajectoryRecord[];
   phaseUsage?: { value: number | null; scope: "phase" | "call" };
   timingSpans?: Array<{ start: number; end: number | null }>;
@@ -100,13 +102,17 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
     // Resumed activity after tools and the full request window are not prefixes.
     const firstActivity = activity.find((r) => r.start === start);
     const firstOutput = observed.length ? Math.min(...observed) : null;
-    const end =
+    const inferredEnd =
       start != null &&
       !missingOutputTiming &&
       firstOutput != null &&
       (firstActivity?.end == null || firstOutput <= firstActivity.end)
         ? firstOutput
         : null;
+    const end = record.modelTiming
+      ? (record.modelTiming.firstOutput != null && start != null && record.modelTiming.firstOutput >= start
+          ? record.modelTiming.firstOutput : null)
+      : inferredEnd;
     result.push({
       ...record,
       id: `${record.id}:preprocessing`,
@@ -114,6 +120,10 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
       title: "preprocessing",
       text: "",
       error: end == null ? record.error : undefined,
+      ttftMs: record.modelTiming?.firstOutput != null
+        ? Math.max(0, record.modelTiming.firstOutput - record.modelTiming.requestStart) : null,
+      generationMs: record.modelTiming?.finished && record.modelTiming.firstOutput != null && record.modelTiming.lastOutput != null && activity.length > 0 && activity.every(a => a.start != null && a.end != null)
+        ? activity.reduce((sum, a) => sum + Math.max(0, Math.min(a.end!, record.modelTiming!.lastOutput!) - Math.max(a.start!, record.modelTiming!.firstOutput!)), 0) : null,
       model: [info?.providerID, info?.modelID].filter(Boolean).join(" / "),
       start,
       end,

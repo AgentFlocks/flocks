@@ -59,3 +59,9 @@ export function elapsedLabel(ms: number): string {
   if (minutes < 60) return `${minutes} min ${seconds % 60} s`;
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }
+
+/** Inclusive interval overlap; missing timing is not invented. */
+export function overlapsRange(record: TrajectoryRecord & { timingSpans?: Array<{ start: number; end: number | null }> }, range: { start: number; end: number }): boolean {
+  const spans = record.timingSpans ?? (record.start == null ? [] : [{ start: record.start, end: record.end }]);
+  return spans.some(s => s.start <= range.end && (s.end ?? s.start) >= range.start);
+}

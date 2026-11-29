@@ -1,6 +1,10 @@
+import TrajectoryRequest from "./TrajectoryRequest";
+import { requestSnapshot } from "./trajectoryInputs";
+import TrajectoryRangeTrack, { type TimeRange } from "./TrajectoryRangeTrack";
 import { totalInputTokens, projectCalls, type CallRecord } from "./trajectoryCalls";
 import {
   trajectorySegments,
+  overlapsRange,
   clockLabel,
   elapsedLabel,
 } from "./trajectoryTimeline";
@@ -67,6 +71,28 @@ export default function SessionTrajectory({
           : "outputTokens",
     );
   const scroller = useRef<HTMLDivElement>(null);
+  const overviewScroller = useRef<HTMLDivElement>(null);
+  const pan = useRef<{ x: number; left: number } | null>(null);
+  const panMoved = useRef(false);
+  const [zoom, setZoom] = useState(1);
+  const [overviewWidth, setOverviewWidth] = useState(0);
+  const [range, setRange] = useState<TimeRange | null>(null);
+  const chooseRange = (value: TimeRange | null) => { setRange(value); setLive(false); };
+  useEffect(() => { setRange(null); setZoom(1); }, [sessionId]);
+  useEffect(() => {
+    const element = overviewScroller.current;
+    if (!element) return;
+    const resize = new ResizeObserver(() => setOverviewWidth(element.clientWidth));
+    resize.observe(element);
+    setOverviewWidth(element.clientWidth);
+    const wheel = (e: WheelEvent) => {
+      if (!e.altKey) return;
+      e.preventDefault();
+      setZoom(z => Math.max(0.5, Math.min(8, z * (e.deltaY < 0 ? 1.25 : 0.8))));
+    };
+    element.addEventListener("wheel", wheel, { passive: false });
+    return () => { resize.disconnect(); element.removeEventListener("wheel", wheel); };
+  });
   const [page, setPage] = useState<TrajectoryPage | null>(null);
   const [before, setBefore] = useState<string>();
   const [refresh, setRefresh] = useState(0);
@@ -111,16 +137,19 @@ export default function SessionTrajectory({
 
   const records = useMemo(() => projectCalls(page?.records ?? []), [page]);
   const selected = records.find((record) => record.id === selectedID);
+  const selectedIndex = records.findIndex(r => r.id === selectedID);
+  const previousRequest = records.slice(0, Math.max(0, selectedIndex)).reverse().find(r => r.kind === "preprocessing");
   const filtered = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
     const matched = records.filter(
       (r) =>
         (kind === "all" || r.kind === kind) &&
+        (!range || overlapsRange(r, range)) &&
         (!failedOnly || r.status === "error") &&
         (!term || json(r).toLocaleLowerCase().includes(term)),
     );
     return matched;
-  }, [records, query, kind, failedOnly]);
+  }, [records, query, kind, failedOnly, range]);
   const matchingIDs = useMemo(() => new Set(filtered.map((r) => r.id)), [filtered]);
   const groups = useMemo(() => {
     const grouped = new Map<string, CallRecord[]>();
@@ -205,6 +234,7 @@ export default function SessionTrajectory({
   const navigate = (cursor?: string) => {
     setLoading(true);
     setPage(null);
+    setRange(null);
     setSelectedID(undefined);
     setCollapsed(new Set());
     setBefore(cursor);
@@ -357,7 +387,35 @@ export default function SessionTrajectory({
                 {tr("kinds.tool")}
               </span>
             </div>
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+              <button className={button} aria-label={tr("zoomOut")} onClick={() => setZoom(z => Math.max(0.5, z / 1.5))}>−</button>
+              <span>{Math.round(zoom * 100)}%</span>
+              <button className={button} aria-label={tr("zoomIn")} onClick={() => setZoom(z => Math.min(8, z * 1.5))}>+</button>
+              <button className={button} aria-label={tr("panLeft")} onClick={() => overviewScroller.current?.scrollBy({ left: -400, behavior: "smooth" })}>←</button>
+              <button className={button} aria-label={tr("panRight")} onClick={() => overviewScroller.current?.scrollBy({ left: 400, behavior: "smooth" })}>→</button>
+              <button className={button} onClick={() => { setZoom(1); chooseRange(null); overviewScroller.current?.scrollTo({ left: 0 }); }}>{tr("resetTimeline")}</button>
+              <span className="text-zinc-500">{tr("timelineGestures")}</span>
+              {range && <button className={button} onClick={() => chooseRange(null)}>{clockLabel(range.start)} → {clockLabel(range.end)} · {tr("clearRange")}</button>}
+            </div>
             <div
+              ref={overviewScroller}
+              tabIndex={0}
+              onKeyDown={e => { if (e.key === "Escape") chooseRange(null); }}
+              onPointerDown={e => {
+                if (e.button !== 2 && !e.shiftKey) return;
+                panMoved.current = false;
+                pan.current = { x: e.clientX, left: e.currentTarget.scrollLeft };
+                e.currentTarget.setPointerCapture?.(e.pointerId);
+                e.preventDefault();
+              }}
+              onPointerMove={e => {
+                if (!pan.current) return;
+                if (Math.abs(e.clientX - pan.current.x) > 3) panMoved.current = true;
+                e.currentTarget.scrollLeft = pan.current.left - (e.clientX - pan.current.x);
+              }}
+              onPointerUp={() => { pan.current = null; }}
+              onPointerCancel={() => { pan.current = null; }}
+              onContextMenuCapture={e => { e.preventDefault(); if (panMoved.current) e.stopPropagation(); else chooseRange(null); panMoved.current = false; }}
               className="flex overflow-x-auto pb-1"
               aria-label={tr("overview")}
             >
@@ -366,8 +424,8 @@ export default function SessionTrajectory({
                 return (
                   <div
                     key={segment.start}
-                    className="flex flex-1"
-                    style={{ minWidth: segment.gapBeforeMs > 0 ? 380 : 280 }}
+                    className="flex shrink-0"
+                    style={{ width: Math.max(segment.gapBeforeMs > 0 ? 380 : 280, overviewWidth / segments.length) * zoom }}
                   >
                     {segment.gapBeforeMs > 0 && (
                       <div
@@ -381,11 +439,11 @@ export default function SessionTrajectory({
                         <span>{elapsedLabel(segment.gapBeforeMs)}</span>
                       </div>
                     )}
-                    <div className="min-w-[280px] flex-1 px-1">
+                    <div className="min-w-0 flex-1 px-1">
                       <div className="mb-2 flex justify-between text-[10px] text-zinc-500">
-                        <span>
+                        <button title={tr("selectSegment")} onClick={() => chooseRange({ start: segment.start, end: segment.end })}>
                           {tr("activitySegment")} {index + 1}
-                        </span>
+                        </button>
                         <span>{elapsedLabel(segment.end - segment.start)}</span>
                       </div>
                       <div className="flex gap-2">
@@ -395,7 +453,7 @@ export default function SessionTrajectory({
                           <span>{tr("kinds.tool")}</span>
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="relative h-14">
+                          <TrajectoryRangeTrack start={segment.start} end={segment.end} range={range} onRange={chooseRange} label={`${tr("selectRange")} ${index + 1}`}>
                             {[0, 0.5, 1].map((fraction) => (
                               <div
                                 key={fraction}
@@ -419,7 +477,7 @@ export default function SessionTrajectory({
                                 <button
                                   key={`${r.id}:${r.start}`}
                                   aria-label={`${t(`trajectory.kinds.${r.title}`, { defaultValue: r.title })} ${duration(r.durationMs)}`}
-                                  title={`${t(`trajectory.kinds.${r.title}`, { defaultValue: r.title })} · ${new Date(r.start!).toLocaleString()}${r.end != null ? ` → ${clockLabel(r.end)}` : ""} · ${duration(r.durationMs)}`}
+                                  title={`${t(`trajectory.kinds.${r.title}`, { defaultValue: r.title })} · ${new Date(r.start!).toLocaleString()}${r.end != null ? ` → ${clockLabel(r.end)}` : ""} · ${duration(r.durationMs)}${r.kind === "preprocessing" ? ` · ${tr("ttft")}: ${duration((r as CallRecord).ttftMs ?? null)} · ${tr("generationTime")}: ${duration((r as CallRecord).generationMs ?? null)}` : ""}`}
                                   onClick={() => select(r)}
                                   className={`absolute h-3 min-w-1 rounded-sm ${!matchingIDs.has(r.id) ? "bg-zinc-300 dark:bg-zinc-700 opacity-40 hover:opacity-70" : r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === r.id ? "ring-2 ring-zinc-900 dark:ring-white" : matchingIDs.has(r.id) ? "opacity-75 hover:opacity-100" : ""}`}
                                   style={{
@@ -435,7 +493,7 @@ export default function SessionTrajectory({
                                 />
                               );
                             })}
-                          </div>
+                          </TrajectoryRangeTrack>
                           <div className="mt-1 flex justify-between gap-2 text-[10px] tabular-nums text-zinc-500">
                             <span
                               title={new Date(segment.start).toLocaleString()}
@@ -663,6 +721,7 @@ export default function SessionTrajectory({
                         {tr(selected.input == null ? "requestInputMissing" : "requestInputHint")}
                       </p>
                     )}
+                    {selected.kind === "preprocessing" && selected.input != null && <TrajectoryRequest key={selected.id} input={selected.input} previous={previousRequest?.input} />}
                     <dl className="mb-4 grid grid-cols-2 gap-2 text-xs">
                       <dt className="text-zinc-500">{tr("duration")}</dt>
                       <dd>{duration(selected.durationMs)}</dd>
@@ -678,6 +737,10 @@ export default function SessionTrajectory({
                           ? tr("timeUnknown")
                           : new Date(selected.start).toLocaleString()}
                       </dd>
+                      {selected.kind === "preprocessing" && <>
+                        <dt>{tr("ttft")}</dt><dd>{duration(selected.ttftMs ?? null)}</dd>
+                        <dt>{tr("generationTime")}</dt><dd>{duration(selected.generationMs ?? null)}</dd>
+                      </>}
                       {selected.phaseUsage && (
                         <>
                           <dt>{usageLabel(selected)}</dt>
@@ -713,6 +776,7 @@ export default function SessionTrajectory({
                         </>
                       )}
                     </dl>
+                    {selected.kind === "preprocessing" && <p className="mb-3 text-xs text-zinc-500">{tr("timingHint")}</p>}
                     {!!selected.attachments?.length && (
                       <section className="mb-4">
                         <h4 className="mb-2 text-xs font-semibold text-zinc-500">{tr("kinds.file")}</h4>
@@ -738,7 +802,7 @@ export default function SessionTrajectory({
                     {(
                       [
                         ["text", selected.text || undefined],
-                        ["input", selected.input],
+                        ["input", selected.kind === "preprocessing" && requestSnapshot(selected.input) ? undefined : selected.input],
                         ["output", selected.output],
                         ["error", selected.error],
                       ] as const

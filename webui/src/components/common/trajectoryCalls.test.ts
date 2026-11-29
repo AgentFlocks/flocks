@@ -201,3 +201,13 @@ it("preserves waiting, pre-output failure, and interrupted reply states", () => 
   expect(rows.find(r => r.kind === "reply")?.status).toBe("error");
   expect(rows.find(r => r.kind === "reply")?.error).toEqual({ message: "cancelled" });
 });
+
+it("uses recorded first content and excludes synchronous tool waits from generation time", () => {
+ const rows=projectCalls([
+  record("m","assistant",{modelTiming:{requestStart:1000,firstOutput:2000,lastOutput:51000,finished:true}}),
+  record("step1","step-start",{start:1000,end:5000}),
+  record("step2","step-start",{start:50000,end:52000}),
+ ]);
+ expect(rows[0].ttftMs).toBe(1000);expect(rows[0].generationMs).toBe(4000);
+ expect(projectCalls([record("m","assistant")])[0].ttftMs).toBeNull();
+});

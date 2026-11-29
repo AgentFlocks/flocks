@@ -69,3 +69,11 @@ describe("trajectory activity segments", () => {
     expect(elapsedLabel(7934780)).toBe("2 h 12 min");
   });
 });
+
+it("range matching includes boundary events and ignores gaps between reply blocks", async () => {
+  const { overlapsRange } = await import("./trajectoryTimeline");
+  const r = { start: 100, end: 500, timingSpans: [{start:100,end:150},{start:450,end:500}] } as never;
+  expect(overlapsRange(r,{start:150,end:150})).toBe(true);
+  expect(overlapsRange(r,{start:200,end:300})).toBe(false);
+  expect(overlapsRange({start:null,end:null} as never,{start:0,end:100})).toBe(false);
+});

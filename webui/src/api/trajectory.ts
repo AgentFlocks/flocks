@@ -23,6 +23,7 @@ export interface TrajectoryRecord {
     reasoning: number;
     cache?: { read: number; write: number };
   };
+  modelTiming?: { requestStart: number; firstOutput: number | null; lastOutput: number | null; finished: boolean } | null;
   cost?: number;
   raw: unknown;
 }

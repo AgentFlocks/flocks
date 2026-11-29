@@ -58,6 +58,8 @@ def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
                 "error": info.get("error"),
                 "input": next((p["requestInput"] for p in parts
                                if p["type"] == "step-start" and p.get("requestInput") is not None), None),
+                "modelTiming": next((p["modelTiming"] for p in parts
+                                     if p["type"] == "step-start" and p.get("modelTiming") is not None), None),
                 "tokens": info.get("tokens"),
                 "cost": info.get("cost"),
                 "raw": {"info": info, "parts": [p for p in parts if p["type"] in ("text", "file")]},
