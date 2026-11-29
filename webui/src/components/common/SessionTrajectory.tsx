@@ -236,7 +236,7 @@ export default function SessionTrajectory({
             <span>{records.length} {tr("records")}</span>
             <span>{tr("inputTokens")} {usage.input.toLocaleString()}</span>
             <span>{tr("outputTokens")} { (usage.reasoning + usage.output).toLocaleString()}（{tr("summaryReasoning")} {usage.reasoning.toLocaleString()} · {tr("summaryReply")} {usage.output.toLocaleString()}）</span>
-            <span>{tr("cacheTokens")} {(usage.cacheRead + usage.cacheWrite).toLocaleString()}（{tr("cacheRead")} {usage.cacheRead.toLocaleString()} · {tr("cacheWrite")} {usage.cacheWrite.toLocaleString()}）</span>
+            <span>{tr("cacheTokens")} {(usage.cacheRead + usage.cacheWrite).toLocaleString()}</span>
           </div>
           <div className="ml-auto flex items-center gap-2">
             <button
