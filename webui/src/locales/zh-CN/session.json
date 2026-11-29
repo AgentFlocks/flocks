@@ -511,7 +511,16 @@
       "allowOnce": "允许一次",
       "replyFailed": "提交确认失败，请重试。"
     },
-    "sendFailed": "发送失败"
+    "sendFailed": "发送失败",
+    "control": {
+      "failed": "命令执行失败",
+      "unsupported": "这些命令请在主会话中使用，且不要附加文件。",
+      "forkReply": "从此回复 Fork",
+      "btwFollowing": "跟随主会话 · 每次提问更新上下文",
+      "insertPending": "等待下一轮处理",
+      "openBtw": "BTW",
+      "sideQuestion": "仅旁路问答"
+    }
   },
   "context": {
     "title": "上下文",

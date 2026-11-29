@@ -1764,6 +1764,10 @@ class Session:
         project_id: str,
         session_id: str,
         message_id: Optional[str] = None,
+        *,
+        inclusive: bool = False,
+        completed_only: bool = False,
+        independent: bool = False,
     ) -> SessionInfo:
         """
         Fork a session (create new session with copied messages)
@@ -1788,8 +1792,14 @@ class Session:
             messages = await Message.list(session_id, include_archived=True)
             messages_to_copy: List[MessageInfo] = []
             for msg in messages:
-                if message_id and msg.id >= message_id:
+                if message_id and (msg.id > message_id or (msg.id == message_id and not inclusive)):
                     break
+                if completed_only and msg.role == "assistant":
+                    if not msg.finish or msg.finish == "unknown":
+                        break
+                    parts = await Message.parts(msg.id, session_id)
+                    if any(p.type == "tool" and p.state.status in ("pending", "running") for p in parts):
+                        break
                 messages_to_copy.append(msg)
             id_map = {
                 msg.id: Identifier.ascending("message")
@@ -1816,10 +1826,16 @@ class Session:
                 if fork_move_metadata is not None
                 else None
             )
+            if independent:
+                metadata = {**(metadata or {}), "forkedFrom": {"sessionID": session_id, "messageID": message_id}}
             new_session = await cls.create(
                 project_id=project_id,
                 directory=original.directory,
-                parent_id=session_id,
+                parent_id=None if independent else session_id,
+                title=f"{original.title} · fork",
+                agent=original.agent, provider=original.provider, model=original.model,
+                model_pinned=original.model_pinned, model_auto=original.model_auto,
+                memory_enabled=original.memory_enabled, permission=original.permission,
                 **({"metadata": metadata} if metadata is not None else {}),
             )
 
@@ -1827,8 +1843,6 @@ class Session:
             for msg in messages_to_copy:
                 new_id = id_map[msg.id]
 
-                # Get text content for the initial message creation
-                content = await Message.get_text_content(msg)
                 parent_ref = None
                 if isinstance(msg, AssistantMessageInfo):
                     parent_ref = id_map.get(msg.parentID)
@@ -1837,16 +1851,20 @@ class Session:
                 await Message.create(
                     session_id=new_session.id,
                     role=MessageRole(msg.role),
-                    content=content,
+                    content="",
                     id=new_id,
                     parentID=parent_ref or "",
                 )
 
-                # Copy non-text parts (tool calls, files, patches, etc.)
+                # Keep completion, model and compaction metadata as well as content.
+                fields = msg.model_dump(exclude={"id", "sessionID", "parentID", "role"})
+                await Message.update(new_session.id, new_id, **fields)
+
+                # Preserve part order so final text stays after reasoning.
+                for placeholder in await Message.parts(new_id, new_session.id):
+                    await Message.remove_part(new_session.id, new_id, placeholder.id)
                 original_parts = await Message.parts(msg.id, session_id)
                 for part in original_parts:
-                    if part.type == "text":
-                        continue  # Already created by Message.create above
                     # Clone part with updated session/message IDs
                     part_data = part.model_dump()
                     part_data["id"] = Identifier.ascending("part")
