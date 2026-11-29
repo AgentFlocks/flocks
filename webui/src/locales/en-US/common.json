@@ -339,10 +339,10 @@
     "error": "Error",
     "kinds": {
       "preprocessing": "Model call · preprocessing",
-      "reply": "Reply",
+      "reply": "Model call · reply",
       "user": "User",
       "assistant": "Assistant",
-      "reasoning": "Reasoning",
+      "reasoning": "Model call · reasoning",
       "tool": "Tool",
       "compaction": "Compaction",
       "step-start": "Model activity",

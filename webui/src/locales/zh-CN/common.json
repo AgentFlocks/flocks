@@ -339,10 +339,10 @@
     "error": "错误",
     "kinds": {
       "preprocessing": "模型调用·预处理",
-      "reply": "回复",
+      "reply": "模型调用·回复",
       "user": "用户",
       "assistant": "助手",
-      "reasoning": "思考",
+      "reasoning": "模型调用·思考",
       "tool": "工具",
       "compaction": "上下文压缩",
       "step-start": "模型活动",
