@@ -200,7 +200,8 @@ export default function SessionTrajectory({
     setLive(false);
     const target = r.kind === "step-start" ? r.messageID : r.id;
     setSelectedID(target);
-    const parent = records.find((item) => item.id === target)?.parentCallID;
+    const selectedRecord = records.find((item) => item.id === target);
+    const parent = selectedRecord?.kind === "model-call" ? selectedRecord.id : selectedRecord?.parentCallID;
     if (parent)
       setCollapsedCalls((old) => {
         const next = new Set(old);

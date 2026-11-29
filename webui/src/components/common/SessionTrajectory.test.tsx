@@ -147,6 +147,15 @@ it("folds model-call children and searches their content without showing timing 
   fireEvent.click(screen.getByLabelText("trajectory.toggleCall"));
   expect(screen.queryByText("unique thought content")).not.toBeInTheDocument();
   expect(screen.getByText("independent_tool")).toBeVisible();
+  fireEvent.click(screen.getByText("model-call", { selector: "span" }));
+  expect(screen.getByRole("heading", { name: "model-call" })).toBeVisible();
+  expect(screen.getByText("unique thought content")).toBeVisible();
+  expect(screen.getByLabelText("trajectory.toggleCall")).toHaveAttribute("aria-expanded", "true");
+  // Selecting the row again keeps its content open; the dedicated control folds it.
+  fireEvent.click(screen.getByText("model-call", { selector: "span" }));
+  expect(screen.getByText("unique thought content")).toBeVisible();
+  fireEvent.click(screen.getByLabelText("trajectory.toggleCall"));
+  expect(screen.queryByText("unique thought content")).not.toBeInTheDocument();
   fireEvent.change(screen.getByRole("searchbox"), {
     target: { value: "unique thought" },
   });
