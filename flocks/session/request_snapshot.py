@@ -12,9 +12,11 @@ def build_request_snapshot(*, messages: list[Any], tools: Any, options: dict[str
     redacted = False
     sensitive = {"authorization", "apikey", "api_key", "access_token", "password", "secret", "cookie", "headers", "extra_headers"}
 
-    def copy(value: Any, key: str = "") -> Any:
+    def copy(value: Any, key: str = "", path: tuple[str, ...] = ()) -> Any:
         nonlocal remaining, truncated, redacted
-        if key.lower() in sensitive:
+        # JSON Schema property names describe parameters, not credential values.
+        schema = path[:1] == ("tools",) and ("parameters" in path or "input_schema" in path)
+        if key.lower() in sensitive and not schema:
             redacted = True
             return "[redacted]"
         if remaining <= 0:
@@ -40,7 +42,7 @@ def build_request_snapshot(*, messages: list[Any], tools: Any, options: dict[str
                     truncated = True
                     result["_truncated"] = True
                     break
-                result[str(k)] = copy(v, str(k))
+                result[str(k)] = copy(v, str(k), (*path, str(k)))
             return result
         if isinstance(value, (list, tuple)):
             result = []
@@ -49,11 +51,11 @@ def build_request_snapshot(*, messages: list[Any], tools: Any, options: dict[str
                     truncated = True
                     result.append("[truncated]")
                     break
-                result.append(copy(item))
+                result.append(copy(item, path=path))
             return result
         if value is None or isinstance(value, (int, float, bool)):
             return value
-        return copy(str(value))
+        return copy(str(value), path=path)
 
     payload = copy({"messages": messages, "tools": tools, "options": options})
     return {"version": 1, "boundary": "provider.chat_stream", "recordedAt": int(time.time() * 1000),

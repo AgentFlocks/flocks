@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { requestSnapshot, requestSections, sequenceChange } from "./trajectoryInputs";
 
-export default function TrajectoryRequest({ input, previous }: { input: unknown; previous?: unknown }) {
+export default function TrajectoryRequest({ input, previous, onCompare }: { input: unknown; previous?: unknown; onCompare?: () => void }) {
   const { t } = useTranslation("common");
   const tr = (k: string) => t(`trajectory.${k}`);
   const [tab, setTab] = useState("prompts");
@@ -14,7 +14,7 @@ export default function TrajectoryRequest({ input, previous }: { input: unknown;
     <h4 className="mb-2 text-xs font-semibold">{tr("requestInspector")}</h4>
     {(current.truncated || current.redacted) && <p className="mb-2 text-xs text-amber-700">{current.truncated ? tr("snapshotTruncated") : ""} {current.redacted ? tr("snapshotRedacted") : ""}</p>}
     <div className="mb-3 flex flex-wrap gap-1" role="group" aria-label={tr("requestInspector")}>
-      {["prompts", "context", "tools", "options", "changes"].map(k => <button key={k} aria-pressed={tab === k} onClick={() => setTab(k)} className={`rounded border px-2 py-1 text-xs ${tab === k ? "bg-violet-100 dark:bg-violet-950" : ""}`}>{tr(`request_${k}`)}</button>)}
+      {["prompts", "context", "tools", "options", "changes"].map(k => <button key={k} aria-pressed={tab === k} onClick={() => { setTab(k); if (k === "changes") onCompare?.(); }} className={`rounded border px-2 py-1 text-xs ${tab === k ? "bg-violet-100 dark:bg-violet-950" : ""}`}>{tr(`request_${k}`)}</button>)}
     </div>
     {tab === "changes" ? <>
       <p className="mb-2 text-xs text-zinc-500">{tr(valid ? "comparisonScope" : "comparisonMissing")}</p>

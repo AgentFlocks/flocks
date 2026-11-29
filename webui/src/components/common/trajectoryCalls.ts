@@ -17,26 +17,24 @@ export interface CallRecord extends TrajectoryRecord {
 /** Flat presentation of observed model phases; canonical records remain unchanged. */
 export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
   const result: CallRecord[] = [];
-  const messages = new Map(
-    source.filter((r) => r.kind === "assistant").map((r) => [r.messageID, r]),
-  );
-  const userMessages = new Set(source.filter((r) => r.kind === "user").map((r) => r.messageID));
+  const messages = new Map<string, TrajectoryRecord>();
+  const userMessages = new Set<string>();
+  const byMessage = new Map<string, TrajectoryRecord[]>();
   const reasoningCounts = new Map<string, number>();
-  source
-    .filter((r) => r.kind === "reasoning")
-    .forEach((r) =>
-      reasoningCounts.set(
-        r.messageID,
-        (reasoningCounts.get(r.messageID) ?? 0) + 1,
-      ),
-    );
+  for (const record of source) {
+    if (!byMessage.has(record.messageID)) byMessage.set(record.messageID, []);
+    byMessage.get(record.messageID)!.push(record);
+    if (record.kind === "assistant") messages.set(record.messageID, record);
+    if (record.kind === "user") userMessages.add(record.messageID);
+    if (record.kind === "reasoning") reasoningCounts.set(record.messageID, (reasoningCounts.get(record.messageID) ?? 0) + 1);
+  }
   for (const record of source) {
     if (record.kind === "step-start" || record.kind === "step-finish") continue;
     if (record.kind === "file" && userMessages.has(record.messageID)) continue;
     if (record.kind === "user") {
       result.push({
         ...record,
-        attachments: source.filter((r) => r.kind === "file" && r.messageID === record.messageID),
+        attachments: (byMessage.get(record.messageID) ?? []).filter(r => r.kind === "file"),
       });
       continue;
     }
@@ -58,40 +56,38 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
       });
       continue;
     }
-    const related = source.filter(
-      (r) => r.messageID === record.messageID && r.id !== record.id,
-    );
+    const related = (byMessage.get(record.messageID) ?? []).filter(r => r.id !== record.id);
     const activity = related.filter((r) => r.kind === "step-start");
     const info = (
       record.raw as {
         info?: { modelID?: string; providerID?: string; finish?: string };
       } | null
     )?.info;
-    const textPartsForStart =
+    const textParts =
       (
         record.raw as {
           parts?: Array<{
             type?: string;
             text?: string;
-            time?: { start?: number };
+            time?: { start?: number; end?: number };
           }>;
         } | null
       )?.parts?.filter((p) => p.type === "text" && p.text) ?? [];
     const starts = activity
       .map((r) => r.start)
       .filter((v): v is number => v != null && Number.isFinite(v));
-    const start = starts.length ? Math.min(...starts) : null;
+    const start = record.modelTiming?.requestStart ?? (starts.length ? Math.min(...starts) : null);
     const outputs = related.filter(
       (r) => r.kind === "reasoning" || r.kind === "tool",
     );
     const outputStarts = [
       ...outputs.map((r) => r.start),
-      ...textPartsForStart.map((p) => p.time?.start),
+      ...textParts.map((p) => p.time?.start),
     ];
     const missingOutputTiming =
       outputs.some((r) => r.start == null) ||
-      textPartsForStart.some((p) => p.time?.start == null) ||
-      (Boolean(record.text) && !textPartsForStart.length);
+      textParts.some((p) => p.time?.start == null) ||
+      (Boolean(record.text) && !textParts.length);
     const observed = outputStarts.filter(
       (v): v is number =>
         typeof v === "number" &&
@@ -144,18 +140,6 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
       });
     }
     if (record.text) {
-      const parts = (
-        record.raw as {
-          parts?: Array<{
-            type?: string;
-            text?: string;
-            time?: { start?: number; end?: number };
-          }>;
-        } | null
-      )?.parts;
-      const textParts = (parts ?? []).filter(
-        (part) => part.type === "text" && part.text,
-      );
       const timingSpans = textParts.flatMap((part) => {
         const start = part.time?.start;
         if (typeof start !== "number" || !Number.isFinite(start)) return [];
@@ -213,11 +197,7 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
       });
     }
   }
-  const messageOrder = new Map<string, number>();
-  source.forEach((r) => {
-    if (!messageOrder.has(r.messageID))
-      messageOrder.set(r.messageID, messageOrder.size);
-  });
+  const messageOrder = new Map([...byMessage.keys()].map((id, index) => [id, index]));
   return result.sort(
     (a, b) =>
       messageOrder.get(a.messageID)! - messageOrder.get(b.messageID)! ||

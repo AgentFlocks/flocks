@@ -211,3 +211,14 @@ it("uses recorded first content and excludes synchronous tool waits from generat
  expect(rows[0].ttftMs).toBe(1000);expect(rows[0].generationMs).toBe(4000);
  expect(projectCalls([record("m","assistant")])[0].ttftMs).toBeNull();
 });
+
+it("uses the final request start and timing after a failed attempt", () => {
+  const result = projectCalls([
+    record("msg1", "assistant", { status: "completed", modelTiming: {
+      requestStart: 3000, firstOutput: 3500, lastOutput: 4500, finished: true,
+    }, requestRef: {messageID: "msg1", partID: "retry"} }),
+    record("failed", "step-start", {start: 1000, end: 2000}),
+    record("retry", "step-start", {start: 3000, end: 5000}),
+  ]);
+  expect(result[0]).toMatchObject({start: 3000, end: 3500, durationMs: 500, ttftMs: 500, generationMs: 1000, requestRef: {partID: "retry"}});
+});

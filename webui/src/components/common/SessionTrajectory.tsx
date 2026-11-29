@@ -1,4 +1,4 @@
-import TrajectoryRequest from "./TrajectoryRequest";
+import TrajectoryRequestLoader from "./TrajectoryRequestLoader";
 import { requestSnapshot } from "./trajectoryInputs";
 import TrajectoryRangeTrack, { type TimeRange } from "./TrajectoryRangeTrack";
 import { totalInputTokens, projectCalls, type CallRecord } from "./trajectoryCalls";
@@ -8,7 +8,7 @@ import {
   clockLabel,
   elapsedLabel,
 } from "./trajectoryTimeline";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ChevronDown,
@@ -35,8 +35,6 @@ const duration = (value: number | null) =>
       : `${(value / 1000).toFixed(2)} s`;
 const colors: Record<string, string> = {
   user: "bg-blue-500",
-  "user-upload": "bg-blue-500",
-  assistant: "bg-violet-500",
   preprocessing: "bg-zinc-400",
   reply: "bg-violet-500",
   reasoning: "bg-amber-500",
@@ -50,16 +48,9 @@ export default function SessionTrajectory({
 }) {
   const { t } = useTranslation("common");
   const tr = (key: string) => t(`trajectory.${key}`);
-  const recordTitle = (record: TrajectoryRecord) =>
-    record.kind === "tool" ? (
-      <span>
-        {tr("toolCall")}{" · "}<span>{record.title}</span>
-      </span>
-    ) : record.kind === "user-upload" ? (
-      <span>{tr("kinds.user-upload")}{" · "}<span>{record.title}</span></span>
-    ) : (
-      t(`trajectory.kinds.${record.title}`, { defaultValue: record.title })
-    );
+  const recordTitle = (record: TrajectoryRecord) => record.kind === "tool"
+    ? <span>{tr("toolCall")}{" · "}<span>{record.title}</span></span>
+    : t(`trajectory.kinds.${record.title}`, { defaultValue: record.title });
   const usageLabel = (record: CallRecord) =>
     tr(
       record.kind === "reasoning"
@@ -71,7 +62,7 @@ export default function SessionTrajectory({
           : "outputTokens",
     );
   const scroller = useRef<HTMLDivElement>(null);
-  const overviewScroller = useRef<HTMLDivElement>(null);
+  const [overviewScroller, setOverviewScroller] = useState<HTMLDivElement | null>(null);
   const pan = useRef<{ x: number; left: number } | null>(null);
   const panMoved = useRef(false);
   const [zoom, setZoom] = useState(1);
@@ -80,7 +71,7 @@ export default function SessionTrajectory({
   const chooseRange = (value: TimeRange | null) => { setRange(value); setLive(false); };
   useEffect(() => { setRange(null); setZoom(1); }, [sessionId]);
   useEffect(() => {
-    const element = overviewScroller.current;
+    const element = overviewScroller;
     if (!element) return;
     const resize = new ResizeObserver(() => setOverviewWidth(element.clientWidth));
     resize.observe(element);
@@ -92,7 +83,7 @@ export default function SessionTrajectory({
     };
     element.addEventListener("wheel", wheel, { passive: false });
     return () => { resize.disconnect(); element.removeEventListener("wheel", wheel); };
-  });
+  }, [overviewScroller]);
   const [page, setPage] = useState<TrajectoryPage | null>(null);
   const [before, setBefore] = useState<string>();
   const [refresh, setRefresh] = useState(0);
@@ -136,9 +127,26 @@ export default function SessionTrajectory({
   }, [sessionId, before, refresh, live]);
 
   const records = useMemo(() => projectCalls(page?.records ?? []), [page]);
-  const selected = records.find((record) => record.id === selectedID);
   const selectedIndex = records.findIndex(r => r.id === selectedID);
+  const selected = records[selectedIndex];
   const previousRequest = records.slice(0, Math.max(0, selectedIndex)).reverse().find(r => r.kind === "preprocessing");
+  const details: [string, string][] = selected ? [
+    [tr("duration"), duration(selected.durationMs)],
+    ...(selected.model ? [[tr("modelLane"), selected.model] as [string, string]] : []),
+    [tr("start"), selected.start == null ? tr("timeUnknown") : new Date(selected.start).toLocaleString()],
+    ...(selected.kind === "preprocessing" ? [
+      [tr("ttft"), duration(selected.ttftMs ?? null)],
+      [tr("generationTime"), duration(selected.generationMs ?? null)],
+    ] as [string, string][] : []),
+    ...(selected.phaseUsage ? [[usageLabel(selected), selected.phaseUsage.value == null
+      ? tr("tokensUnknown") : selected.phaseUsage.value.toLocaleString()] as [string, string]] : []),
+    ...(selected.tokens ? [
+      selected.kind === "preprocessing"
+        ? [tr("inputTokens"), totalInputTokens(selected.tokens).toLocaleString()]
+        : ["Tokens (in / out / reasoning)", `${totalInputTokens(selected.tokens).toLocaleString()} / ${selected.tokens.output} / ${selected.tokens.reasoning}`],
+      ["Cache (read / write)", `${selected.tokens.cache?.read ?? "—"} / ${selected.tokens.cache?.write ?? "—"}`],
+    ] as [string, string][] : []),
+  ] : [];
   const filtered = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
     const matched = records.filter(
@@ -153,9 +161,10 @@ export default function SessionTrajectory({
   const matchingIDs = useMemo(() => new Set(filtered.map((r) => r.id)), [filtered]);
   const groups = useMemo(() => {
     const grouped = new Map<string, CallRecord[]>();
-    filtered.forEach((r) =>
-      grouped.set(r.turnID, [...(grouped.get(r.turnID) ?? []), r]),
-    );
+    filtered.forEach(r => {
+      if (!grouped.has(r.turnID)) grouped.set(r.turnID, []);
+      grouped.get(r.turnID)!.push(r);
+    });
     return Array.from(grouped.entries());
   }, [filtered]);
   const rows = groups.flatMap(([id, items]) => [
@@ -208,9 +217,8 @@ export default function SessionTrajectory({
       output: sum.output + (r.tokens?.output ?? 0),
       reasoning: sum.reasoning + (r.tokens?.reasoning ?? 0),
       cacheRead: sum.cacheRead + (r.tokens?.cache?.read ?? 0),
-      cacheWrite: sum.cacheWrite + (r.tokens?.cache?.write ?? 0),
     }),
-    { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    { input: 0, output: 0, reasoning: 0, cacheRead: 0 },
   );
   const select = (r: TrajectoryRecord) => {
     setLive(false);
@@ -268,23 +276,15 @@ export default function SessionTrajectory({
             <span>{tr("outputTokens")} { (usage.reasoning + usage.output).toLocaleString()}（{tr("summaryReasoning")} {usage.reasoning.toLocaleString()} · {tr("summaryReply")} {usage.output.toLocaleString()}）</span>
           </div>
           <div className="ml-auto flex items-center gap-2">
-            <button
-              className={button}
-              disabled={!page}
-              onClick={exportPage}
-              title={tr("export")}
-              aria-label={tr("export")}
-            >
-              <Download size={15} />
-            </button>
-            <button
-              className={button}
-              onClick={() => setRefresh((n) => n + 1)}
-              title={tr("refresh")}
-              aria-label={tr("refresh")}
-            >
-              <RefreshCw size={15} />
-            </button>
+            {[
+              { label: "export", Icon: Download, onClick: exportPage, disabled: !page },
+              { label: "refresh", Icon: RefreshCw, onClick: () => setRefresh(n => n + 1) },
+            ].map(({ label, Icon, onClick, disabled }) => (
+              <button key={label} className={button} disabled={disabled} onClick={onClick}
+                title={tr(label)} aria-label={tr(label)}>
+                <Icon size={15} />
+              </button>
+            ))}
           </div>
         </header>
         <div className="flex flex-wrap items-center gap-2 px-5 py-3">
@@ -306,7 +306,7 @@ export default function SessionTrajectory({
             {["all", ...Array.from(new Set(records.map((r) => r.kind)))
               .filter((k) => k !== "file")
               .sort((a, b) => {
-                const order = ["user", "preprocessing", "reasoning", "reply", "model-error", "tool", "user-upload"];
+                const order = ["user", "preprocessing", "reasoning", "reply", "model-error", "tool"];
                 const rank = (k: string) => order.indexOf(k) < 0 ? order.length : order.indexOf(k);
                 return rank(a) - rank(b) || a.localeCompare(b);
               })].map((k) => (
@@ -370,35 +370,25 @@ export default function SessionTrajectory({
               </span>
             </div>
             <div className="mb-2 flex flex-wrap gap-3 text-[10px] text-zinc-500">
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-zinc-400" />
-                {tr("kinds.preprocessing")}
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-amber-500" />
-                {tr("kinds.reasoning")}
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-violet-500" />
-                {tr("kinds.reply")}
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-emerald-500" />
-                {tr("kinds.tool")}
-              </span>
+              {["preprocessing", "reasoning", "reply", "tool"].map(kind => (
+                <span key={kind} className="flex items-center gap-1">
+                  <span className={`h-2 w-2 rounded-sm ${colors[kind]}`} />
+                  {tr(`kinds.${kind}`)}
+                </span>
+              ))}
             </div>
             <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
               <button className={button} aria-label={tr("zoomOut")} onClick={() => setZoom(z => Math.max(0.5, z / 1.5))}>−</button>
               <span>{Math.round(zoom * 100)}%</span>
               <button className={button} aria-label={tr("zoomIn")} onClick={() => setZoom(z => Math.min(8, z * 1.5))}>+</button>
-              <button className={button} aria-label={tr("panLeft")} onClick={() => overviewScroller.current?.scrollBy({ left: -400, behavior: "smooth" })}>←</button>
-              <button className={button} aria-label={tr("panRight")} onClick={() => overviewScroller.current?.scrollBy({ left: 400, behavior: "smooth" })}>→</button>
-              <button className={button} onClick={() => { setZoom(1); chooseRange(null); overviewScroller.current?.scrollTo({ left: 0 }); }}>{tr("resetTimeline")}</button>
+              <button className={button} aria-label={tr("panLeft")} onClick={() => overviewScroller?.scrollBy({ left: -400, behavior: "smooth" })}>←</button>
+              <button className={button} aria-label={tr("panRight")} onClick={() => overviewScroller?.scrollBy({ left: 400, behavior: "smooth" })}>→</button>
+              <button className={button} onClick={() => { setZoom(1); chooseRange(null); overviewScroller?.scrollTo({ left: 0 }); }}>{tr("resetTimeline")}</button>
               <span className="text-zinc-500">{tr("timelineGestures")}</span>
               {range && <button className={button} onClick={() => chooseRange(null)}>{clockLabel(range.start)} → {clockLabel(range.end)} · {tr("clearRange")}</button>}
             </div>
             <div
-              ref={overviewScroller}
+              ref={setOverviewScroller}
               tabIndex={0}
               onKeyDown={e => { if (e.key === "Escape") chooseRange(null); }}
               onPointerDown={e => {
@@ -486,7 +476,7 @@ export default function SessionTrajectory({
                                     top:
                                       r.kind === "tool"
                                         ? 38
-                                        : (r.kind === "user" || r.kind === "user-upload")
+                                        : r.kind === "user"
                                           ? 0
                                           : 19,
                                   }}
@@ -718,63 +708,17 @@ export default function SessionTrajectory({
                     )}
                     {selected.kind === "preprocessing" && (
                       <p className="mb-3 text-xs text-zinc-500">
-                        {tr(selected.input == null ? "requestInputMissing" : "requestInputHint")}
+                        {tr(selected.input == null && !selected.requestRef ? "requestInputMissing" : "requestInputHint")}
                       </p>
                     )}
-                    {selected.kind === "preprocessing" && selected.input != null && <TrajectoryRequest key={selected.id} input={selected.input} previous={previousRequest?.input} />}
+                    {selected.kind === "preprocessing" && (selected.input != null || selected.requestRef) && <TrajectoryRequestLoader key={`${sessionId}:${selected.id}:${selected.requestRef?.partID}`} sessionID={sessionId} record={selected} previous={previousRequest} />}
                     <dl className="mb-4 grid grid-cols-2 gap-2 text-xs">
-                      <dt className="text-zinc-500">{tr("duration")}</dt>
-                      <dd>{duration(selected.durationMs)}</dd>
-                      {selected.model && (
-                        <>
-                          <dt>{tr("modelLane")}</dt>
-                          <dd>{selected.model}</dd>
-                        </>
-                      )}
-                      <dt className="text-zinc-500">{tr("start")}</dt>
-                      <dd>
-                        {selected.start == null
-                          ? tr("timeUnknown")
-                          : new Date(selected.start).toLocaleString()}
-                      </dd>
-                      {selected.kind === "preprocessing" && <>
-                        <dt>{tr("ttft")}</dt><dd>{duration(selected.ttftMs ?? null)}</dd>
-                        <dt>{tr("generationTime")}</dt><dd>{duration(selected.generationMs ?? null)}</dd>
-                      </>}
-                      {selected.phaseUsage && (
-                        <>
-                          <dt>{usageLabel(selected)}</dt>
-                          <dd>
-                            {selected.phaseUsage.value == null
-                              ? tr("tokensUnknown")
-                              : selected.phaseUsage.value.toLocaleString()}
-                          </dd>
-                        </>
-                      )}
-                      {selected.tokens && (
-                        <>
-                          {selected.kind === "preprocessing" ? (
-                            <>
-                              <dt>{tr("inputTokens")}</dt>
-                              <dd>{totalInputTokens(selected.tokens).toLocaleString()}</dd>
-                            </>
-                          ) : (
-                            <>
-                              <dt>Tokens (in / out / reasoning)</dt>
-                              <dd>
-                                {totalInputTokens(selected.tokens).toLocaleString()} /{" "}
-                                {selected.tokens.output} /{" "}
-                                {selected.tokens.reasoning}
-                              </dd>
-                            </>
-                          )}
-                          <dt>Cache (read / write)</dt>
-                          <dd>
-                            {selected.tokens.cache?.read ?? "—"} /{" "}
-                            {selected.tokens.cache?.write ?? "—"}
-                          </dd>
-                        </>
-                      )}
+                      {details.map(([label, value]) => (
+                        <Fragment key={label}>
+                          <dt className={label === tr("duration") || label === tr("start") ? "text-zinc-500" : undefined}>{label}</dt>
+                          <dd>{value}</dd>
+                        </Fragment>
+                      ))}
                     </dl>
                     {selected.kind === "preprocessing" && <p className="mb-3 text-xs text-zinc-500">{tr("timingHint")}</p>}
                     {!!selected.attachments?.length && (

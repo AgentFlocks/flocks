@@ -46,6 +46,11 @@ def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
             "turnID": turn,
             "archived": bool(info.get("compacted")),
         }
+        # A message can contain several retry attempts. Input and timing must
+        # come from the same, final request (resume spans have neither field).
+        requests = [p for p in parts if p["type"] == "step-start"
+                    and (p.get("requestInput") is not None or p.get("modelTiming") is not None)]
+        final_request = requests[-1] if requests else {}
         records.append(
             {
                 **base,
@@ -56,10 +61,13 @@ def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
                 "status": status,
                 **timing,
                 "error": info.get("error"),
-                "input": next((p["requestInput"] for p in parts
-                               if p["type"] == "step-start" and p.get("requestInput") is not None), None),
-                "modelTiming": next((p["modelTiming"] for p in parts
-                                     if p["type"] == "step-start" and p.get("modelTiming") is not None), None),
+                "input": None,
+                "requestRef": ({"messageID": info["id"], "partID": final_request["id"]}
+                               if final_request.get("requestInput") is not None else None),
+                "modelTiming": final_request.get("modelTiming") or (
+                    {"requestStart": final_request["time"]["start"], "firstOutput": None,
+                     "lastOutput": None, "finished": False}
+                    if (final_request.get("time") or {}).get("start") is not None else None),
                 "tokens": info.get("tokens"),
                 "cost": info.get("cost"),
                 "raw": {"info": info, "parts": [p for p in parts if p["type"] in ("text", "file")]},
@@ -85,7 +93,7 @@ def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
                     "output": state.get("output"),
                     "error": state.get("error"),
                     "callID": part.get("callID"),
-                    "raw": part,
+                    "raw": {k: v for k, v in part.items() if k != "requestInput"},
                 }
             )
     return records

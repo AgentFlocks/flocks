@@ -1726,6 +1726,23 @@ async def get_session(sessionID: str, request: Request) -> SessionDetailResponse
     return SessionDetailResponse(**response.model_dump(), webUrl=_session_web_url(session.id))
 
 
+@router.get("/{sessionID}/trajectory/{messageID}/requests/{partID}", summary="Read a recorded model request")
+async def get_trajectory_request(sessionID: str, messageID: str, partID: str, request: Request) -> Dict[str, Any]:
+    from flocks.session.message import Message
+
+    current_user = require_user(request)
+    session = await _get_session_by_id_unfiltered(sessionID)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _require_session_read_access(session, current_user)
+    message = await Message.get_with_parts(sessionID, messageID)
+    if message:
+        for part in message.parts:
+            if part.id == partID and part.type == "step-start" and part.requestInput is not None:
+                return part.requestInput
+    raise HTTPException(status_code=404, detail="Recorded request not found")
+
+
 @router.get("/{sessionID}/trajectory", summary="Inspect the session execution trajectory")
 async def get_session_trajectory(
     sessionID: str, request: Request,

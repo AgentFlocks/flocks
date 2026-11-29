@@ -140,7 +140,58 @@ def test_projection_exposes_recorded_request_and_model_error():
     snapshot = {"version": 1, "payload": {"messages": [{"role": "user", "content": "original input"}]}}
     source.parts.append(StepStartPart(sessionID="ses_test", messageID="msg_a", requestInput=snapshot))
     row = project_records([source])[0]
-    assert row["input"] == snapshot
+    assert row["input"] is None
+    assert row["requestRef"] == {"messageID": "msg_a", "partID": source.parts[-1].id}
     assert row["error"]["message"] == "stream failed"
     assert row["status"] == "error"
     assert project_records([message()])[0]["input"] is None
+
+
+def test_retry_uses_final_request_pair_and_list_omits_large_snapshots():
+    import json
+    from flocks.session.message import StepStartPart, PartTime
+    source = message()
+    for index in range(2):
+        source.parts.append(StepStartPart(
+            id=f"attempt_{index}", sessionID="ses_test", messageID="msg_a",
+            time=PartTime(start=1000 + index * 2000, end=2000 + index * 3000),
+            requestInput={"payload": {"messages": [{"content": "x" * 900000}]}},
+            modelTiming={"requestStart": 1000 + index * 2000,
+                         "firstOutput": 3500 if index else None,
+                         "lastOutput": 4500 if index else None, "finished": True},
+        ))
+    rows = project_records([source])
+    assert rows[0]["requestRef"]["partID"] == "attempt_1"
+    assert rows[0]["modelTiming"]["firstOutput"] == 3500
+    assert len(json.dumps(rows)) < 10000
+    # While the retry is waiting for its first token, never reuse old timing.
+    source.parts[-1].modelTiming = None
+    assert project_records([source])[0]["modelTiming"] == {
+        "requestStart": 3000, "firstOutput": None, "lastOutput": None, "finished": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_request_detail_authorization_and_exact_part(monkeypatch, allowed):
+    from flocks.server.routes import session as routes
+    from flocks.session.message import Message, StepStartPart
+    source = message()
+    snapshot = {"version": 1, "payload": {"messages": [{"content": "original"}]}}
+    source.parts.append(StepStartPart(id="request_2", sessionID="ses_test", messageID="msg_a", requestInput=snapshot))
+    monkeypatch.setattr(routes, "require_user", lambda request: object())
+    monkeypatch.setattr(routes, "_get_session_by_id_unfiltered", AsyncMock(return_value=SimpleNamespace(id="ses_test")))
+    monkeypatch.setattr(routes.SessionPolicy, "can_read", lambda session, user: allowed)
+    reader = AsyncMock(return_value=source)
+    monkeypatch.setattr(Message, "get_with_parts", reader)
+    request = Request({"type": "http"})
+    if not allowed:
+        with pytest.raises(HTTPException) as error:
+            await routes.get_trajectory_request("ses_test", "msg_a", "request_2", request)
+        assert error.value.status_code == 403
+        reader.assert_not_awaited()
+    else:
+        assert await routes.get_trajectory_request("ses_test", "msg_a", "request_2", request) == snapshot
+        reader.assert_awaited_once_with("ses_test", "msg_a")
+        with pytest.raises(HTTPException) as error:
+            await routes.get_trajectory_request("ses_test", "msg_a", "missing", request)
+        assert error.value.status_code == 404

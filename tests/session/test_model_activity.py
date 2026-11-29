@@ -203,3 +203,15 @@ async def test_no_output_does_not_fabricate_first_token(recording):
     await activity.stop()
     await activity.finish_request()
     assert store.await_args_list[-1].args[2].modelTiming["firstOutput"] is None
+
+
+async def test_request_snapshot_is_persisted_but_never_broadcast(recording):
+    activity, clock, store, publish = recording
+    snapshot = {"payload": {"messages": [{"content": "x" * 900000}]}}
+    await activity.start(request_input=snapshot)
+    clock.now = 2
+    await activity.note_output()
+    await activity.stop()
+    await activity.finish_request()
+    assert store.await_args_list[-1].args[2].requestInput == snapshot
+    assert all("requestInput" not in call.args[1]["part"] for call in publish.await_args_list)

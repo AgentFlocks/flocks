@@ -275,3 +275,28 @@ it("zooms the timeline and scopes records to a selected segment without removing
   fireEvent.click(screen.getByRole("button",{name:"trajectory.resetTimeline"}));
   expect(screen.getByText("later_tool")).toBeVisible();
 });
+it("keeps timeline listeners stable and preserves zoom through pagination", async () => {
+  const observe = vi.fn(), disconnect = vi.fn();
+  vi.stubGlobal("ResizeObserver", class { observe = observe; disconnect = disconnect; });
+  const { unmount } = render(<SessionTrajectory sessionId="ses_1" />);
+  try {
+    await screen.findByText("test_tool");
+    const track = screen.getByLabelText("trajectory.overview");
+    const remove = vi.spyOn(track, "removeEventListener");
+    fireEvent.click(screen.getByRole("button", { name: "trajectory.zoomIn" }));
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "needle" } });
+    expect(observe).toHaveBeenCalledTimes(1);
+    expect(disconnect).not.toHaveBeenCalled();
+    expect(screen.getByText("150%")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "trajectory.older" }));
+    await waitFor(() => expect(observe).toHaveBeenCalledTimes(2));
+    expect(remove).toHaveBeenCalledWith("wheel", expect.any(Function));
+    expect(screen.getByText("150%")).toBeVisible();
+    unmount();
+    expect(disconnect).toHaveBeenCalledTimes(2);
+  } finally {
+    unmount();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  }
+});

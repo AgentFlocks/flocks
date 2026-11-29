@@ -15,6 +15,7 @@ export interface TrajectoryRecord {
   end: number | null;
   durationMs: number | null;
   input?: unknown;
+  requestRef?: { messageID: string; partID: string } | null;
   output?: unknown;
   error?: unknown;
   tokens?: {
@@ -43,6 +44,14 @@ export async function getTrajectory(
   const response = await client.get(
     `/api/session/${encodeURIComponent(sessionID)}/trajectory`,
     { params: { before, limit: 50 }, signal },
+  );
+  return response.data;
+}
+
+export async function getTrajectoryRequest(sessionID: string, ref: NonNullable<TrajectoryRecord["requestRef"]>, signal?: AbortSignal): Promise<unknown> {
+  const response = await client.get(
+    `/api/session/${encodeURIComponent(sessionID)}/trajectory/${encodeURIComponent(ref.messageID)}/requests/${encodeURIComponent(ref.partID)}`,
+    { signal },
   );
   return response.data;
 }

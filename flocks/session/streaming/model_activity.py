@@ -34,7 +34,7 @@ class ModelActivity:
         try:
             if self.publish:
                 await self.publish("message.part.updated", {
-                    "part": part.model_dump(mode="json", exclude_none=True),
+                    "part": part.model_dump(mode="json", exclude_none=True, exclude={"requestInput"}),
                 })
         except Exception as exc:
             log.warn("publish_failed", {"error": str(exc)})

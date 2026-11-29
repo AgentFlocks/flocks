@@ -25,3 +25,17 @@ def test_snapshot_reports_redaction_and_bounds_large_input():
     long = snapshot([{"content": "x" * 10000}], max_chars=100)
     assert long["truncated"]
     assert len(str(long)) < 1000
+
+
+def test_tool_schema_names_are_not_secret_values():
+    schema = {"type": "object", "properties": {
+        "password": {"type": "string", "description": "Account password"},
+        "headers": {"type": "object", "properties": {"authorization": {"type": "string"}}},
+    }}
+    result = build_request_snapshot(messages=[], tools=[
+        {"type": "function", "function": {"name": "login", "parameters": schema}},
+        {"name": "login", "input_schema": schema},
+    ], options={"password": "SECRET", "headers": {"authorization": "SECRET"}}, provider_id="p", model_id="m")
+    assert result["payload"]["tools"][0]["function"]["parameters"] == schema
+    assert result["payload"]["tools"][1]["input_schema"] == schema
+    assert "SECRET" not in str(result)
