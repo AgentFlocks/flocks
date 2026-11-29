@@ -349,13 +349,14 @@
     "kinds": {
       "preprocessing": "模型调用 · 预处理",
       "reply": "模型调用 · 回复",
-      "user": "用户",
+      "user": "用户输入",
       "assistant": "助手",
       "reasoning": "模型调用 · 思考",
-      "tool": "工具",
+      "tool": "工具调用",
       "compaction": "上下文压缩",
       "step-start": "模型活动",
       "step-finish": "步骤结束",
+      "user-upload": "用户上传",
       "file": "附件",
       "retry": "重试"
     },

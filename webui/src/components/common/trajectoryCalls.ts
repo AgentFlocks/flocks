@@ -12,6 +12,7 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
   const messages = new Map(
     source.filter((r) => r.kind === "assistant").map((r) => [r.messageID, r]),
   );
+  const userMessages = new Set(source.filter((r) => r.kind === "user").map((r) => r.messageID));
   const reasoningCounts = new Map<string, number>();
   source
     .filter((r) => r.kind === "reasoning")
@@ -23,6 +24,14 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
     );
   for (const record of source) {
     if (record.kind === "step-start" || record.kind === "step-finish") continue;
+    if (record.kind === "file" && userMessages.has(record.messageID)) {
+      const file = record.raw as { source?: { root?: string }; url?: string } | null;
+      // Only explicit upload provenance qualifies; file/MCP references stay attachments.
+      if (file?.source?.root === "session-upload" || file?.url?.startsWith("data:")) {
+        result.push({ ...record, kind: "user-upload" });
+        continue;
+      }
+    }
     if (record.kind !== "assistant") {
       result.push({
         ...record,

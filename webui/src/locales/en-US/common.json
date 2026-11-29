@@ -349,13 +349,14 @@
     "kinds": {
       "preprocessing": "Model call · preprocessing",
       "reply": "Model call · reply",
-      "user": "User",
+      "user": "User input",
       "assistant": "Assistant",
       "reasoning": "Model call · reasoning",
-      "tool": "Tool",
+      "tool": "Tool call",
       "compaction": "Compaction",
       "step-start": "Model activity",
       "step-finish": "Step finish",
+      "user-upload": "User upload",
       "file": "Attachment",
       "retry": "Retry"
     },

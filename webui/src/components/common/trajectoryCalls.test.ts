@@ -160,3 +160,15 @@ it('distinguishes absent usage from recorded zero usage', () => {
   expect(zero.find(r=>r.kind==='reply')?.phaseUsage?.value).toBe(0);
   expect(zero.find(r=>r.kind==='reasoning')?.phaseUsage?.value).toBe(0);
 });
+
+it("distinguishes user uploads from references and assistant files", () => {
+  const result = projectCalls([
+    record("user", "user"),
+    record("uploaded", "file", { raw: { source: { root: "session-upload" } } }),
+    record("inline", "file", { raw: { url: "data:image/png;base64,AA==" } }),
+    record("reference", "file", { raw: { url: "file:///reference.txt" } }),
+    record("generated", "file", { messageID: "assistant", raw: { source: { root: "session-upload" } } }),
+  ]);
+  expect(result.filter((r) => r.kind === "user-upload").map((r) => r.id)).toEqual(["uploaded", "inline"]);
+  expect(result.filter((r) => r.kind === "file").map((r) => r.id)).toEqual(["reference", "generated"]);
+});

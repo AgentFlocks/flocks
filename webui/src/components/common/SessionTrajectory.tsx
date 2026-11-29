@@ -31,6 +31,7 @@ const duration = (value: number | null) =>
       : `${(value / 1000).toFixed(2)} s`;
 const colors: Record<string, string> = {
   user: "bg-blue-500",
+  "user-upload": "bg-blue-500",
   assistant: "bg-violet-500",
   preprocessing: "bg-zinc-400",
   reply: "bg-violet-500",
@@ -50,6 +51,8 @@ export default function SessionTrajectory({
       <span>
         {tr("toolCall")}{" · "}<span>{record.title}</span>
       </span>
+    ) : record.kind === "user-upload" ? (
+      <span>{tr("kinds.user-upload")}{" · "}<span>{record.title}</span></span>
     ) : (
       t(`trajectory.kinds.${record.title}`, { defaultValue: record.title })
     );
@@ -413,7 +416,7 @@ export default function SessionTrajectory({
                                     top:
                                       r.kind === "tool"
                                         ? 38
-                                        : r.kind === "user"
+                                        : (r.kind === "user" || r.kind === "user-upload")
                                           ? 0
                                           : 19,
                                   }}
