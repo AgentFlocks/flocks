@@ -35,6 +35,11 @@ TITLE_COLUMNS = 12
 # Operations of one batch shown before the rest is counted; --verbose shows all.
 SHOWN_OPERATIONS = 12
 
+# Handed to this process and not to what it runs: the model's key, what the enterprise core
+# passed.  Out of the environment for the run, put back after it.
+_HELD = ("FLOCKS_DOCTOR_FROM_CORE", "FLOCKS_DOCTOR_FINDINGS", "FLOCKS_DOCTOR_FACTS", "FLOCKS_DOCTOR_EXTRA_ROOTS",
+         "FLOCKS_DOCTOR_MODEL", "FLOCKS_DOCTOR_BASE_URL", "FLOCKS_DOCTOR_API_KEY", "FLOCKS_DOCTOR_API")
+
 _MARKS = {OK: "✓", WARN: "!", FAIL: "✗", SKIP: "-"}
 _PLAIN_MARKS = {OK: "[ok]", WARN: "[!!]", FAIL: "[xx]", SKIP: "[--]"}
 
@@ -102,8 +107,9 @@ def main(argv: Optional[Sequence[str]] = None, *, stdin: Optional[TextIO] = None
     stdin = stdin if stdin is not None else sys.stdin
     out = _Output(stdout if stdout is not None else sys.stdout)
     progress = _Progress()
+    held = {key: os.environ.pop(key) for key in _HELD if key in os.environ}
     try:
-        return _run(options, stdin, out, progress)
+        return _run(options, stdin, out, progress, held)
     except KeyboardInterrupt:
         out.line()
         if progress.current is not None:
@@ -121,6 +127,8 @@ def main(argv: Optional[Sequence[str]] = None, *, stdin: Optional[TextIO] = None
 
         out.line("".join(traceback.format_exception(type(error), error, error.__traceback__)).rstrip())
         return EXIT_PROBLEMS
+    finally:
+        os.environ.update(held)
 
 
 class _HandedOff(Exception):
@@ -145,7 +153,7 @@ class _RuleResult:
     quit: bool = False  # the person answered q: the run ends here
 
 
-def _run(options: argparse.Namespace, stdin: TextIO, out: _Output, progress: _Progress) -> int:
+def _run(options: argparse.Namespace, stdin: TextIO, out: _Output, progress: _Progress, held: dict) -> int:
     if options.json and (options.ai or options.ai_session):
         out.line("--json 只输出规则检查的结果，不能和 --ai 一起用")
         return EXIT_USAGE
@@ -153,17 +161,17 @@ def _run(options: argparse.Namespace, stdin: TextIO, out: _Output, progress: _Pr
     interactive = bool(getattr(stdin, "isatty", lambda: False)())
     if options.ai_session:
         # The enterprise core ran its own checks and hands the model part over.
-        if os.environ.get("FLOCKS_DOCTOR_FROM_CORE") != "1":
+        if held.get("FLOCKS_DOCTOR_FROM_CORE") != "1":
             out.line("--ai-session 只给企业版核心用：运行 flocks doctor --ai")
             return EXIT_USAGE
         try:
-            findings = json.loads(os.environ.get("FLOCKS_DOCTOR_FINDINGS") or "[]")
+            findings = json.loads(held.get("FLOCKS_DOCTOR_FINDINGS") or "[]")
         except ValueError:
             findings = []
-        roots = [root for root in os.environ.get("FLOCKS_DOCTOR_EXTRA_ROOTS", "").split(os.pathsep) if root]
+        roots = [root for root in held.get("FLOCKS_DOCTOR_EXTRA_ROOTS", "").split(os.pathsep) if root]
         base = _RuleResult(EXIT_PROBLEMS if any(item.get("status") == FAIL for item in findings) else EXIT_OK,
                            [], set(), interactive)
-        return _model_phase(options, stdin, out, context, base, findings_json=findings, extra_roots=roots,
+        return _model_phase(options, stdin, out, context, base, held, findings_json=findings, extra_roots=roots,
                             managed=True)
     if context.deploy_mode == "managed":
         if options.json:
@@ -178,7 +186,7 @@ def _run(options: argparse.Namespace, stdin: TextIO, out: _Output, progress: _Pr
         return EXIT_OK
     if options.json or options.no_ai or result.quit:
         return result.code
-    return _model_phase(options, stdin, out, context, result)
+    return _model_phase(options, stdin, out, context, result, held)
 
 
 def _findings_json(findings: list) -> list:
@@ -198,7 +206,7 @@ def _read_answer(stdin: TextIO) -> str:
 
 
 def _model_phase(options: argparse.Namespace, stdin: TextIO, out: _Output, context: Context, result: _RuleResult,
-                 *, findings_json: Optional[list] = None, extra_roots: Optional[list] = None,
+                 held: dict, *, findings_json: Optional[list] = None, extra_roots: Optional[list] = None,
                  managed: bool = False) -> int:
     """Hand what the rules could not settle to the installation's own model, when asked or agreed to."""
     from flocks.doctor import ai, llm
@@ -219,7 +227,7 @@ def _model_phase(options: argparse.Namespace, stdin: TextIO, out: _Output, conte
         if _read_answer(stdin).lower() not in ("y", "yes"):
             return result.code
     try:
-        endpoint = llm.resolve_endpoint(context.config_dir)
+        endpoint = llm.resolve_endpoint(context.config_dir, environ={**os.environ, **held})
     except llm.ModelUnavailable as unavailable:
         out.line()
         out.line(f"没法让模型来查：{unavailable}")
@@ -227,7 +235,7 @@ def _model_phase(options: argparse.Namespace, stdin: TextIO, out: _Output, conte
     from flocks.doctor import evidence
 
     try:
-        facts = json.loads(os.environ.get("FLOCKS_DOCTOR_FACTS") or "null") if managed else None
+        facts = json.loads(held.get("FLOCKS_DOCTOR_FACTS") or "null") if managed else None
     except ValueError:
         facts = None
     facts = facts if isinstance(facts, dict) else None

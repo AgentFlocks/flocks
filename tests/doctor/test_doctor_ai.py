@@ -817,3 +817,27 @@ def test_commands_the_doctor_runs_get_none_of_its_own_settings(monkeypatch) -> N
     environment = diagnostics.child_environment()
 
     assert not [key for key in environment if key.startswith("FLOCKS_DOCTOR_")] and environment["FLOCKS_ROOT"] == "/kept"
+
+
+def test_a_key_the_end_of_a_log_cut_into_is_masked() -> None:
+    cut = ("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-cut-7\n-----END " + "PRIVATE KEY-----\nlater line\n"
+           "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEpAIBAAKCAQEA-head-8")
+
+    masked = ai.mask(cut)
+
+    assert "cut-7" not in masked and "head-8" not in masked and "later line" in masked
+
+
+def test_nothing_the_doctor_runs_gets_its_own_settings(plan, model_env, monkeypatch) -> None:
+    import os
+
+    plan([Finding("service", "服务", OK, "在运行")])
+    model_env([{"calls": [("finish", {"summary": "s", "resolved": True})]}])
+    seen = []
+    monkeypatch.setattr(runner, "run_checks",
+                        lambda _context: seen.append(sorted(key for key in os.environ if key.startswith("FLOCKS_DOCTOR_"))) or [])
+
+    runner.main(["--ai", "--problem", "x"], stdin=_Terminal("y\n\n"), stdout=io.StringIO())
+
+    assert seen == [[]]  # the model's key was not in the environment the checks ran in
+    assert os.environ.get("FLOCKS_DOCTOR_API_KEY") == SECRET  # and is back once the run is over

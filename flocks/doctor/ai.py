@@ -53,6 +53,9 @@ _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore")
 # Whole values that are credentials whatever names them.
 _MASKS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[私钥已遮掉]"),
+    # A key the end of a log cut into: what is before its end marker, what is after its start.
+    (re.compile(r"\A[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[私钥已遮掉]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*\Z"), "[私钥已遮掉]"),
     # An Authorization header, its scheme and credentials, as sent or as pasted from one.
     (re.compile(r"(?i)\b((?:proxy-)?authorization\s*[:=]\s*)(?:(?:basic|bearer|token|digest|negotiate|apikey)\s+)?"
                 r"[^\s,;\"']+"), r"\1***"),
