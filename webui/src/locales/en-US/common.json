@@ -287,7 +287,8 @@
     "handlers": "handlers"
   },
   "trajectory": {
-    "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Tokens cover the entire model call.",
+    "inputTokens": "Input tokens",
+    "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Only input tokens and cache usage are shown here.",
     "callTokens": "Call total",
 
     "timeUnknown": "Time not recorded",

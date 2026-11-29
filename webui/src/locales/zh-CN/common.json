@@ -287,7 +287,8 @@
     "handlers": "个处理器"
   },
   "trajectory": {
-    "preprocessingHint": "请求开始至首个可观测输出的区间，包含网络等待和服务端处理，不等同于纯 prefill；缺少边界时不推算时长。Token 为整个模型调用的用量。",
+    "inputTokens": "输入 Token",
+    "preprocessingHint": "请求开始至首个可观测输出的区间，包含网络等待和服务端处理，不等同于纯 prefill；缺少边界时不推算时长。此处仅展示输入 Token 与缓存用量。",
     "callTokens": "调用总用量",
 
     "timeUnknown": "未记录时间",

@@ -551,7 +551,7 @@ export default function SessionTrajectory({
                               </span>
                               <span className="min-w-0 truncate text-xs text-zinc-500">
                                 {r.kind === "preprocessing"
-                                  ? `${r.model || tr("unknownModel")}${r.tokens ? ` · ${tr("callTokens")} ${r.tokens.input + r.tokens.output + r.tokens.reasoning} tokens` : ""}`
+                                  ? `${r.model || tr("unknownModel")}${r.tokens ? ` · ${tr("inputTokens")} ${r.tokens.input} tokens` : ""}`
                                   : r.text ||
                                     json(
                                       r.error ??
@@ -628,11 +628,13 @@ export default function SessionTrajectory({
                       </dd>
                       {selected.tokens && (
                         <>
-                          <dt>Tokens (in / out / reasoning)</dt>
-                          <dd>
-                            {selected.tokens.input} / {selected.tokens.output} /{" "}
-                            {selected.tokens.reasoning}
-                          </dd>
+                          {selected.kind === "preprocessing" ? <>
+                            <dt>{tr("inputTokens")}</dt>
+                            <dd>{selected.tokens.input}</dd>
+                          </> : <>
+                            <dt>Tokens (in / out / reasoning)</dt>
+                            <dd>{selected.tokens.input} / {selected.tokens.output} / {selected.tokens.reasoning}</dd>
+                          </>}
                           <dt>Cache (read / write)</dt>
                           <dd>
                             {selected.tokens.cache?.read ?? "—"} /{" "}
