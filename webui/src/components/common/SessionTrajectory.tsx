@@ -267,7 +267,13 @@ export default function SessionTrajectory({
             onChange={(e) => setKind(e.target.value)}
             className={`${button} bg-white dark:bg-zinc-900`}
           >
-            {["all", ...new Set(records.map((r) => r.kind))].map((k) => (
+            {["all", ...Array.from(new Set(records.map((r) => r.kind)))
+              .filter((k) => k !== "file")
+              .sort((a, b) => {
+                const order = ["user", "preprocessing", "reasoning", "reply", "tool", "user-upload"];
+                const rank = (k: string) => order.indexOf(k) < 0 ? order.length : order.indexOf(k);
+                return rank(a) - rank(b) || a.localeCompare(b);
+              })].map((k) => (
               <option key={k} value={k}>
                 {k === "all"
                   ? tr("all")
