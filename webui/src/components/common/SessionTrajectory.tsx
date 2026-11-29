@@ -47,11 +47,9 @@ export default function SessionTrajectory({
   const tr = (key: string) => t(`trajectory.${key}`);
   const recordTitle = (record: TrajectoryRecord) =>
     record.kind === "tool" ? (
-      <>
-        <span>{tr("toolCall")}</span>
-        <span aria-hidden="true"> · </span>
-        <span>{record.title}</span>
-      </>
+      <span>
+        {tr("toolCall")}{" · "}<span>{record.title}</span>
+      </span>
     ) : (
       t(`trajectory.kinds.${record.title}`, { defaultValue: record.title })
     );
