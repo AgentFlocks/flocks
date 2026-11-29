@@ -533,29 +533,6 @@ export default function SessionTrajectory({
                           {r.parentCallID && (
                             <span aria-hidden="true" className="pointer-events-none absolute left-0 top-1/2 w-5 border-t-2 border-violet-200 dark:border-violet-800" />
                           )}
-                          {r.kind === "model-call" && (
-                            <button
-                              type="button"
-                              aria-label={tr("toggleCall")}
-                              aria-expanded={!collapsedCalls.has(r.id)}
-                              className="px-2 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                              onClick={() =>
-                                setCollapsedCalls((old) => {
-                                  const next = new Set(old);
-                                  next.has(r.id)
-                                    ? next.delete(r.id)
-                                    : next.add(r.id);
-                                  return next;
-                                })
-                              }
-                            >
-                              {collapsedCalls.has(r.id) ? (
-                                <ChevronRight size={14} />
-                              ) : (
-                                <ChevronDown size={14} />
-                              )}
-                            </button>
-                          )}
                           <button
                             onClick={() => select(r)}
                             aria-pressed={selectedID === r.id}
@@ -596,6 +573,30 @@ export default function SessionTrajectory({
                                 : new Date(r.start).toLocaleTimeString()}</span>
                             </span>
                           </button>
+                          {r.kind === "model-call" && (
+                            <button
+                              type="button"
+                              aria-label={tr("toggleCall")}
+                              aria-expanded={!collapsedCalls.has(r.id)}
+                              title={tr("toggleCall")}
+                              className="shrink-0 border-b border-zinc-100 px-3 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-800 dark:hover:bg-zinc-800"
+                              onClick={() =>
+                                setCollapsedCalls((old) => {
+                                  const next = new Set(old);
+                                  next.has(r.id)
+                                    ? next.delete(r.id)
+                                    : next.add(r.id);
+                                  return next;
+                                })
+                              }
+                            >
+                              {collapsedCalls.has(r.id) ? (
+                                <ChevronRight size={14} />
+                              ) : (
+                                <ChevronDown size={14} />
+                              )}
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
