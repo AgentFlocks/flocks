@@ -55,6 +55,16 @@ export default function SessionTrajectory({
     ) : (
       t(`trajectory.kinds.${record.title}`, { defaultValue: record.title })
     );
+  const usageLabel = (record: CallRecord) =>
+    tr(
+      record.kind === "reasoning"
+        ? record.phaseUsage?.scope === "call"
+          ? "callReasoningTokens"
+          : "reasoningTokens"
+        : record.phaseUsage?.scope === "call"
+          ? "callOutputTokens"
+          : "outputTokens",
+    );
   const scroller = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState<TrajectoryPage | null>(null);
   const [before, setBefore] = useState<string>();
@@ -549,6 +559,25 @@ export default function SessionTrajectory({
                                   {r.archived ? ` · ${tr("archived")}` : ""}
                                 </span>
                               </span>
+                              {r.phaseUsage && (
+                                <span
+                                  className="shrink-0 text-[11px] font-normal text-zinc-500"
+                                  title={
+                                    r.phaseUsage.scope === "call"
+                                      ? tr(
+                                          r.kind === "reasoning"
+                                            ? "reasoningUsageHint"
+                                            : "outputUsageHint",
+                                        )
+                                      : undefined
+                                  }
+                                >
+                                  {usageLabel(r)}{" "}
+                                  {r.phaseUsage.value == null
+                                    ? tr("tokensUnknown")
+                                    : r.phaseUsage.value.toLocaleString()}
+                                </span>
+                              )}
                               <span className="min-w-0 truncate text-xs text-zinc-500">
                                 {r.kind === "preprocessing"
                                   ? `${r.model || tr("unknownModel")}${r.tokens ? ` · ${tr("inputTokens")} ${r.tokens.input} tokens` : ""}`
@@ -626,15 +655,33 @@ export default function SessionTrajectory({
                           ? tr("timeUnknown")
                           : new Date(selected.start).toLocaleString()}
                       </dd>
+                      {selected.phaseUsage && (
+                        <>
+                          <dt>{usageLabel(selected)}</dt>
+                          <dd>
+                            {selected.phaseUsage.value == null
+                              ? tr("tokensUnknown")
+                              : selected.phaseUsage.value.toLocaleString()}
+                          </dd>
+                        </>
+                      )}
                       {selected.tokens && (
                         <>
-                          {selected.kind === "preprocessing" ? <>
-                            <dt>{tr("inputTokens")}</dt>
-                            <dd>{selected.tokens.input}</dd>
-                          </> : <>
-                            <dt>Tokens (in / out / reasoning)</dt>
-                            <dd>{selected.tokens.input} / {selected.tokens.output} / {selected.tokens.reasoning}</dd>
-                          </>}
+                          {selected.kind === "preprocessing" ? (
+                            <>
+                              <dt>{tr("inputTokens")}</dt>
+                              <dd>{selected.tokens.input}</dd>
+                            </>
+                          ) : (
+                            <>
+                              <dt>Tokens (in / out / reasoning)</dt>
+                              <dd>
+                                {selected.tokens.input} /{" "}
+                                {selected.tokens.output} /{" "}
+                                {selected.tokens.reasoning}
+                              </dd>
+                            </>
+                          )}
                           <dt>Cache (read / write)</dt>
                           <dd>
                             {selected.tokens.cache?.read ?? "—"} /{" "}
@@ -643,6 +690,15 @@ export default function SessionTrajectory({
                         </>
                       )}
                     </dl>
+                    {selected.phaseUsage?.scope === "call" && (
+                      <p className="mb-3 text-xs text-zinc-500">
+                        {tr(
+                          selected.kind === "reasoning"
+                            ? "reasoningUsageHint"
+                            : "outputUsageHint",
+                        )}
+                      </p>
+                    )}
                     {(
                       [
                         ["text", selected.text || undefined],

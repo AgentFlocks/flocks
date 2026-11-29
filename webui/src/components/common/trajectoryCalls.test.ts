@@ -134,3 +134,29 @@ it("renders ongoing text as a start marker without a finished span", () => {
   expect(reply.durationMs).toBeNull();
   expect(reply.status).toBe("pending");
 });
+
+it('shows reasoning and output usage without double counting model tokens', () => {
+  const result = projectCalls([
+    record('msg1','assistant',{text:'answer',tokens:{input:100,output:30,reasoning:20}}),
+    record('thought','reasoning',{text:'thinking'}),
+  ]);
+  expect(result.find(r=>r.kind==='reasoning')?.phaseUsage).toEqual({value:20,scope:'phase'});
+  expect(result.find(r=>r.kind==='reply')?.phaseUsage).toEqual({value:30,scope:'phase'});
+  expect(result.reduce((sum,r)=>sum+(r.tokens?.input??0)+(r.tokens?.output??0)+(r.tokens?.reasoning??0),0)).toBe(150);
+});
+it('labels totals shared by multiple thoughts or tool arguments as call-level usage', () => {
+  const result = projectCalls([
+    record('msg1','assistant',{text:'answer',tokens:{input:100,output:30,reasoning:20}}),
+    record('thought1','reasoning'),record('thought2','reasoning'),record('tool','tool'),
+  ]);
+  expect(result.filter(r=>r.kind==='reasoning').map(r=>r.phaseUsage)).toEqual([{value:20,scope:'call'},{value:20,scope:'call'}]);
+  expect(result.find(r=>r.kind==='reply')?.phaseUsage).toEqual({value:30,scope:'call'});
+});
+it('distinguishes absent usage from recorded zero usage', () => {
+  const missing = projectCalls([record('msg1','assistant',{text:'answer'}),record('thought','reasoning')]);
+  expect(missing.find(r=>r.kind==='reply')?.phaseUsage?.value).toBeNull();
+  expect(missing.find(r=>r.kind==='reasoning')?.phaseUsage?.value).toBeNull();
+  const zero = projectCalls([record('msg1','assistant',{text:'answer',tokens:{input:1,output:0,reasoning:0}}),record('thought','reasoning')]);
+  expect(zero.find(r=>r.kind==='reply')?.phaseUsage?.value).toBe(0);
+  expect(zero.find(r=>r.kind==='reasoning')?.phaseUsage?.value).toBe(0);
+});

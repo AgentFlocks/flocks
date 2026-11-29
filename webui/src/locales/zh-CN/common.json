@@ -287,6 +287,14 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "reasoningTokens": "思考 Token",
+    "outputTokens": "输出 Token",
+    "callReasoningTokens": "本次调用思考 Token",
+    "callOutputTokens": "本次调用输出 Token",
+    "tokensUnknown": "未记录",
+    "reasoningUsageHint": "模型仅记录了本次调用的思考 Token 总量，无法精确拆分到多段思考；此处显示调用总量，不重复计入页面统计。",
+    "outputUsageHint": "这是本次模型调用的输出 Token 总量，包含工具调用参数，不能全部归为回复文本；不重复计入页面统计。",
+
     "inputTokens": "输入 Token",
     "preprocessingHint": "请求开始至首个可观测输出的区间，包含网络等待和服务端处理，不等同于纯 prefill；缺少边界时不推算时长。此处仅展示输入 Token 与缓存用量。",
     "callTokens": "调用总用量",

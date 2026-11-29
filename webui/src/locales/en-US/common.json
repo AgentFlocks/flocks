@@ -287,6 +287,14 @@
     "handlers": "handlers"
   },
   "trajectory": {
+    "reasoningTokens": "Reasoning tokens",
+    "outputTokens": "Output tokens",
+    "callReasoningTokens": "Call reasoning tokens",
+    "callOutputTokens": "Call output tokens",
+    "tokensUnknown": "Not recorded",
+    "reasoningUsageHint": "Only call-level reasoning usage is recorded; it cannot be allocated precisely across multiple reasoning blocks. It is not counted again in page totals.",
+    "outputUsageHint": "Call-level output usage includes tool arguments and cannot be attributed entirely to reply text. It is not counted again in page totals.",
+
     "inputTokens": "Input tokens",
     "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Only input tokens and cache usage are shown here.",
     "callTokens": "Call total",

@@ -2,16 +2,43 @@ import type { TrajectoryRecord } from "@/api/trajectory";
 
 export interface CallRecord extends TrajectoryRecord {
   model?: string;
+  phaseUsage?: { value: number | null; scope: "phase" | "call" };
   timingSpans?: Array<{ start: number; end: number | null }>;
 }
 
 /** Flat presentation of observed model phases; canonical records remain unchanged. */
 export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
   const result: CallRecord[] = [];
+  const messages = new Map(
+    source.filter((r) => r.kind === "assistant").map((r) => [r.messageID, r]),
+  );
+  const reasoningCounts = new Map<string, number>();
+  source
+    .filter((r) => r.kind === "reasoning")
+    .forEach((r) =>
+      reasoningCounts.set(
+        r.messageID,
+        (reasoningCounts.get(r.messageID) ?? 0) + 1,
+      ),
+    );
   for (const record of source) {
     if (record.kind === "step-start" || record.kind === "step-finish") continue;
     if (record.kind !== "assistant") {
-      result.push({ ...record });
+      result.push({
+        ...record,
+        ...(record.kind === "reasoning"
+          ? {
+              phaseUsage: {
+                value:
+                  messages.get(record.messageID)?.tokens?.reasoning ?? null,
+                scope:
+                  (reasoningCounts.get(record.messageID) ?? 0) > 1
+                    ? ("call" as const)
+                    : ("phase" as const),
+              },
+            }
+          : {}),
+      });
       continue;
     }
     const related = source.filter(
@@ -130,6 +157,10 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
         id: `${record.id}:reply`,
         kind: "reply",
         title: "reply",
+        phaseUsage: {
+          value: record.tokens?.output ?? null,
+          scope: related.some((r) => r.kind === "tool") ? "call" : "phase",
+        },
         start: ordered.length ? ordered[0].start : null,
         end: completeTiming
           ? Math.max(...timingSpans.map((span) => span.end!))
