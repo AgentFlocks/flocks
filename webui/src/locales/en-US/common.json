@@ -287,6 +287,7 @@
     "handlers": "handlers"
   },
   "trajectory": {
+    "timeUnknown": "Time not recorded",
     "toolCall": "Tool call",
     "collapseCalls": "Collapse model calls",
     "expandCalls": "Expand model calls",

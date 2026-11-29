@@ -45,9 +45,16 @@ export default function SessionTrajectory({
 }) {
   const { t } = useTranslation("common");
   const tr = (key: string) => t(`trajectory.${key}`);
-  const recordTitle = (record: TrajectoryRecord) => record.kind === "tool"
-    ? <><span>{tr("toolCall")}</span><span aria-hidden="true"> · </span><span>{record.title}</span></>
-    : t(`trajectory.kinds.${record.title}`, { defaultValue: record.title });
+  const recordTitle = (record: TrajectoryRecord) =>
+    record.kind === "tool" ? (
+      <>
+        <span>{tr("toolCall")}</span>
+        <span aria-hidden="true"> · </span>
+        <span>{record.title}</span>
+      </>
+    ) : (
+      t(`trajectory.kinds.${record.title}`, { defaultValue: record.title })
+    );
   const scroller = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState<TrajectoryPage | null>(null);
   const [before, setBefore] = useState<string>();
@@ -93,8 +100,12 @@ export default function SessionTrajectory({
 
   const [collapsedCalls, setCollapsedCalls] = useState<Set<string>>(new Set());
   const records = useMemo(() => projectCalls(page?.records ?? []), [page]);
-  const modelCalls = records.filter(record => record.kind === "model-call" && (record.childCount ?? 0) > 0);
-  const allCallsCollapsed = modelCalls.length > 0 && modelCalls.every(record => collapsedCalls.has(record.id));
+  const modelCalls = records.filter(
+    (record) => record.kind === "model-call" && (record.childCount ?? 0) > 0,
+  );
+  const allCallsCollapsed =
+    modelCalls.length > 0 &&
+    modelCalls.every((record) => collapsedCalls.has(record.id));
   const selected = records.find((record) => record.id === selectedID);
   const filtered = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
@@ -149,16 +160,29 @@ export default function SessionTrajectory({
   });
   const segments = useMemo(() => {
     const included = new Set(filtered.map((r) => r.id));
-    const timedMessages = new Set((page?.records ?? []).filter(r => r.kind === "step-start").map(r => r.messageID));
-    return trajectorySegments(
-      (page?.records ?? []).filter((r) =>
-        r.kind === "step-start"
-          ? included.has(r.messageID)
-          : (r.kind !== "assistant" || !timedMessages.has(r.messageID)) &&
-            r.kind !== "step-finish" &&
-            included.has(r.id),
-      ),
+    const timedMessages = new Set(
+      (page?.records ?? [])
+        .filter((r) => r.kind === "step-start")
+        .map((r) => r.messageID),
     );
+    const base = (page?.records ?? []).filter((r) =>
+      r.kind === "step-start"
+        ? included.has(r.messageID)
+        : (r.kind !== "assistant" || !timedMessages.has(r.messageID)) &&
+          r.kind !== "step-finish" &&
+          included.has(r.id),
+    );
+    const replies = filtered
+      .filter((r) => r.kind === "reply")
+      .flatMap((r) =>
+        (r.timingSpans ?? []).map((span) => ({
+          ...r,
+          start: span.start,
+          end: span.end,
+          durationMs: span.end == null ? null : span.end - span.start,
+        })),
+      );
+    return trajectorySegments([...base, ...replies]);
   }, [page, filtered]);
   const omittedMs = segments.reduce(
     (sum, segment) => sum + segment.gapBeforeMs,
@@ -301,7 +325,15 @@ export default function SessionTrajectory({
             type="button"
             className={button}
             disabled={modelCalls.length === 0}
-            onClick={() => setCollapsedCalls(new Set(allCallsCollapsed ? [] : modelCalls.map(record => record.id)))}
+            onClick={() =>
+              setCollapsedCalls(
+                new Set(
+                  allCallsCollapsed
+                    ? []
+                    : modelCalls.map((record) => record.id),
+                ),
+              )
+            }
           >
             {tr(allCallsCollapsed ? "expandCalls" : "collapseCalls")}
           </button>
@@ -335,6 +367,24 @@ export default function SessionTrajectory({
                 {tr("segmentScale")}
                 {omittedMs > 0 &&
                   ` · ${tr("omitted")} ${elapsedLabel(omittedMs)}`}
+              </span>
+            </div>
+            <div className="mb-2 flex flex-wrap gap-3 text-[10px] text-zinc-500">
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-zinc-400" />
+                {tr("modelLane")}
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-amber-500" />
+                {tr("kinds.reasoning")}
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-violet-500" />
+                {tr("kinds.reply")}
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-emerald-500" />
+                {tr("kinds.tool")}
               </span>
             </div>
             <div
@@ -397,9 +447,9 @@ export default function SessionTrajectory({
                                   : Math.max(0, r.end - r.start!);
                               return (
                                 <button
-                                  key={r.id}
-                                  aria-label={`${r.title} ${duration(r.durationMs)}`}
-                                  title={`${r.title} · ${new Date(r.start!).toLocaleString()}${r.end != null ? ` → ${clockLabel(r.end)}` : ""} · ${duration(r.durationMs)}`}
+                                  key={`${r.id}:${r.start}`}
+                                  aria-label={`${t(`trajectory.kinds.${r.title}`, { defaultValue: r.title })} ${duration(r.durationMs)}`}
+                                  title={`${t(`trajectory.kinds.${r.title}`, { defaultValue: r.title })} · ${new Date(r.start!).toLocaleString()}${r.end != null ? ` → ${clockLabel(r.end)}` : ""} · ${duration(r.durationMs)}`}
                                   onClick={() => select(r)}
                                   className={`absolute h-3 min-w-1 rounded-sm ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === (r.kind === "step-start" ? r.messageID : r.id) ? "ring-2 ring-zinc-900 dark:ring-white" : "opacity-75 hover:opacity-100"}`}
                                   style={{
@@ -524,7 +574,10 @@ export default function SessionTrajectory({
                           ) : (
                             <ChevronDown size={14} />
                           )}
-                          {tr("turn")} {records.find(record => record.turnID === row.turn)?.turnNumber ?? "—"} · {row.turn.slice(-8)}{" "}
+                          {tr("turn")}{" "}
+                          {records.find((record) => record.turnID === row.turn)
+                            ?.turnNumber ?? "—"}{" "}
+                          · {row.turn.slice(-8)}{" "}
                           <span className="text-zinc-500">
                             ({row.count} {tr("records")})
                           </span>
@@ -566,9 +619,11 @@ export default function SessionTrajectory({
                             <span className="flex shrink-0 items-center gap-2 whitespace-nowrap text-right text-[11px] tabular-nums text-zinc-500">
                               <span>{duration(r.durationMs)}</span>
                               <span aria-hidden="true">·</span>
-                              <span>{r.start == null
-                                ? "—"
-                                : new Date(r.start).toLocaleTimeString()}</span>
+                              <span>
+                                {r.start == null
+                                  ? tr("timeUnknown")
+                                  : new Date(r.start).toLocaleTimeString()}
+                              </span>
                             </span>
                           </button>
                           {r.kind === "model-call" && (
@@ -648,7 +703,7 @@ export default function SessionTrajectory({
                       <dt className="text-zinc-500">{tr("start")}</dt>
                       <dd>
                         {selected.start == null
-                          ? "—"
+                          ? tr("timeUnknown")
                           : new Date(selected.start).toLocaleString()}
                       </dd>
                       {selected.tokens && (

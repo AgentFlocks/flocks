@@ -155,3 +155,18 @@ it("folds model-call children and searches their content without showing timing 
     screen.getByText("model-call", { selector: "span" }),
   ).toBeInTheDocument();
 });
+
+it('shows reply text intervals on the timeline and opens the reply inspector', async () => {
+  const base = page.records[0];
+  vi.mocked(getTrajectory).mockResolvedValue({ ...page, records: [
+    { ...base, id: 'msg_1', kind: 'assistant', title: 'assistant', status: 'pending', error: undefined, input: undefined,
+      text: 'final answer', raw: { info: { modelID: 'model' }, parts: [{ type: 'text', text: 'final answer', time: { start: 1200, end: 1500 } }] } },
+    { ...base, id: 'marker', kind: 'step-start', title: 'step-start', error: undefined, input: undefined },
+  ] });
+  render(<SessionTrajectory sessionId="ses_1" />);
+  const replySpan = await screen.findByRole('button', { name: 'reply 300 ms' });
+  expect(replySpan).toHaveClass('bg-violet-500');
+  fireEvent.click(replySpan);
+  expect(screen.getByRole('heading', {name:'reply'})).toBeVisible();
+  expect(screen.getByText('final answer', {selector:'pre'})).toBeVisible();
+});

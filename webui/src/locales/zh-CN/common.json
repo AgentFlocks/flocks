@@ -287,6 +287,7 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "timeUnknown": "未记录时间",
     "toolCall": "工具调用",
     "collapseCalls": "折叠模型调用",
     "expandCalls": "展开模型调用",

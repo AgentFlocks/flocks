@@ -4,6 +4,7 @@ export interface CallRecord extends TrajectoryRecord {
   parentCallID?: string;
   model?: string;
   childCount?: number;
+  timingSpans?: Array<{ start: number; end: number | null }>;
 }
 
 /** Display hierarchy only: canonical records and timing markers remain unchanged. */
@@ -74,17 +75,71 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
         .filter((r) => r.kind === "reasoning")
         .map((r) => ({ ...r, parentCallID: record.id })),
     );
-    if (record.text)
+    if (record.text) {
+      const parts = (
+        record.raw as {
+          parts?: Array<{
+            type?: string;
+            text?: string;
+            time?: { start?: number; end?: number };
+          }>;
+        } | null
+      )?.parts;
+      const textParts = (parts ?? []).filter(
+        (part) => part.type === "text" && part.text,
+      );
+      const timingSpans = textParts.flatMap((part) => {
+        const start = part.time?.start;
+        if (typeof start !== "number" || !Number.isFinite(start)) return [];
+        const end = part.time?.end;
+        return [
+          {
+            start,
+            end:
+              typeof end === "number" && Number.isFinite(end) && end >= start
+                ? end
+                : null,
+          },
+        ];
+      });
+      const completeTiming =
+        textParts.length > 0 &&
+        timingSpans.length === textParts.length &&
+        timingSpans.every((span) => span.end != null);
+      const ordered = [...timingSpans].sort((a, b) => a.start - b.start);
+      let replyDuration = 0,
+        previousEnd = -Infinity;
+      for (const span of ordered) {
+        if (span.end == null) continue;
+        replyDuration += Math.max(
+          0,
+          span.end - Math.max(span.start, previousEnd),
+        );
+        previousEnd = Math.max(previousEnd, span.end);
+      }
       result.push({
         ...record,
         id: `${record.id}:reply`,
         kind: "reply",
         title: "reply",
         parentCallID: record.id,
+        start: ordered.length ? ordered[0].start : null,
+        end: completeTiming
+          ? Math.max(...timingSpans.map((span) => span.end!))
+          : null,
+        durationMs: completeTiming ? replyDuration : null,
+        timingSpans,
+        status:
+          record.status === "error"
+            ? "error"
+            : completeTiming || info?.finish || record.status === "completed"
+              ? "completed"
+              : record.status,
         tokens: undefined,
         cost: undefined,
         raw: record.raw,
       });
+    }
   }
   return result;
 }
