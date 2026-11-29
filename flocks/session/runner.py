@@ -5145,7 +5145,19 @@ class SessionRunner:
         caller_exception = sys.exception()
         self._context_limit_basis = None
         try:
-            await model_activity.start()
+            # Capture after hooks/catalog transforms and limit adjustments, before
+            # the provider can mutate its arguments. Never replay a request because
+            # diagnostic capture failed. Resumed activity does not duplicate inputs.
+            from flocks.session.request_snapshot import build_request_snapshot
+            request_input = None
+            try:
+                request_input = build_request_snapshot(
+                    messages=messages, tools=provider_tools, options=provider_options,
+                    provider_id=self.provider_id, model_id=self.model_id,
+                )
+            except Exception as exc:
+                log.warn("trajectory.request_capture_failed", {"error_type": type(exc).__name__})
+            await model_activity.start(request_input=request_input)
             # The request goes out from this provider instance with its
             # current endpoint and the model's current limits, as the stream
             # starts below (nothing awaited in between): a window it is refused

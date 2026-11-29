@@ -113,6 +113,7 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
       kind: "preprocessing",
       title: "preprocessing",
       text: "",
+      error: end == null ? record.error : undefined,
       model: [info?.providerID, info?.modelID].filter(Boolean).join(" / "),
       start,
       end,
@@ -122,9 +123,16 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
           ? "completed"
           : record.status === "error"
             ? "error"
-            : "recorded",
+            : record.status === "pending" ? "pending" : "recorded",
       raw: { message: record.raw, activity: activity.map((r) => r.raw) },
     });
+    if (record.status === "error" && end != null && !record.text) {
+      result.push({
+        ...record, id: `${record.id}:error`, kind: "model-error", title: "model-error",
+        text: "", input: undefined, tokens: undefined, cost: undefined,
+        start: record.end, end: record.end, durationMs: null,
+      });
+    }
     if (record.text) {
       const parts = (
         record.raw as {
@@ -188,6 +196,7 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
             : completeTiming || info?.finish || record.status === "completed"
               ? "completed"
               : record.status,
+        input: undefined,
         tokens: undefined,
         cost: undefined,
         raw: record.raw,

@@ -301,8 +301,10 @@
     "cacheRead": "读取",
     "cacheWrite": "写入",
     "usageSummaryHint": "统计当前页的模型调用，与筛选无关。输入包含缓存读取和写入，命中缓存为输入中缓存读取的部分。回复用量为非思考输出，包含工具调用参数；",
+    "requestInputMissing": "未记录本次请求输入。旧会话不会使用当前配置回填。",
+    "requestInputHint": "输入为请求处理后传给模型适配器的快照，并非 HTTP 原始报文。truncated / redacted 标记表示截断或脱敏；内联二进制内容省略。",
     "inputTokens": "输入 Token",
-    "preprocessingHint": "请求开始至首个可观测输出的区间，包含网络等待和服务端处理，不等同于纯 prefill；缺少边界时不推算时长。此处仅展示输入 Token 与缓存用量。",
+    "preprocessingHint": "请求开始至首个可观测输出的区间，包含网络等待和服务端处理，不等同于纯 prefill；缺少边界时不推算时长。此处展示已记录的请求输入、输入 Token 与缓存用量。",
     "callTokens": "调用总用量",
 
     "timeUnknown": "未记录时间",
@@ -353,6 +355,7 @@
     "output": "输出",
     "error": "错误",
     "kinds": {
+      "model-error": "模型调用 · 异常",
       "preprocessing": "模型调用 · 预处理",
       "reply": "模型调用 · 回复",
       "user": "用户输入",

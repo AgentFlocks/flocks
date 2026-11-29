@@ -35,7 +35,7 @@ def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
         text = "\n".join(p.get("text", "") for p in parts if p["type"] == "text")
         status = (
             "error"
-            if info.get("error")
+            if info.get("error") or info.get("finish") == "error"
             else "completed"
             if info["role"] == "user" or timing["end"] is not None
             else "pending"
@@ -55,6 +55,9 @@ def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
                 "text": text,
                 "status": status,
                 **timing,
+                "error": info.get("error"),
+                "input": next((p["requestInput"] for p in parts
+                               if p["type"] == "step-start" and p.get("requestInput") is not None), None),
                 "tokens": info.get("tokens"),
                 "cost": info.get("cost"),
                 "raw": {"info": info, "parts": [p for p in parts if p["type"] in ("text", "file")]},

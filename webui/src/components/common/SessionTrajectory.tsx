@@ -276,7 +276,7 @@ export default function SessionTrajectory({
             {["all", ...Array.from(new Set(records.map((r) => r.kind)))
               .filter((k) => k !== "file")
               .sort((a, b) => {
-                const order = ["user", "preprocessing", "reasoning", "reply", "tool", "user-upload"];
+                const order = ["user", "preprocessing", "reasoning", "reply", "model-error", "tool", "user-upload"];
                 const rank = (k: string) => order.indexOf(k) < 0 ? order.length : order.indexOf(k);
                 return rank(a) - rank(b) || a.localeCompare(b);
               })].map((k) => (
@@ -656,6 +656,11 @@ export default function SessionTrajectory({
                     {selected.kind === "preprocessing" && (
                       <p className="mb-3 text-xs text-zinc-500">
                         {tr("preprocessingHint")}
+                      </p>
+                    )}
+                    {selected.kind === "preprocessing" && (
+                      <p className="mb-3 text-xs text-zinc-500">
+                        {tr(selected.input == null ? "requestInputMissing" : "requestInputHint")}
                       </p>
                     )}
                     <dl className="mb-4 grid grid-cols-2 gap-2 text-xs">

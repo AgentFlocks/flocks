@@ -243,3 +243,20 @@ it("keeps timeline geometry and dims unmatched events when filtering types", asy
   expect(thought).toHaveClass("bg-amber-500");
   expect(thought).not.toHaveClass("opacity-40");
 });
+
+it("shows model failures without a reply in failed-only mode and preserves flat input details", async () => {
+  const base = page.records[0];
+  vi.mocked(getTrajectory).mockResolvedValue({ ...page, records: [
+    { ...base, id: "model", kind: "assistant", title: "assistant", status: "error", error: { message: "model disconnected" }, input: { payload: { messages: [{ role: "user", content: "captured request" }] } } },
+    { ...base, id: "step", kind: "step-start", title: "step-start" },
+    { ...base, id: "thought", kind: "reasoning", title: "reasoning", status: "recorded", start: 1100, text: "partial reasoning" },
+  ] });
+  render(<SessionTrajectory sessionId="ses_1" />);
+  await screen.findByText("preprocessing", { selector: "span" });
+  fireEvent.click(screen.getByText("preprocessing", { selector: "span" }));
+  expect(screen.getByText(/captured request/, { selector: "pre" })).toBeVisible();
+  fireEvent.click(screen.getByLabelText("trajectory.errors"));
+  fireEvent.click(screen.getByText("model-error", { selector: "span" }));
+  expect(screen.getByRole("heading", { name: "model-error" })).toBeVisible();
+  expect(screen.getByText(/model disconnected/, { selector: "pre" })).toBeVisible();
+});

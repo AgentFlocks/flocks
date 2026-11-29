@@ -301,8 +301,10 @@
     "cacheRead": "Read",
     "cacheWrite": "Write",
     "usageSummaryHint": "Model usage on the current page, independent of filters. Input includes cache reads and writes; cache hits count the cached reads within input. Reply usage includes non-reasoning output such as tool arguments.",
+    "requestInputMissing": "Request input was not recorded. Historical inputs are not reconstructed from current settings.",
+    "requestInputHint": "Snapshot passed to the provider adapter after request processing, not the raw HTTP body. truncated / redacted indicate omitted content; inline binary data is omitted.",
     "inputTokens": "Input tokens",
-    "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Only input tokens and cache usage are shown here.",
+    "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Recorded request inputs, input tokens and cache usage are shown here.",
     "callTokens": "Call total",
 
     "timeUnknown": "Time not recorded",
@@ -353,6 +355,7 @@
     "output": "Output",
     "error": "Error",
     "kinds": {
+      "model-error": "Model call · Error",
       "preprocessing": "Model call · preprocessing",
       "reply": "Model call · reply",
       "user": "User input",

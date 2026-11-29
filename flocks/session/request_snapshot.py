@@ -1,0 +1,61 @@
+"""Bounded, immutable diagnostic copy of provider-bound inputs (not HTTP wire data)."""
+from __future__ import annotations
+
+from typing import Any
+import time
+
+
+def build_request_snapshot(*, messages: list[Any], tools: Any, options: dict[str, Any],
+                           provider_id: str, model_id: str, max_chars: int = 1_000_000) -> dict[str, Any]:
+    remaining = max_chars
+    truncated = False
+    redacted = False
+    sensitive = {"authorization", "apikey", "api_key", "access_token", "password", "secret", "cookie", "headers", "extra_headers"}
+
+    def copy(value: Any, key: str = "") -> Any:
+        nonlocal remaining, truncated, redacted
+        if key.lower() in sensitive:
+            redacted = True
+            return "[redacted]"
+        if remaining <= 0:
+            truncated = True
+            return "[truncated]"
+        remaining -= 1
+        if hasattr(value, "model_dump"):
+            value = value.model_dump(mode="json", exclude_none=True)
+        if isinstance(value, str):
+            if value.startswith("data:"):
+                redacted = True
+                return "[inline binary omitted]"
+            size = min(len(value), max(remaining, 0))
+            remaining -= size
+            if size < len(value):
+                truncated = True
+                return value[:size] + "[truncated]"
+            return value
+        if isinstance(value, dict):
+            result = {}
+            for k, v in value.items():
+                if remaining <= 0:
+                    truncated = True
+                    result["_truncated"] = True
+                    break
+                result[str(k)] = copy(v, str(k))
+            return result
+        if isinstance(value, (list, tuple)):
+            result = []
+            for item in value:
+                if remaining <= 0:
+                    truncated = True
+                    result.append("[truncated]")
+                    break
+                result.append(copy(item))
+            return result
+        if value is None or isinstance(value, (int, float, bool)):
+            return value
+        return copy(str(value))
+
+    payload = copy({"messages": messages, "tools": tools, "options": options})
+    return {"version": 1, "boundary": "provider.chat_stream", "recordedAt": int(time.time() * 1000),
+            "providerID": provider_id, "modelID": model_id, "truncated": truncated,
+            "redacted": redacted, "payload": payload}

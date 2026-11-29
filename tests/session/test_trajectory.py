@@ -132,3 +132,15 @@ async def test_invalid_page_cursor_is_a_client_error(monkeypatch):
     with pytest.raises(HTTPException) as error:
         await routes.get_session_trajectory("ses_test", Request({"type": "http"}), before="other_session", limit=50)
     assert error.value.status_code == 400
+
+
+def test_projection_exposes_recorded_request_and_model_error():
+    from flocks.session.message import StepStartPart
+    source = message(error={"name": "APIError", "message": "stream failed"})
+    snapshot = {"version": 1, "payload": {"messages": [{"role": "user", "content": "original input"}]}}
+    source.parts.append(StepStartPart(sessionID="ses_test", messageID="msg_a", requestInput=snapshot))
+    row = project_records([source])[0]
+    assert row["input"] == snapshot
+    assert row["error"]["message"] == "stream failed"
+    assert row["status"] == "error"
+    assert project_records([message()])[0]["input"] is None

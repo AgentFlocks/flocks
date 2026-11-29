@@ -391,6 +391,14 @@ async def test_call_llm_blocks_provider_when_hook_stage_probe_fails(monkeypatch:
 
 @pytest.mark.asyncio
 async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypatch: pytest.MonkeyPatch):
+    from flocks.session import request_snapshot
+    original_snapshot = request_snapshot.build_request_snapshot
+    snapshots = []
+    def capture_snapshot(**kwargs):
+        captured = original_snapshot(**kwargs)
+        snapshots.append(captured)
+        return captured
+    monkeypatch.setattr(request_snapshot, "build_request_snapshot", capture_snapshot)
     runner = _make_runner("ses_runner_langfuse_redacted")
     runner.session.metadata = {
         "langfuse": {
@@ -477,6 +485,9 @@ async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypa
         assistant_msg=assistant_msg,
     )
 
+    assert len(snapshots) == 1
+    assert "alice@example.com" not in str(snapshots)
+    assert "[[V_EMAIL_1]]" in str(snapshots)
     assert result.action == "stop"
     assert generation_inputs
     assert trace_inputs

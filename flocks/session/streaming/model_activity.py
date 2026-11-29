@@ -36,13 +36,14 @@ class ModelActivity:
         except Exception as exc:
             log.warn("publish_failed", {"error": str(exc)})
 
-    async def start(self) -> None:
+    async def start(self, request_input: Optional[dict[str, Any]] = None) -> None:
         if self.current is not None:
             return
         self.current = StepStartPart(
             sessionID=self.session_id,
             messageID=self.message_id,
             time=PartTime(start=int(time.time() * 1000)),
+            requestInput=request_input,
         )
         await self._save(self.current)
 

@@ -179,3 +179,25 @@ it("counts cache reads and writes as part of total prompt input", () => {
   expect(totalInputTokens({ input: 100, output: 0, reasoning: 0 })).toBe(100);
   expect(totalInputTokens(undefined)).toBe(0);
 });
+
+it("keeps failure after reasoning visible without marking completed preprocessing as failed", () => {
+  const error = { name: "APIError", message: "stream failed" };
+  const result = projectCalls([
+    record("msg1", "assistant", { status: "error", error, input: { messages: ["original"] } }),
+    record("step", "step-start"),
+    record("thought", "reasoning", { start: 150 }),
+  ]);
+  expect(result.find(r => r.kind === "preprocessing")?.status).toBe("completed");
+  expect(result.filter(r => r.status === "error").map(r => r.kind)).toEqual(["model-error"]);
+  expect(result.find(r => r.kind === "model-error")?.error).toEqual(error);
+  expect(result.find(r => r.kind === "preprocessing")?.input).toEqual({ messages: ["original"] });
+  expect(result.find(r => r.kind === "model-error")?.tokens).toBeUndefined();
+});
+
+it("preserves waiting, pre-output failure, and interrupted reply states", () => {
+  expect(projectCalls([record("m", "assistant", { status: "pending" })])[0].status).toBe("pending");
+  expect(projectCalls([record("m", "assistant", { status: "error", error: { name: "MessageAbortedError" } })])[0].status).toBe("error");
+  const rows = projectCalls([record("m", "assistant", { status: "error", text: "partial reply", error: { message: "cancelled" } })]);
+  expect(rows.find(r => r.kind === "reply")?.status).toBe("error");
+  expect(rows.find(r => r.kind === "reply")?.error).toEqual({ message: "cancelled" });
+});
