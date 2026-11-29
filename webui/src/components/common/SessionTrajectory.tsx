@@ -531,11 +531,8 @@ export default function SessionTrajectory({
                         </button>
                       ) : (
                         <div
-                          className={`relative flex items-stretch ${r.parentCallID ? "ml-12 border-l-2 border-violet-200 bg-violet-50/30 pl-5 dark:border-violet-800 dark:bg-violet-950/10" : ""}`}
+                          className={`relative flex items-stretch ${r.parentCallID ? "ml-12 bg-violet-50/30 pl-5 dark:bg-violet-950/10" : ""}`}
                         >
-                          {r.parentCallID && (
-                            <span aria-hidden="true" className="pointer-events-none absolute left-0 top-1/2 w-5 border-t-2 border-violet-200 dark:border-violet-800" />
-                          )}
                           <button
                             onClick={() => select(r)}
                             aria-pressed={selectedID === r.id}
