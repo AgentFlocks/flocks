@@ -287,6 +287,9 @@
     "handlers": "handlers"
   },
   "trajectory": {
+    "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Tokens cover the entire model call.",
+    "callTokens": "Call total",
+
     "timeUnknown": "Time not recorded",
     "toolCall": "Tool call",
     "collapseCalls": "Collapse model calls",
@@ -335,7 +338,7 @@
     "output": "Output",
     "error": "Error",
     "kinds": {
-      "model-call": "Model call",
+      "preprocessing": "Model call · preprocessing",
       "reply": "Reply",
       "user": "User",
       "assistant": "Assistant",

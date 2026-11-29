@@ -23,58 +23,64 @@ const record = (
   ...extra,
 });
 
-it("groups reasoning and reply under model calls while keeping tools as peers", () => {
+it("flattens preprocessing, reasoning, reply and tool records without duplicate tokens", () => {
   const source = [
     record("msg1", "assistant", {
       text: "answer",
       tokens: { input: 10, output: 5, reasoning: 3 },
-      raw: { info: { modelID: "model", providerID: "provider" } },
+      raw: {
+        info: { modelID: "model", providerID: "provider" },
+        parts: [
+          { type: "text", text: "answer", time: { start: 170, end: 180 } },
+        ],
+      },
     }),
     record("activity", "step-start"),
-    record("thought", "reasoning", { text: "thinking" }),
-    record("tool", "tool"),
+    record("thought", "reasoning", { start: 150, end: 160, text: "thinking" }),
+    record("tool", "tool", { start: 190, end: 200 }),
   ];
   const original = JSON.stringify(source);
   const result = projectCalls(source);
   expect(result.map((r) => r.kind)).toEqual([
-    "model-call",
+    "preprocessing",
     "reasoning",
     "reply",
     "tool",
   ]);
-  expect(
-    result
-      .filter((r) => r.kind === "reasoning" || r.kind === "reply")
-      .every((r) => r.parentCallID === "msg1"),
-  ).toBe(true);
-  expect(result.find((r) => r.kind === "tool")?.parentCallID).toBeUndefined();
+  expect(result.every((r) => !("parentCallID" in r))).toBe(true);
+  expect(result[0].start).toBe(100);
+  expect(result[0].end).toBe(150);
+  expect(result[0].durationMs).toBe(50);
   expect(result[0].model).toBe("provider / model");
-  expect(result[0].childCount).toBe(2);
   expect(result.filter((r) => r.tokens)).toHaveLength(1);
   expect(JSON.stringify(source)).toBe(original);
 });
-it("counts the union of recorded model intervals, excluding tool pauses", () => {
+it("does not use resumed model activity or the full request window as preprocessing", () => {
   const result = projectCalls([
     record("msg1", "assistant"),
     record("a", "step-start"),
-    record("b", "step-start", { start: 150, end: 250 }),
-    record("c", "step-start", { start: 1000, end: 1100 }),
+    record("thought", "reasoning", { start: 120, end: 150 }),
+    record("b", "step-start", { start: 1000, end: 1100 }),
   ]);
-  expect(result[0].durationMs).toBe(250);
+  expect(result[0].durationMs).toBe(20);
+  expect(result.filter((r) => r.kind === "preprocessing")).toHaveLength(1);
 });
-it("does not invent completion or duration for an unfinished model interval", () => {
-  const result = projectCalls([
-    record("msg1", "assistant", { status: "pending", end: null }),
-    record("a", "step-start", { end: null, durationMs: null }),
-  ]);
-  expect(result[0].status).toBe("pending");
-  expect(result[0].durationMs).toBeNull();
-  expect(result[0].childCount).toBe(0);
-});
-it("keeps tool records without a loaded assistant and preserves archived and failed records", () => {
+it("does not estimate preprocessing when the first output timing is unavailable", () => {
   expect(
-    projectCalls([record("tool", "tool")])[0].parentCallID,
-  ).toBeUndefined();
+    projectCalls([
+      record("msg1", "assistant", { text: "untimed" }),
+      record("a", "step-start"),
+      record("tool", "tool"),
+    ])[0].durationMs,
+  ).toBeNull();
+  expect(
+    projectCalls([record("msg1", "assistant"), record("a", "step-start")])[0]
+      .end,
+  ).toBeNull();
+  expect(projectCalls([record("msg1", "assistant")])[0].start).toBeNull();
+});
+it("preserves orphan tools, errors and archived records", () => {
+  expect(projectCalls([record("tool", "tool")])[0].kind).toBe("tool");
   const result = projectCalls([
     record("msg1", "assistant", { status: "error", archived: true }),
     record("a", "step-start"),
@@ -83,33 +89,48 @@ it("keeps tool records without a loaded assistant and preserves archived and fai
   expect(result[0].archived).toBe(true);
 });
 
-it('uses reply text timing instead of the enclosing model request and excludes gaps', () => {
-  const projected = projectCalls([record('msg1', 'assistant', {
-    text: 'answer', start: 1000, end: 9000, durationMs: 8000,
-    raw: { parts: [
-      { type: 'text', text: 'one', time: { start: 5000, end: 5500 } },
-      { type: 'text', text: 'two', time: { start: 7000, end: 8000 } },
-    ] },
-  })]);
-  const reply = projected.find(r => r.kind === 'reply')!;
+it("uses reply text timing instead of the enclosing model request and excludes gaps", () => {
+  const projected = projectCalls([
+    record("msg1", "assistant", {
+      text: "answer",
+      start: 1000,
+      end: 9000,
+      durationMs: 8000,
+      raw: {
+        parts: [
+          { type: "text", text: "one", time: { start: 5000, end: 5500 } },
+          { type: "text", text: "two", time: { start: 7000, end: 8000 } },
+        ],
+      },
+    }),
+  ]);
+  const reply = projected.find((r) => r.kind === "reply")!;
   expect(reply.start).toBe(5000);
   expect(reply.end).toBe(8000);
   expect(reply.durationMs).toBe(1500);
   expect(reply.timingSpans).toHaveLength(2);
-  expect(reply.status).toBe('completed');
+  expect(reply.status).toBe("completed");
 });
 
-it('does not fabricate reply timing from model activity when text timing is absent', () => {
-  const reply = projectCalls([record('msg1', 'assistant', {text:'answer'})]).find(r => r.kind === 'reply')!;
+it("does not fabricate reply timing from model activity when text timing is absent", () => {
+  const reply = projectCalls([
+    record("msg1", "assistant", { text: "answer" }),
+  ]).find((r) => r.kind === "reply")!;
   expect(reply.start).toBeNull();
   expect(reply.end).toBeNull();
   expect(reply.durationMs).toBeNull();
   expect(reply.timingSpans).toEqual([]);
 });
 
-it('renders ongoing text as a start marker without a finished span', () => {
-  const reply = projectCalls([record('msg1', 'assistant', {text:'answer',status:'pending',raw:{parts:[{type:'text',text:'answer',time:{start:500}}]}})]).find(r => r.kind === 'reply')!;
+it("renders ongoing text as a start marker without a finished span", () => {
+  const reply = projectCalls([
+    record("msg1", "assistant", {
+      text: "answer",
+      status: "pending",
+      raw: { parts: [{ type: "text", text: "answer", time: { start: 500 } }] },
+    }),
+  ]).find((r) => r.kind === "reply")!;
   expect(reply.start).toBe(500);
   expect(reply.durationMs).toBeNull();
-  expect(reply.status).toBe('pending');
+  expect(reply.status).toBe("pending");
 });

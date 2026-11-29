@@ -1,23 +1,17 @@
 import type { TrajectoryRecord } from "@/api/trajectory";
 
 export interface CallRecord extends TrajectoryRecord {
-  parentCallID?: string;
   model?: string;
-  childCount?: number;
   timingSpans?: Array<{ start: number; end: number | null }>;
 }
 
-/** Display hierarchy only: canonical records and timing markers remain unchanged. */
+/** Flat presentation of observed model phases; canonical records remain unchanged. */
 export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
-  const calls = new Set(
-    source.filter((r) => r.kind === "assistant").map((r) => r.messageID),
-  );
   const result: CallRecord[] = [];
   for (const record of source) {
     if (record.kind === "step-start" || record.kind === "step-finish") continue;
     if (record.kind !== "assistant") {
-      if (record.kind !== "reasoning" || !calls.has(record.messageID))
-        result.push({ ...record });
+      result.push({ ...record });
       continue;
     }
     const related = source.filter(
@@ -29,52 +23,66 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
         info?: { modelID?: string; providerID?: string; finish?: string };
       } | null
     )?.info;
-    // Use recorded intervals only, never count tool execution pauses as model activity.
-    const intervals = activity
-      .filter((r) => r.start != null && r.end != null)
-      .map((r) => [r.start!, Math.max(r.start!, r.end!)])
-      .sort((a, b) => a[0] - b[0]);
-    let total = 0,
-      lastEnd = -Infinity;
-    for (const [start, end] of intervals) {
-      total += Math.max(0, end - Math.max(start, lastEnd));
-      lastEnd = Math.max(lastEnd, end);
-    }
-    const completedActivity =
-      activity.length > 0 &&
-      activity.every((r) => r.start != null && r.end != null);
+    const textPartsForStart =
+      (
+        record.raw as {
+          parts?: Array<{
+            type?: string;
+            text?: string;
+            time?: { start?: number };
+          }>;
+        } | null
+      )?.parts?.filter((p) => p.type === "text" && p.text) ?? [];
+    const starts = activity
+      .map((r) => r.start)
+      .filter((v): v is number => v != null && Number.isFinite(v));
+    const start = starts.length ? Math.min(...starts) : null;
+    const outputs = related.filter(
+      (r) => r.kind === "reasoning" || r.kind === "tool",
+    );
+    const outputStarts = [
+      ...outputs.map((r) => r.start),
+      ...textPartsForStart.map((p) => p.time?.start),
+    ];
+    const missingOutputTiming =
+      outputs.some((r) => r.start == null) ||
+      textPartsForStart.some((p) => p.time?.start == null) ||
+      (Boolean(record.text) && !textPartsForStart.length);
+    const observed = outputStarts.filter(
+      (v): v is number =>
+        typeof v === "number" &&
+        Number.isFinite(v) &&
+        (start == null || v >= start),
+    );
+    // Only the prefix before the FIRST observed output is preprocessing.
+    // Resumed activity after tools and the full request window are not prefixes.
+    const firstActivity = activity.find((r) => r.start === start);
+    const firstOutput = observed.length ? Math.min(...observed) : null;
+    const end =
+      start != null &&
+      !missingOutputTiming &&
+      firstOutput != null &&
+      (firstActivity?.end == null || firstOutput <= firstActivity.end)
+        ? firstOutput
+        : null;
     result.push({
       ...record,
-      kind: "model-call",
-      title: "model-call",
+      id: `${record.id}:preprocessing`,
+      kind: "preprocessing",
+      title: "preprocessing",
       text: "",
       model: [info?.providerID, info?.modelID].filter(Boolean).join(" / "),
+      start,
+      end,
+      durationMs: start != null && end != null ? end - start : null,
       status:
-        record.status === "pending" && info?.finish
+        end != null
           ? "completed"
-          : record.status === "pending" && completedActivity
-            ? "recorded"
-            : record.status,
-      durationMs: activity.length
-        ? completedActivity
-          ? total
-          : null
-        : record.durationMs,
-      childCount:
-        related.filter((r) => r.kind === "reasoning").length +
-        (record.text ? 1 : 0),
-      raw: {
-        message: record.raw,
-        activity: related
-          .filter((r) => ["step-start", "step-finish"].includes(r.kind))
-          .map((r) => r.raw),
-      },
+          : record.status === "error"
+            ? "error"
+            : "recorded",
+      raw: { message: record.raw, activity: activity.map((r) => r.raw) },
     });
-    result.push(
-      ...related
-        .filter((r) => r.kind === "reasoning")
-        .map((r) => ({ ...r, parentCallID: record.id })),
-    );
     if (record.text) {
       const parts = (
         record.raw as {
@@ -122,7 +130,6 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
         id: `${record.id}:reply`,
         kind: "reply",
         title: "reply",
-        parentCallID: record.id,
         start: ordered.length ? ordered[0].start : null,
         end: completeTiming
           ? Math.max(...timingSpans.map((span) => span.end!))
@@ -141,5 +148,18 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
       });
     }
   }
-  return result;
+  const messageOrder = new Map<string, number>();
+  source.forEach((r) => {
+    if (!messageOrder.has(r.messageID))
+      messageOrder.set(r.messageID, messageOrder.size);
+  });
+  return result.sort(
+    (a, b) =>
+      messageOrder.get(a.messageID)! - messageOrder.get(b.messageID)! ||
+      (a.kind === "preprocessing"
+        ? -1
+        : b.kind === "preprocessing"
+          ? 1
+          : (a.start ?? Infinity) - (b.start ?? Infinity)),
+  );
 }

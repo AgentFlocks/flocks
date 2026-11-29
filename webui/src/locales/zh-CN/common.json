@@ -287,6 +287,9 @@
     "handlers": "个处理器"
   },
   "trajectory": {
+    "preprocessingHint": "请求开始至首个可观测输出的区间，包含网络等待和服务端处理，不等同于纯 prefill；缺少边界时不推算时长。Token 为整个模型调用的用量。",
+    "callTokens": "调用总用量",
+
     "timeUnknown": "未记录时间",
     "toolCall": "工具调用",
     "collapseCalls": "折叠模型调用",
@@ -335,7 +338,7 @@
     "output": "输出",
     "error": "错误",
     "kinds": {
-      "model-call": "模型调用",
+      "preprocessing": "模型调用·预处理",
       "reply": "回复",
       "user": "用户",
       "assistant": "助手",
