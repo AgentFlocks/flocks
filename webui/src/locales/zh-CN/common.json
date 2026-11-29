@@ -297,10 +297,10 @@
 
     "summaryReasoning": "思考",
     "summaryReply": "回复",
-    "cacheTokens": "缓存 Token",
+    "cacheTokens": "命中缓存",
     "cacheRead": "读取",
     "cacheWrite": "写入",
-    "usageSummaryHint": "统计当前页的模型调用，与筛选无关。输入包含缓存读取和写入，缓存是输入的子集。回复用量为非思考输出，包含工具调用参数；缓存按读取和写入分别统计。",
+    "usageSummaryHint": "统计当前页的模型调用，与筛选无关。输入包含缓存读取和写入，命中缓存为输入中缓存读取的部分。回复用量为非思考输出，包含工具调用参数；",
     "inputTokens": "输入 Token",
     "preprocessingHint": "请求开始至首个可观测输出的区间，包含网络等待和服务端处理，不等同于纯 prefill；缺少边界时不推算时长。此处仅展示输入 Token 与缓存用量。",
     "callTokens": "调用总用量",

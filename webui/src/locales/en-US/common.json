@@ -297,10 +297,10 @@
 
     "summaryReasoning": "Reasoning",
     "summaryReply": "Reply",
-    "cacheTokens": "Cache tokens",
+    "cacheTokens": "Cache hits",
     "cacheRead": "Read",
     "cacheWrite": "Write",
-    "usageSummaryHint": "Model usage on the current page, independent of filters. Input includes cache reads and writes; cache is a subset of input. Reply usage includes non-reasoning output such as tool arguments. Cache reads and writes are counted separately.",
+    "usageSummaryHint": "Model usage on the current page, independent of filters. Input includes cache reads and writes; cache hits count the cached reads within input. Reply usage includes non-reasoning output such as tool arguments.",
     "inputTokens": "Input tokens",
     "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Only input tokens and cache usage are shown here.",
     "callTokens": "Call total",

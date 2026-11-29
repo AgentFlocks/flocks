@@ -215,11 +215,10 @@ it("summarizes canonical model tokens once across phases and filters", async () 
     { ...page.records[0], id: "thought", messageID: "model", kind: "reasoning", title: "reasoning" },
   ] });
   render(<SessionTrajectory sessionId="ses_1" />);
-  await screen.findByText("trajectory.inputTokens 550");
+  await screen.findByText("trajectory.inputTokens 550（trajectory.cacheTokens 400）");
   expect(screen.getByText("trajectory.outputTokens 50（trajectory.summaryReasoning 30 · trajectory.summaryReply 20）")).toBeInTheDocument();
-  expect(screen.getByText("trajectory.cacheTokens 450")).toBeInTheDocument();
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "no match" } });
-  expect(screen.getByText("trajectory.inputTokens 550")).toBeInTheDocument();
+  expect(screen.getByText("trajectory.inputTokens 550（trajectory.cacheTokens 400）")).toBeInTheDocument();
 });
 
 it("keeps timeline geometry and dims unmatched events when filtering types", async () => {

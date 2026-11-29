@@ -234,9 +234,8 @@ export default function SessionTrajectory({
           <h2 className="font-semibold">{tr("title")}</h2>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500" title={tr("usageSummaryHint")}>
             <span>{records.length} {tr("records")}</span>
-            <span>{tr("inputTokens")} {usage.input.toLocaleString()}</span>
+            <span>{tr("inputTokens")} {usage.input.toLocaleString()}（{tr("cacheTokens")} {usage.cacheRead.toLocaleString()}）</span>
             <span>{tr("outputTokens")} { (usage.reasoning + usage.output).toLocaleString()}（{tr("summaryReasoning")} {usage.reasoning.toLocaleString()} · {tr("summaryReply")} {usage.output.toLocaleString()}）</span>
-            <span>{tr("cacheTokens")} {(usage.cacheRead + usage.cacheWrite).toLocaleString()}</span>
           </div>
           <div className="ml-auto flex items-center gap-2">
             <button
