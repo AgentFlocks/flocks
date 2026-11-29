@@ -13,6 +13,15 @@ from flocks import ca_certs as _ca_certs
 from flocks import db_backend as _db_backend
 
 _startup_env.load()
+# `flocks doctor` runs here and ends the process, before anything below can
+# fail: it has to work on an environment an upgrade left half done
+# (flocks/doctor/bootstrap.py).  Every other process returns at once.
+try:
+    from flocks.doctor import bootstrap as _doctor_bootstrap
+
+    _doctor_bootstrap.run_if_invoked()
+except Exception:  # never a reason for flocks not to import
+    pass
 # Root certificates where OpenSSL's defaults find none (RHEL 8 and its kin,
 # flocks/ca_certs.py); after the .env, which may name its own.
 _ca_certs.ensure()

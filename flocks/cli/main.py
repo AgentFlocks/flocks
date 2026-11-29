@@ -290,6 +290,10 @@ def main_callback(
     # another account with an error that hides why), and `--help` still answers.
     if ctx.invoked_subcommand in _SERVICE_COMMANDS and _service_commands_refused():
         return
+    # `flocks doctor` reads only: no log file, no pruning of old logs, and it
+    # still has to answer when the runtime root is the thing that is broken.
+    if ctx.invoked_subcommand == "doctor":
+        return
 
     # Initialize logging
     async def _init_logging() -> None:

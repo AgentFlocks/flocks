@@ -236,24 +236,23 @@ def test_flocks_update_cli_refuses_in_managed_mode(monkeypatch, source_layout) -
     assert any("update_refused" in line for line in logged)
 
 
-def test_doctor_skips_core_repair_in_managed_mode(monkeypatch, source_layout, tmp_path: Path) -> None:
-    from flocks.cli.commands import doctor as doctor_mod
+def test_doctor_leaves_a_managed_install_to_the_core(monkeypatch, source_layout, tmp_path: Path) -> None:
+    from flocks.doctor import checks, fixes, runner as doctor_runner
 
     _managed_by_core(monkeypatch)
-    monkeypatch.setattr(doctor_mod, "_find_source_root", lambda *_a, **_k: tmp_path)
-    monkeypatch.setattr(doctor_mod, "_build_source_install_env", lambda: {})
-    monkeypatch.setattr(doctor_mod, "_print_service_diagnosis", lambda: None)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
     def _boom(*_args, **_kwargs):
-        raise AssertionError("core repair must not run in managed mode")
+        raise AssertionError("no check and no repair may run on a managed install")
 
-    monkeypatch.setattr(doctor_mod, "_run_core_install", _boom)
+    monkeypatch.setattr(checks, "run_checks", _boom)
+    monkeypatch.setattr(doctor_runner, "run_checks", _boom)
+    monkeypatch.setattr(fixes, "run_dependency_sync", _boom)
 
-    import typer
+    import io
 
-    app = typer.Typer()
-    app.command()(doctor_mod.doctor_command)
-    result = runner.invoke(app, [])
+    out = io.StringIO()
+    code = doctor_runner.main(["--yes"], stdin=io.StringIO(""), stdout=out)
 
-    assert result.exit_code == 0, result.output
-    assert "Skipping core installation repair" in result.output
+    assert code == 0, out.getvalue()
+    assert "受管安装" in out.getvalue()
