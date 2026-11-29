@@ -295,6 +295,12 @@
     "reasoningUsageHint": "Only call-level reasoning usage is recorded; it cannot be allocated precisely across multiple reasoning blocks. It is not counted again in page totals.",
     "outputUsageHint": "Call-level output usage includes tool arguments and cannot be attributed entirely to reply text. It is not counted again in page totals.",
 
+    "summaryReasoning": "Reasoning",
+    "summaryReply": "Reply",
+    "cacheTokens": "Cache tokens",
+    "cacheRead": "Read",
+    "cacheWrite": "Write",
+    "usageSummaryHint": "Model usage on the current page, independent of filters. Reply usage includes non-reasoning output such as tool arguments. Cache reads and writes are counted separately.",
     "inputTokens": "Input tokens",
     "preprocessingHint": "From request start to the first observed output, including network wait and server processing; not pure prefill. Missing boundaries are not estimated. Only input tokens and cache usage are shown here.",
     "callTokens": "Call total",

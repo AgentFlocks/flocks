@@ -171,13 +171,16 @@ export default function SessionTrajectory({
     (sum, segment) => sum + segment.gapBeforeMs,
     0,
   );
-  const tokens = records.reduce(
-    (sum, r) =>
-      sum +
-      (r.tokens?.input ?? 0) +
-      (r.tokens?.output ?? 0) +
-      (r.tokens?.reasoning ?? 0),
-    0,
+  // Sum canonical model messages once, independent of visible phases and filters.
+  const usage = (page?.records ?? []).filter((r) => r.kind === "assistant").reduce(
+    (sum, r) => ({
+      input: sum.input + (r.tokens?.input ?? 0),
+      output: sum.output + (r.tokens?.output ?? 0),
+      reasoning: sum.reasoning + (r.tokens?.reasoning ?? 0),
+      cacheRead: sum.cacheRead + (r.tokens?.cache?.read ?? 0),
+      cacheWrite: sum.cacheWrite + (r.tokens?.cache?.write ?? 0),
+    }),
+    { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
   );
   const select = (r: TrajectoryRecord) => {
     setLive(false);
@@ -228,9 +231,12 @@ export default function SessionTrajectory({
         <header className="flex flex-wrap items-center gap-3 border-b border-zinc-200 px-5 py-4 dark:border-zinc-800">
           <Activity size={20} className="text-violet-500" />
           <h2 className="font-semibold">{tr("title")}</h2>
-          <span className="text-xs text-zinc-500">
-            {records.length} {tr("records")} · {tokens.toLocaleString()} tokens
-          </span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500" title={tr("usageSummaryHint")}>
+            <span>{records.length} {tr("records")}</span>
+            <span>{tr("inputTokens")} {usage.input.toLocaleString()}</span>
+            <span>{tr("outputTokens")} { (usage.reasoning + usage.output).toLocaleString()}（{tr("summaryReasoning")} {usage.reasoning.toLocaleString()} · {tr("summaryReply")} {usage.output.toLocaleString()}）</span>
+            <span>{tr("cacheTokens")} {(usage.cacheRead + usage.cacheWrite).toLocaleString()}（{tr("cacheRead")} {usage.cacheRead.toLocaleString()} · {tr("cacheWrite")} {usage.cacheWrite.toLocaleString()}）</span>
+          </div>
           <div className="ml-auto flex items-center gap-2">
             <button
               className={button}
