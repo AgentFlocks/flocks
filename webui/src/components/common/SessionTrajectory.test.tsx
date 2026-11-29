@@ -221,3 +221,26 @@ it("summarizes canonical model tokens once across phases and filters", async () 
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "no match" } });
   expect(screen.getByText("trajectory.inputTokens 100")).toBeInTheDocument();
 });
+
+it("keeps timeline geometry and dims unmatched events when filtering types", async () => {
+  vi.mocked(getTrajectory).mockResolvedValue({ ...page, records: [
+    ...page.records,
+    { ...page.records[0], id: "thought", kind: "reasoning", title: "reasoning", status: "recorded", text: "thinking", start: 500, end: 900, durationMs: 400 },
+  ] });
+  render(<SessionTrajectory sessionId="ses_1" />);
+  const thought = await screen.findByRole("button", { name: "reasoning 400 ms" });
+  const tool = screen.getByRole("button", { name: "test_tool 500 ms" });
+  const thoughtPosition = thought.getAttribute("style");
+  const toolPosition = tool.getAttribute("style");
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "tool" } });
+  expect(thought).toHaveClass("bg-zinc-300", "opacity-40");
+  expect(thought.getAttribute("style")).toBe(thoughtPosition);
+  expect(tool.getAttribute("style")).toBe(toolPosition);
+  expect(tool).toHaveClass("bg-red-500");
+  expect(screen.queryByText("thinking")).not.toBeInTheDocument();
+  fireEvent.click(thought);
+  expect(screen.getByRole("heading", { name: "reasoning" })).toBeVisible();
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "all" } });
+  expect(thought).toHaveClass("bg-amber-500");
+  expect(thought).not.toHaveClass("opacity-40");
+});

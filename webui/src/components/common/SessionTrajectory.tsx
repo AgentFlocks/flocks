@@ -121,6 +121,7 @@ export default function SessionTrajectory({
     );
     return matched;
   }, [records, query, kind, failedOnly]);
+  const matchingIDs = useMemo(() => new Set(filtered.map((r) => r.id)), [filtered]);
   const groups = useMemo(() => {
     const grouped = new Map<string, CallRecord[]>();
     filtered.forEach((r) =>
@@ -154,7 +155,7 @@ export default function SessionTrajectory({
   const segments = useMemo(
     () =>
       trajectorySegments(
-        filtered.flatMap((r) =>
+        records.flatMap((r) =>
           r.kind === "reply"
             ? (r.timingSpans ?? []).map((span) => ({
                 ...r,
@@ -165,7 +166,7 @@ export default function SessionTrajectory({
             : [r],
         ),
       ),
-    [filtered],
+    [records],
   );
   const omittedMs = segments.reduce(
     (sum, segment) => sum + segment.gapBeforeMs,
@@ -421,7 +422,7 @@ export default function SessionTrajectory({
                                   aria-label={`${t(`trajectory.kinds.${r.title}`, { defaultValue: r.title })} ${duration(r.durationMs)}`}
                                   title={`${t(`trajectory.kinds.${r.title}`, { defaultValue: r.title })} · ${new Date(r.start!).toLocaleString()}${r.end != null ? ` → ${clockLabel(r.end)}` : ""} · ${duration(r.durationMs)}`}
                                   onClick={() => select(r)}
-                                  className={`absolute h-3 min-w-1 rounded-sm ${r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === r.id ? "ring-2 ring-zinc-900 dark:ring-white" : "opacity-75 hover:opacity-100"}`}
+                                  className={`absolute h-3 min-w-1 rounded-sm ${!matchingIDs.has(r.id) ? "bg-zinc-300 dark:bg-zinc-700 opacity-40 hover:opacity-70" : r.status === "error" ? "bg-red-500" : (colors[r.kind] ?? "bg-zinc-400")} ${selectedID === r.id ? "ring-2 ring-zinc-900 dark:ring-white" : matchingIDs.has(r.id) ? "opacity-75 hover:opacity-100" : ""}`}
                                   style={{
                                     left: `${left}%`,
                                     width: `${Math.min(100 - left, Math.max(0.4, (length / span) * 100))}%`,
