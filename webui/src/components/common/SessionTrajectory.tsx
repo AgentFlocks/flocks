@@ -1,4 +1,4 @@
-import { projectCalls, type CallRecord } from "./trajectoryCalls";
+import { totalInputTokens, projectCalls, type CallRecord } from "./trajectoryCalls";
 import {
   trajectorySegments,
   clockLabel,
@@ -175,7 +175,7 @@ export default function SessionTrajectory({
   // Sum canonical model messages once, independent of visible phases and filters.
   const usage = (page?.records ?? []).filter((r) => r.kind === "assistant").reduce(
     (sum, r) => ({
-      input: sum.input + (r.tokens?.input ?? 0),
+      input: sum.input + totalInputTokens(r.tokens),
       output: sum.output + (r.tokens?.output ?? 0),
       reasoning: sum.reasoning + (r.tokens?.reasoning ?? 0),
       cacheRead: sum.cacheRead + (r.tokens?.cache?.read ?? 0),
@@ -599,7 +599,7 @@ export default function SessionTrajectory({
                               )}
                               <span className="min-w-0 truncate text-xs text-zinc-500">
                                 {r.kind === "preprocessing"
-                                  ? `${r.model || tr("unknownModel")}${r.tokens ? ` · ${tr("inputTokens")} ${r.tokens.input} tokens` : ""}`
+                                  ? `${r.model || tr("unknownModel")}${r.tokens ? ` · ${tr("inputTokens")} ${totalInputTokens(r.tokens).toLocaleString()} tokens` : ""}`
                                   : r.text ||
                                     json(
                                       r.error ??
@@ -689,13 +689,13 @@ export default function SessionTrajectory({
                           {selected.kind === "preprocessing" ? (
                             <>
                               <dt>{tr("inputTokens")}</dt>
-                              <dd>{selected.tokens.input}</dd>
+                              <dd>{totalInputTokens(selected.tokens).toLocaleString()}</dd>
                             </>
                           ) : (
                             <>
                               <dt>Tokens (in / out / reasoning)</dt>
                               <dd>
-                                {selected.tokens.input} /{" "}
+                                {totalInputTokens(selected.tokens).toLocaleString()} /{" "}
                                 {selected.tokens.output} /{" "}
                                 {selected.tokens.reasoning}
                               </dd>

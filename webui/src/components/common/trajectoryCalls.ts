@@ -1,5 +1,10 @@
 import type { TrajectoryRecord } from "@/api/trajectory";
 
+/** Stored message input excludes cache reads and writes; display the whole prompt. */
+export function totalInputTokens(tokens: TrajectoryRecord["tokens"]): number {
+  return (tokens?.input ?? 0) + (tokens?.cache?.read ?? 0) + (tokens?.cache?.write ?? 0);
+}
+
 export interface CallRecord extends TrajectoryRecord {
   model?: string;
   attachments?: TrajectoryRecord[];

@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { TrajectoryRecord } from "@/api/trajectory";
-import { projectCalls } from "./trajectoryCalls";
+import { totalInputTokens, projectCalls } from "./trajectoryCalls";
 
 const record = (
   id: string,
@@ -171,4 +171,11 @@ it("merges user attachments into their input without changing assistant files", 
   ]);
   expect(result.find((r) => r.kind === "user")?.attachments?.map((r) => r.id)).toEqual(["uploaded", "inline", "reference"]);
   expect(result.map((r) => r.id)).toEqual(["user", "generated"]);
+});
+
+it("counts cache reads and writes as part of total prompt input", () => {
+  expect(totalInputTokens({ input: 612197, output: 0, reasoning: 0, cache: { read: 4922240, write: 0 } })).toBe(5534437);
+  expect(totalInputTokens({ input: 100, output: 0, reasoning: 0, cache: { read: 400, write: 50 } })).toBe(550);
+  expect(totalInputTokens({ input: 100, output: 0, reasoning: 0 })).toBe(100);
+  expect(totalInputTokens(undefined)).toBe(0);
 });
