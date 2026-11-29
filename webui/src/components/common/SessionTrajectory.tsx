@@ -566,6 +566,11 @@ export default function SessionTrajectory({
                                   {r.archived ? ` · ${tr("archived")}` : ""}
                                 </span>
                               </span>
+                              {r.attachments?.map((file) => (
+                                <span key={file.id} title={file.title} className="max-w-40 shrink-0 truncate rounded bg-blue-50 px-1.5 text-xs text-blue-700 dark:bg-blue-950 dark:text-blue-300">
+                                  {file.title}
+                                </span>
+                              ))}
                               {r.phaseUsage && (
                                 <span
                                   className="shrink-0 text-[11px] font-normal text-zinc-500"
@@ -697,6 +702,19 @@ export default function SessionTrajectory({
                         </>
                       )}
                     </dl>
+                    {!!selected.attachments?.length && (
+                      <section className="mb-4">
+                        <h4 className="mb-2 text-xs font-semibold text-zinc-500">{tr("kinds.file")}</h4>
+                        <ul className="space-y-2 text-xs">
+                          {selected.attachments.map((file) => (
+                            <li key={file.id} className="break-all rounded-lg bg-zinc-50 p-3 dark:bg-zinc-900">
+                              {file.title}
+                              <span className="ml-2 text-zinc-500">{(file.raw as { mime?: string } | null)?.mime}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </section>
+                    )}
                     {selected.phaseUsage?.scope === "call" && (
                       <p className="mb-3 text-xs text-zinc-500">
                         {tr(

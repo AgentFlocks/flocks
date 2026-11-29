@@ -2,6 +2,7 @@ import type { TrajectoryRecord } from "@/api/trajectory";
 
 export interface CallRecord extends TrajectoryRecord {
   model?: string;
+  attachments?: TrajectoryRecord[];
   phaseUsage?: { value: number | null; scope: "phase" | "call" };
   timingSpans?: Array<{ start: number; end: number | null }>;
 }
@@ -24,13 +25,13 @@ export function projectCalls(source: TrajectoryRecord[]): CallRecord[] {
     );
   for (const record of source) {
     if (record.kind === "step-start" || record.kind === "step-finish") continue;
-    if (record.kind === "file" && userMessages.has(record.messageID)) {
-      const file = record.raw as { source?: { root?: string }; url?: string } | null;
-      // Only explicit upload provenance qualifies; file/MCP references stay attachments.
-      if (file?.source?.root === "session-upload" || file?.url?.startsWith("data:")) {
-        result.push({ ...record, kind: "user-upload" });
-        continue;
-      }
+    if (record.kind === "file" && userMessages.has(record.messageID)) continue;
+    if (record.kind === "user") {
+      result.push({
+        ...record,
+        attachments: source.filter((r) => r.kind === "file" && r.messageID === record.messageID),
+      });
+      continue;
     }
     if (record.kind !== "assistant") {
       result.push({

@@ -161,7 +161,7 @@ it('distinguishes absent usage from recorded zero usage', () => {
   expect(zero.find(r=>r.kind==='reasoning')?.phaseUsage?.value).toBe(0);
 });
 
-it("distinguishes user uploads from references and assistant files", () => {
+it("merges user attachments into their input without changing assistant files", () => {
   const result = projectCalls([
     record("user", "user"),
     record("uploaded", "file", { raw: { source: { root: "session-upload" } } }),
@@ -169,6 +169,6 @@ it("distinguishes user uploads from references and assistant files", () => {
     record("reference", "file", { raw: { url: "file:///reference.txt" } }),
     record("generated", "file", { messageID: "assistant", raw: { source: { root: "session-upload" } } }),
   ]);
-  expect(result.filter((r) => r.kind === "user-upload").map((r) => r.id)).toEqual(["uploaded", "inline"]);
-  expect(result.filter((r) => r.kind === "file").map((r) => r.id)).toEqual(["reference", "generated"]);
+  expect(result.find((r) => r.kind === "user")?.attachments?.map((r) => r.id)).toEqual(["uploaded", "inline", "reference"]);
+  expect(result.map((r) => r.id)).toEqual(["user", "generated"]);
 });
