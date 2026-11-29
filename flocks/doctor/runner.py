@@ -319,6 +319,8 @@ def _reload_dotenv() -> None:
         startup_env.reload()
     except Exception:  # the check runs on what the environment holds
         pass
+    for key in _HELD:  # a .env that sets one gives it to no check either; main puts back what it held
+        os.environ.pop(key, None)
 
 
 def _rules(options: argparse.Namespace, stdin: TextIO, out: _Output, progress: _Progress, context: Context,

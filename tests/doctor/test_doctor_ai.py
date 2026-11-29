@@ -841,3 +841,56 @@ def test_nothing_the_doctor_runs_gets_its_own_settings(plan, model_env, monkeypa
 
     assert seen == [[]]  # the model's key was not in the environment the checks ran in
     assert os.environ.get("FLOCKS_DOCTOR_API_KEY") == SECRET  # and is back once the run is over
+
+
+def test_a_check_after_a_batch_keeps_the_doctors_settings_out_too(plan, model_env, monkeypatch, layout) -> None:
+    import os
+
+    from flocks import startup_env
+
+    plan([Finding("service", "服务", OK, "在运行")])
+    env_file = layout.tmp_path / "dotenv"
+    env_file.write_text("FLOCKS_DOCTOR_API_KEY=from-the-env-file-9\n", encoding="utf-8")  # secret-guard: allow (fake)
+    for name, value in (("_added", frozenset()), ("_loaded", True), ("_path", None)):
+        monkeypatch.setattr(startup_env, name, value)
+    monkeypatch.setattr(startup_env, "dotenv_path", lambda package=None: env_file)
+    seen = []
+    monkeypatch.setattr(runner, "run_checks",
+                        lambda _context: seen.append(sorted(key for key in os.environ if key.startswith("FLOCKS_DOCTOR_"))) or [])
+    model_env([{"calls": [_batch("改 .env", "true")]}, {"calls": [("run_checks", {})]},
+               {"calls": [("finish", {"summary": "s", "resolved": True})]}])
+
+    runner.main(["--ai", "--problem", "x"], stdin=_Terminal("y\ny\n\n"), stdout=io.StringIO())
+
+    assert seen == [[], [], []]  # the rules, the model's check, the check after the batch
+
+
+def test_env_references_in_the_model_settings_still_resolve(layout, make_ctx, monkeypatch, model_env) -> None:
+    fake = model_env([{"calls": [("finish", {"summary": "s", "resolved": True})]}])
+    url, key = fake.url, SECRET
+    for name in ("FLOCKS_DOCTOR_MODEL", "FLOCKS_DOCTOR_API"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FLOCKS_DOCTOR_BASE_URL", url)
+    monkeypatch.setenv("FLOCKS_DOCTOR_API_KEY", key)
+    config = layout.root / "config"
+    config.mkdir(parents=True)
+    (config / "flocks.json").write_text(json.dumps({
+        "model": "mine/doctor-model",
+        "provider": {"mine": {"npm": "@ai-sdk/openai-compatible", "models": {"doctor-model": {}}, "options": {
+            "baseURL": "{env:FLOCKS_DOCTOR_BASE_URL}", "apiKey": "{env:FLOCKS_DOCTOR_API_KEY}"}}},
+    }), encoding="utf-8")
+    context = make_ctx()
+    monkeypatch.setattr(runner, "build_context", lambda **_kwargs: context)
+    monkeypatch.setattr(runner, "run_checks", lambda _context: [Finding("service", "服务", OK, "在运行")])
+
+    runner.main(["--ai", "--check", "--yes", "--problem", "x"], stdin=_Pipe(""), stdout=io.StringIO())
+
+    assert fake.requests and fake.headers[0].get("authorization") == f"Bearer {key}"
+
+
+@pytest.mark.parametrize(("system", "found"), [("nt", "the-key"), ("posix", "")])
+def test_env_references_follow_the_systems_case_rules(monkeypatch, system, found) -> None:
+    monkeypatch.setattr(llm.os, "name", system)
+
+    # Windows keeps environment names upper-cased; a reference spelled otherwise still finds them there.
+    assert llm._resolve_refs("{env:ReviewModelKey}", {}, {"REVIEWMODELKEY": "the-key"}) == found

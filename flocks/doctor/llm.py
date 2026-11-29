@@ -118,9 +118,17 @@ def _config(config_dir: Path) -> dict:
     return {}
 
 
-def _resolve_refs(value: str, secrets: dict) -> str:
-    """``{secret:ID}`` and ``{env:VAR}`` as the runtime resolves them (Config.replace_*_refs)."""
-    value = re.sub(r"\{env:([^}]+)\}", lambda match: os.environ.get(match.group(1), ""), value)
+def _resolve_refs(value: str, secrets: dict, env) -> str:
+    """``{secret:ID}`` and ``{env:VAR}`` as the runtime resolves them (Config.replace_*_refs); *env*
+    is the environment the endpoint is resolved in (the doctor keeps its own settings out of
+    the process's while it runs)."""
+    def lookup(name: str) -> str:
+        found = env.get(name)
+        if found is None and os.name == "nt":  # Windows names are not case-sensitive, a plain dict is
+            found = next((value for key, value in env.items() if key.upper() == name.upper()), None)
+        return str(found or "")
+
+    value = re.sub(r"\{env:([^}]+)\}", lambda match: lookup(match.group(1)), value)
     return re.sub(r"\{secret:([^}]+)\}", lambda match: str(secrets.get(match.group(1)) or ""), value)
 
 
@@ -187,10 +195,10 @@ def resolve_endpoint(config_dir: Path, environ: Optional[dict] = None) -> ModelE
             problems.append(f"{provider_id} 的接口（{sdk or '不明'}）doctor 还不会直接调")
             continue
         base_url = str(options.get("baseURL") or options.get("base_url") or listed.get("default_base_url") or "")
-        base_url = _resolve_refs(base_url, secrets).rstrip("/")
+        base_url = _resolve_refs(base_url, secrets, env).rstrip("/")
         if sdk == "@ai-sdk/google" and not base_url.endswith("/openai"):
             base_url += "/openai"
-        key = _resolve_refs(str(options.get("apiKey") or options.get("api_key") or ""), secrets)
+        key = _resolve_refs(str(options.get("apiKey") or options.get("api_key") or ""), secrets, env)
         key = key or str(secrets.get(f"{provider_id}_llm_key") or secrets.get(f"{provider_id}_api_key") or "")
         if not key:
             for name in listed.get("env_vars") or []:
