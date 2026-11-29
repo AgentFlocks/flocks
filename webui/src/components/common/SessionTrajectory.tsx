@@ -45,6 +45,9 @@ export default function SessionTrajectory({
 }) {
   const { t } = useTranslation("common");
   const tr = (key: string) => t(`trajectory.${key}`);
+  const recordTitle = (record: TrajectoryRecord) => record.kind === "tool"
+    ? <><span>{tr("toolCall")}</span><span aria-hidden="true"> · </span><span>{record.title}</span></>
+    : t(`trajectory.kinds.${record.title}`, { defaultValue: record.title });
   const scroller = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState<TrajectoryPage | null>(null);
   const [before, setBefore] = useState<string>();
@@ -543,9 +546,7 @@ export default function SessionTrajectory({
                             />
                             <span className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden whitespace-nowrap">
                               <span className="flex shrink-0 items-center gap-2 text-xs font-semibold">
-                                {t(`trajectory.kinds.${r.title}`, {
-                                  defaultValue: r.title,
-                                })}
+                                {recordTitle(r)}
                                 <span className="font-normal text-zinc-500">
                                   {t(`trajectory.status.${r.status}`, {
                                     defaultValue: r.status,
@@ -614,9 +615,7 @@ export default function SessionTrajectory({
               <>
                 <div className="mb-3 flex items-center gap-2">
                   <h3 className="min-w-0 flex-1 truncate text-sm font-semibold">
-                    {t(`trajectory.kinds.${selected.title}`, {
-                      defaultValue: selected.title,
-                    })}
+                    {recordTitle(selected)}
                   </h3>
                   {(["summary", "raw"] as const).map((value) => (
                     <button
