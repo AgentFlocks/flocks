@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import type { ComponentType, CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { onboardingAPI } from '@/api/onboarding';
 
@@ -37,6 +38,23 @@ function lazyLayoutComponent<T extends LazyLayoutModule>(
   return lazy(() => recoverLazyLoad(
     Promise.all([loader(), preloadI18nNamespaces(namespaces)]).then(([module]) => module),
   ));
+}
+
+// Tailwind's lg: from here the sidebar is beside the page, below it a drawer.
+const WIDE_SCREEN_QUERY = '(min-width: 1024px)';
+
+/** Whether the screen is wide enough for the sidebar beside the page (an environment without media queries counts as wide). */
+function useWideScreen(): boolean {
+  const [wide, setWide] = useState(() => (typeof window.matchMedia === 'function' ? window.matchMedia(WIDE_SCREEN_QUERY).matches : true));
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia(WIDE_SCREEN_QUERY);
+    const update = () => setWide(query.matches);
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  return wide;
 }
 
 function readSidebarCollapsed(): boolean {
@@ -113,11 +131,12 @@ import {
 } from '@/utils/navPartitions';
 import WorkspaceHeader, { type HeaderWorkspace } from './WorkspaceHeader';
 import ScenePinMenu from './ScenePinMenu';
-import AccountMenu, { type AccountMenuExtraItem } from './AccountMenu';
+import AccountMenu, { AccountMenuDialog, type AccountMenuExtraItem } from './AccountMenu';
 import { useSettingsSectionGroups } from '@/utils/settingsSections';
 import SessionHistoryPanel from './SessionHistoryPanel';
 import SidebarHistorySplit from './SidebarHistorySplit';
 import KeepAlivePanes from './KeepAlivePanes';
+import { LayoutAccountSlotContext } from './LayoutAccountSlot';
 import { contentRoutes as appContentRoutes } from '@/routes/contentRoutes';
 import LazyLoadErrorBoundary from '@/components/common/LazyLoadErrorBoundary';
 import type { WebUIContractWorkspaceListItem } from '@/api/webuiContractPages';
@@ -332,6 +351,11 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   // its own: its page folds the sidebar, which lists nothing a card shows. The fold is the page's own:
   // the one the user chose (`collapsed`, kept by the browser) stays as it was for every other page.
   const folded = collapsed || viewingScenes;
+  // Where the scene manager's page puts the account menu (LayoutAccountSlot).
+  const [accountSlot, setAccountSlot] = useState<HTMLElement | null>(null);
+  const wideScreen = useWideScreen();
+  // A dialog opened from the account menu stays with the layout: the menu moves between places, the dialog stays open.
+  const [accountDialog, setAccountDialog] = useState<AccountMenuExtraItem | null>(null);
   const {
     hasUnseenSuites,
     suites: sceneSuites = [],
@@ -983,6 +1007,11 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     }
     return sceneSections.get(currentWorkspace) ?? [];
   }, [viewingConfiguration, settingsSection, workbenchSection, workshopSections, currentWorkspace, viewingScenes, navStateReady, sceneManagerPageSections, sceneManagementSections, sceneSections]);
+  // With nothing to list, the scene manager's page does without the sidebar on a wide screen: the
+  // account menu goes to the place the page gives it. A narrow screen keeps the sidebar's drawer.
+  const sidebarHidden = viewingScenes && visibleSections.length === 0 && accountSlot !== null;
+  // One account menu, where it is on screen: a menu left open where it no longer shows goes with its place.
+  const accountInSlot = sidebarHidden && wideScreen;
 
   // ── Keep-alive panes: every visited nav href stays mounted ────────────────
   const allNavItems = useMemo<NavItem[]>(() => {
@@ -1278,6 +1307,22 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
       </nav>
   );
 
+  const accountMenu = (menuCollapsed: boolean) => (
+    <AccountMenu
+      collapsed={menuCollapsed}
+      username={user?.username || productName}
+      roleLabel={accountRoleLabel}
+      initial={accountInitial}
+      version={displayVersion}
+      update={versionUpdate}
+      extensionItems={extensionNavItems.accountMenu}
+      onCheckUpdate={openManualUpdateCheck}
+      onNavigate={() => setSidebarOpen(false)}
+      onLogout={() => void handleLogout()}
+      onOpenDialog={setAccountDialog}
+    />
+  );
+
   const sidebar = (
     <div className="flex h-full flex-col overflow-hidden">
       <SidebarHistorySplit
@@ -1288,18 +1333,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         ) : null}
       />
       <div className={`shrink-0 border-t border-ui-border ${folded ? 'p-2' : 'p-3'}`}>
-        <AccountMenu
-          collapsed={folded}
-          username={user?.username || productName}
-          roleLabel={accountRoleLabel}
-          initial={accountInitial}
-          version={displayVersion}
-          update={versionUpdate}
-          extensionItems={extensionNavItems.accountMenu}
-          onCheckUpdate={openManualUpdateCheck}
-          onNavigate={() => setSidebarOpen(false)}
-          onLogout={() => void handleLogout()}
-        />
+        {accountInSlot ? null : accountMenu(folded)}
       </div>
     </div>
   );
@@ -1373,7 +1407,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
 
       <aside
         id="layout-sidebar"
-        className={`fixed bottom-0 left-0 top-14 z-40 w-[var(--sidebar-width)] border-r border-ui-border bg-ui-sidebar transition-transform lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
+        className={`fixed bottom-0 left-0 top-14 z-40 w-[var(--sidebar-width)] border-r border-ui-border bg-ui-sidebar transition-transform lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'} ${sidebarHidden ? 'lg:hidden' : ''}`}
       >
         {sidebar}
         {!folded && (
@@ -1406,13 +1440,26 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         )}
       </aside>
 
-      <div className={`flex h-screen flex-col pt-14 max-md:h-[100dvh] lg:pl-[var(--sidebar-width)] ${sidebarResize.dragging ? '' : 'transition-[padding]'}`}>
+      <div className={`flex h-screen flex-col pt-14 max-md:h-[100dvh] ${sidebarHidden ? '' : 'lg:pl-[var(--sidebar-width)]'} ${sidebarResize.dragging ? '' : 'transition-[padding]'}`}>
         {/* In the flow under the fixed header: a fixed banner would either hide under it or cover it. */}
         <BackendStatusBanner inline />
         <InstallationResultBanner />
         <main className="relative flex-1 overflow-hidden bg-ui-canvas">
-          <KeepAlivePanes panes={keepAlivePanes} activeHref={activePaneHref} location={location} routes={contentRoutes} />
+          <LayoutAccountSlotContext.Provider value={setAccountSlot}>
+            <KeepAlivePanes panes={keepAlivePanes} activeHref={activePaneHref} location={location} routes={contentRoutes} />
+          </LayoutAccountSlotContext.Provider>
         </main>
+        <AccountMenuDialog
+          item={accountDialog}
+          onClose={() => {
+            setAccountDialog(null);
+            setSidebarOpen(false);
+          }}
+        />
+        {accountInSlot && accountSlot && createPortal(
+          <div className="border-t border-ui-border py-3">{accountMenu(false)}</div>,
+          accountSlot,
+        )}
       </div>
     </div>
   );

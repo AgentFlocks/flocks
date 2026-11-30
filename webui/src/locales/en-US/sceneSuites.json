@@ -65,9 +65,7 @@
     "broken": "Broken"
   },
   "card": {
-    "composition": "Parts",
     "version": "Version",
-    "pendingComposition": "To be confirmed",
     "pendingVersion": "Unreleased",
     "updatableTo": "Update to",
     "detailLocked": "Not licensed: details unavailable",
@@ -94,12 +92,13 @@
     "busy": "An operation is running",
     "needsMaintainer": "This account cannot maintain scenes",
     "update": "Update now",
-    "openStandalone": "Open {{name}} on its own in a new tab"
+    "openStandalone": "Open in new tab: {{name}}",
+    "openInNewTab": "Open in new tab"
   },
   "table": {
     "type": "Type",
     "name": "Scene",
-    "composition": "Parts and version",
+    "version": "Version",
     "enabled": "Enabled",
     "actions": "Actions"
   },

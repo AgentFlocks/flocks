@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { useEffect } from 'react';
 import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
+import { LayoutAccountSlotContext } from '@/components/layout/LayoutAccountSlot';
 import SceneSuitesPage from './index';
 import { __resetSceneSuiteUpdatesForTesting } from '@/hooks/useSceneSuiteUpdates';
 import { __resetExtensionSlotCacheForTesting } from '@/components/extensions/ExtensionSlot';
@@ -242,6 +243,29 @@ describe('SceneSuitesPage', () => {
     // Coming soon: the preview badge and nothing to do.
     expect(within(card('intel-impact')).getByText('badge.comingSoon')).toBeInTheDocument();
     expect(within(card('intel-impact')).queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it("shows a scene's version on its card and row, and leaves what it is made of to the drawer", async () => {
+    const view = renderPage();
+    await screen.findByText('vuln-exposure-名称');
+    const installed = card('device-inspection');
+    expect(within(installed).getByText('card.version')).toBeInTheDocument();
+    expect(within(installed).getByText('v1.0.0')).toBeInTheDocument();
+    expect(within(installed).queryByText('card.composition')).toBeNull();
+    expect(within(installed).queryByText('WebUI')).toBeNull();
+    view.unmount();
+    __resetSceneSuiteUpdatesForTesting();
+    window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
+    try {
+      renderPage();
+      const table = await screen.findByRole('table');
+      expect(within(table).getByRole('columnheader', { name: 'table.version' })).toBeInTheDocument();
+      expect(within(table).queryByRole('columnheader', { name: 'table.composition' })).toBeNull();
+      expect(within(table).queryByText('Skill')).toBeNull();
+      expect(within(table.querySelector('tr[data-suite-id="device-inspection"]') as HTMLElement).getByText('v1.0.0')).toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem('flocks:plugin-view:scene-suites');
+    }
   });
 
   it('opens a card in the drawer, but not a locked or coming-soon one', async () => {
@@ -534,6 +558,29 @@ describe('SceneSuitesPage', () => {
     window.localStorage.removeItem('flocks:plugin-view:scene-suites');
   });
 
+  it('keeps the table in its box: the name column gives way, the actions stay at the right edge', async () => {
+    window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
+    try {
+      renderPage();
+      const table = await screen.findByRole('table');
+      // The name column takes what the other columns leave: a long description is cut short instead of
+      // widening the table past its box (and the actions out of sight).
+      expect(table.querySelector('tr[data-suite-id] td:nth-child(2)')).toHaveClass('max-w-0');
+      // A narrow window scrolls the table sideways, the actions staying at the right edge; a wide one fits it
+      // to its box, whatever the box (no floor at lg).
+      expect(table).toHaveClass('min-w-[720px]', 'lg:min-w-0');
+      expect(within(table).getByRole('columnheader', { name: 'table.actions' })).toHaveClass('sticky', 'right-0');
+      for (const cell of Array.from(table.querySelectorAll('tr[data-suite-id] td:last-child'))) {
+        expect(cell).toHaveClass('sticky', 'right-0', 'bg-white');
+      }
+      // Hovered, a row that opens keeps one colour across, the fixed cell too, in the dark theme as well.
+      expect(table.querySelector('tr[data-suite-id="device-inspection"] td:last-child'))
+        .toHaveClass('group-hover:bg-gray-50', 'dark:group-hover:bg-[var(--flocks-dark-surface-raised)]');
+    } finally {
+      window.localStorage.removeItem('flocks:plugin-view:scene-suites');
+    }
+  });
+
   it('closes the drawer when its scene becomes locked', async () => {
     renderPage('/scenes/suites?scene=asset-management&tab=detail');
     await screen.findByText('asset-management-名称');
@@ -666,6 +713,9 @@ describe('SceneSuitesPage', () => {
       expect(link).toHaveAttribute('draggable', 'false');
       // Last in the card's footer, after its other actions.
       expect(link.parentElement?.lastElementChild).toBe(link);
+      // A filled button that says what it does, inverted in the dark theme (a dark fill would be the card's own there).
+      expect(link).toHaveTextContent('actions.openInNewTab');
+      expect(link).toHaveClass('bg-zinc-950', 'text-white', 'dark:bg-zinc-100', 'dark:text-zinc-950');
     });
 
     it('opens the tab without opening the card under it', async () => {
@@ -691,6 +741,7 @@ describe('SceneSuitesPage', () => {
         const link = within(table).getByRole('link', { name: 'actions.openStandalone' });
         expect(opensInTab()).toEqual([link]);
         expect(link.closest('tr')).toHaveAttribute('data-suite-id', 'opens');
+        expect(link).toHaveTextContent('actions.openInNewTab');
         expect(link).toHaveAttribute('href', '/contracts/webui/workspaces/opens_ui?standalone=1');
         expect(clickLeftToBrowser(link)).toBe(true);
         expect(screen.getByTestId('location').textContent).toBe('/scenes/suites');
@@ -698,6 +749,32 @@ describe('SceneSuitesPage', () => {
         window.localStorage.removeItem('flocks:plugin-view:scene-suites');
       }
     });
+  });
+
+  it("gives the layout's account menu a place at the foot of the groups column, inside the layout only", async () => {
+    const giveSlot = vi.fn();
+    const view = render(
+      <MemoryRouter initialEntries={['/scenes/suites']}>
+        <LayoutAccountSlotContext.Provider value={giveSlot}>
+          <SceneSuitesPage />
+        </LayoutAccountSlotContext.Provider>
+      </MemoryRouter>,
+    );
+    await screen.findByText('vuln-exposure-名称');
+    const slot = document.querySelector('[data-layout-account-slot]') as HTMLElement;
+    expect(giveSlot.mock.lastCall?.[0]).toBe(slot);
+    // Last in the column the groups head, kept at its foot.
+    const column = slot.parentElement!;
+    expect(column).toContainElement(screen.getByRole('navigation', { name: 'groups.title' }));
+    expect(column.lastElementChild).toBe(slot);
+    expect(slot).toHaveClass('mt-auto', 'sticky', 'bottom-0');
+    view.unmount();
+    expect(giveSlot.mock.lastCall?.[0]).toBeNull();
+    // Outside the layout: no place for a menu that is not there.
+    __resetSceneSuiteUpdatesForTesting();
+    renderPage();
+    await screen.findByText('vuln-exposure-名称');
+    expect(document.querySelector('[data-layout-account-slot]')).toBeNull();
   });
 
   it('opens a scene whose workspace is waiting for its configuration and says why', async () => {

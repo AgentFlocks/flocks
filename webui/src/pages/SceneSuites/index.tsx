@@ -48,6 +48,7 @@ import OperationDock, {
 } from './components/OperationDock';
 import SceneCard, { type SceneItemHandlers } from './components/SceneCard';
 import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
+import { LayoutAccountSlotContext } from '@/components/layout/LayoutAccountSlot';
 import SceneDrawer, { type DetailTab, type DrawerTab } from './components/SceneDrawer';
 import SceneGroupsPanel, { SCENE_DRAG_TYPE } from './components/SceneGroupsPanel';
 import SceneTable from './components/SceneTable';
@@ -88,6 +89,9 @@ export default function SceneSuitesPage() {
   const protectedUpdate = useProtectedHubUpdate();
   // A page kept alive in a hidden tab must not move the address bar of the tab on screen.
   const paneActive = useContext(PaneActiveContext);
+  // The layout's sidebar would only repeat the cards: on a wide screen this page does without it,
+  // and the account menu that ends it goes to the foot of the groups column instead.
+  const accountSlot = useContext(LayoutAccountSlotContext);
   // Set again on every mount: a page kept alive in a hidden pane (and React's
   // StrictMode) runs the cleanup and then the effect once more.
   const mounted = useRef(false);
@@ -454,8 +458,10 @@ export default function SceneSuitesPage() {
   const resetFilters = () => { setFilters(DEFAULT_FILTERS); setPage(1); };
   const hasFilters = filters.query.trim() !== '' || filters.install.length > 0 || filters.enable.length > 0 || filters.group !== 'all' || filters.source !== 'all';
 
+  // On a wide screen the page is at least as tall as its pane (the viewport under the header, less
+  // the pane's padding), so that the groups column reaches down to its foot: the account menu.
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div className="flex h-full min-h-0 flex-col lg:min-h-[calc(100dvh-6.5rem)]">
       {protectedUpdate.dialog}
       <div className="flex items-start gap-3 px-1 pb-4">
         <Layers className="mt-1 h-8 w-8 text-red-600" aria-hidden="true" />
@@ -513,25 +519,29 @@ export default function SceneSuitesPage() {
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-4 pt-4 md:flex-row">
-        <SceneGroupsPanel
-          groups={groups}
-          counts={groupTotals}
-          selection={filters.group}
-          onSelect={(group) => updateFilters({ group })}
-          onCreate={() => { setGroupError(null); setGroupDialog({ mode: 'create' }); }}
-          onRename={(groupId) => { setGroupError(null); setGroupDialog({ mode: 'rename', groupId }); }}
-          onDelete={(groupId) => {
-            const name = groups.groups.find((group) => group.id === groupId)?.name ?? '';
-            void confirm({ title: t('groups.deleteConfirmTitle'), description: t('groups.deleteConfirm', { name }), variant: 'danger' })
-              .then((ok) => {
-                if (!ok) return;
-                if (filters.group === groupId) updateFilters({ group: 'all' });
-                void groupAction(() => sceneSuitesAPI.deleteGroup(groupId));
-              });
-          }}
-          onMoveScene={(suiteId, groupId) => { void groupAction(() => sceneSuitesAPI.moveToGroup(suiteId, groupId)); }}
-          onReorder={(ids) => { void groupAction(() => sceneSuitesAPI.reorderGroups(ids)); }}
-        />
+        <div className="flex w-full shrink-0 flex-col md:w-52">
+          <SceneGroupsPanel
+            groups={groups}
+            counts={groupTotals}
+            selection={filters.group}
+            onSelect={(group) => updateFilters({ group })}
+            onCreate={() => { setGroupError(null); setGroupDialog({ mode: 'create' }); }}
+            onRename={(groupId) => { setGroupError(null); setGroupDialog({ mode: 'rename', groupId }); }}
+            onDelete={(groupId) => {
+              const name = groups.groups.find((group) => group.id === groupId)?.name ?? '';
+              void confirm({ title: t('groups.deleteConfirmTitle'), description: t('groups.deleteConfirm', { name }), variant: 'danger' })
+                .then((ok) => {
+                  if (!ok) return;
+                  if (filters.group === groupId) updateFilters({ group: 'all' });
+                  void groupAction(() => sceneSuitesAPI.deleteGroup(groupId));
+                });
+            }}
+            onMoveScene={(suiteId, groupId) => { void groupAction(() => sceneSuitesAPI.moveToGroup(suiteId, groupId)); }}
+            onReorder={(ids) => { void groupAction(() => sceneSuitesAPI.reorderGroups(ids)); }}
+          />
+          {/* Kept in sight at the bottom while the cards scroll; a narrow screen has the sidebar's drawer. */}
+          {accountSlot && <div ref={accountSlot} data-layout-account-slot className="sticky bottom-0 mt-auto hidden bg-ui-canvas lg:block" />}
+        </div>
 
         <div className="min-w-0 flex-1">
           <div className="mb-3 flex items-center gap-2">
