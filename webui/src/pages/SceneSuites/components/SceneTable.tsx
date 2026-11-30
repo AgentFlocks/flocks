@@ -6,6 +6,7 @@ import { SceneIcon } from '../sceneIcons';
 import {
   CompositionAndVersion,
   IconAction,
+  OpenInTabAction,
   PrimaryButton,
   SceneSwitch,
   SourceBadge,
@@ -18,12 +19,14 @@ import {
  * column, parts and version, the switch and the actions aligned. Uninstall is
  * a card action only.
  */
-export default function SceneTable({ suites, running, busyId, zh, handlers }: {
+export default function SceneTable({ suites, running, busyId, zh, handlers, openInTabHref }: {
   suites: HubSceneSuite[];
   running: (suiteId: string) => RunningOperation | null;
   busyId: string | null;
   zh: boolean;
   handlers: SceneItemHandlers;
+  /** Where a scene opens in a browser tab of its own; none while it cannot open. */
+  openInTabHref: (suite: HubSceneSuite) => string | undefined;
 }) {
   const { t } = useTranslation('sceneSuites');
   return (
@@ -44,6 +47,7 @@ export default function SceneTable({ suites, running, busyId, zh, handlers }: {
             const opens = canOpenDetail(suite);
             const icons = cardIcons(suite, operation);
             const soon = isComingSoon(suite);
+            const tabHref = openInTabHref(suite);
             return (
               <tr
                 key={suite.id}
@@ -88,6 +92,7 @@ export default function SceneTable({ suites, running, busyId, zh, handlers }: {
                         </IconAction>
                       )}
                       <PrimaryButton suite={suite} action={primaryAction(suite, operation)} onPrimary={handlers.onPrimary} />
+                      {tabHref && <OpenInTabAction href={tabHref} name={displayName(suite, zh)} />}
                     </div>
                   )}
                 </td>

@@ -10,8 +10,11 @@ import { useToast } from '@/components/common/Toast';
 import PluginViewToggle from '@/components/plugin-groups/PluginViewToggle';
 import { useProtectedHubUpdate } from '@/components/hub/useProtectedHubUpdate';
 import { notifySceneSuitesChanged, useSceneSuiteUpdates } from '@/hooks/useSceneSuiteUpdates';
+import { useWebUIContractPages } from '@/hooks/useWebUIContractPages';
 import { usePluginViewMode } from '@/hooks/usePluginViewMode';
+import { isOpenSceneWorkspace } from '@/utils/navPartitions';
 import { sceneSuiteErrorMessage } from '@/utils/sceneSuites';
+import { standaloneSceneHref } from '@/utils/standaloneScene';
 import {
   DEFAULT_FILTERS,
   PAGE_SIZE_OPTIONS,
@@ -24,6 +27,7 @@ import {
   isInstalled,
   isPinned,
   isRemoval,
+  opensInTab,
   pageCount,
   pageOf,
   sourceCounts,
@@ -56,7 +60,8 @@ const EMPTY_GROUPS: SceneGroups = { groups: [], members: {} };
  * 场景管理: every scene the user may see, built-in ones first in their package
  * order, then custom ones by install time; grouped per user, filtered by
  * source, install and switch state, searched and paged. A card opens the
- * scene's drawer (详情 / 工作台); installs, updates and uninstalls report in
+ * scene's drawer (详情 / 工作台), and a scene that opens has a button that opens
+ * it in a browser tab of its own; installs, updates and uninstalls report in
  * the bottom-right window and keep running when it is closed.
  */
 export default function SceneSuitesPage() {
@@ -67,6 +72,7 @@ export default function SceneSuitesPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { suites, loading, error, refetch } = useSceneSuiteUpdates({ viewingScenes: true });
+  const { workspaces: sceneWorkspaces, refetch: refetchWorkspaces } = useWebUIContractPages();
   const [groups, setGroups] = useState<SceneGroups>(EMPTY_GROUPS);
   const [filters, setFilters] = useState<SceneFilters>(DEFAULT_FILTERS);
   const [page, setPage] = useState(1);
@@ -394,6 +400,14 @@ export default function SceneSuitesPage() {
     }
   }, [navigate, t, toast]);
 
+  // A scene that opens now (switched on, configured, its workspace open) opens in a browser tab of its
+  // own from its card or its row (utils/standaloneScene). The layout's sidebar lists no scene here.
+  const openInTabHref = useCallback((suite: HubSceneSuite): string | undefined => {
+    if (!opensInTab(suite)) return undefined;
+    const workspace = sceneWorkspaces.find((item) => item.id === suite.workspaceId);
+    return workspace && isOpenSceneWorkspace(workspace) ? standaloneSceneHref(workspace.route) : undefined;
+  }, [sceneWorkspaces]);
+
   const showProgress = useCallback((suiteId: string) => {
     setOperations((current) => current.map((item) => (item.suiteId === suiteId ? { ...item, visible: true } : item)));
   }, []);
@@ -488,7 +502,8 @@ export default function SceneSuitesPage() {
             type="button"
             aria-label={t('refresh')}
             title={t('refresh')}
-            onClick={() => { void refetch(); void loadGroups(); }}
+            // The workspaces too: which scenes open in a tab of their own comes from them.
+            onClick={() => { void refetch(); void loadGroups(); void refetchWorkspaces({ silent: true }); }}
             className="rounded-lg border border-gray-200 bg-white p-2 text-gray-600 hover:bg-gray-50"
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
@@ -552,7 +567,7 @@ export default function SceneSuitesPage() {
               <button type="button" onClick={resetFilters} className="rounded-lg border border-gray-200 px-3 py-1.5 text-gray-700 hover:bg-gray-50">{t('filters.reset')}</button>
             </div>
           ) : view === 'list' ? (
-            <SceneTable suites={visible} running={running} busyId={busyId} zh={zh} handlers={handlers} />
+            <SceneTable suites={visible} running={running} busyId={busyId} zh={zh} handlers={handlers} openInTabHref={openInTabHref} />
           ) : (
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
               {visible.map((suite) => (
@@ -563,6 +578,7 @@ export default function SceneSuitesPage() {
                   busy={busyId === suite.id}
                   zh={zh}
                   handlers={handlers}
+                  openInTabHref={openInTabHref(suite)}
                   draggable
                   onDragStart={onDragStart}
                 />

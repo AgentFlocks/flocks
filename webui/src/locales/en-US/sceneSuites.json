@@ -93,7 +93,8 @@
     "installFirst": "Install it first",
     "busy": "An operation is running",
     "needsMaintainer": "This account cannot maintain scenes",
-    "update": "Update now"
+    "update": "Update now",
+    "openStandalone": "Open {{name}} on its own in a new tab"
   },
   "table": {
     "type": "Type",

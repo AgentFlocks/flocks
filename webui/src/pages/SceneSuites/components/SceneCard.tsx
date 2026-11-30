@@ -1,5 +1,6 @@
 import type { DragEvent, KeyboardEvent, ReactNode } from 'react';
-import { FolderInput, Loader2, Pencil, Trash2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ExternalLink, FolderInput, Loader2, Pencil, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { HubSceneSuite } from '@/api/hub';
 import EnabledSwitch from '@/components/plugin-groups/EnabledSwitch';
@@ -162,6 +163,31 @@ export function IconAction({ label, disabled, onClick, children }: {
   );
 }
 
+/**
+ * Opens the scene in a browser tab of its own (utils/standaloneScene). A link, so the browser's own
+ * ways to open one work as well; a click on it is not one on the card or row around it.
+ */
+export function OpenInTabAction({ href, name }: { href: string; name: string }) {
+  const { t } = useTranslation('sceneSuites');
+  const label = t('actions.openStandalone', { name });
+  return (
+    <Link
+      to={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label={label}
+      title={label}
+      // Dragged, the card moves to a group, as from its other icons.
+      draggable={false}
+      data-scene-standalone
+      onClick={(event) => event.stopPropagation()}
+      className="inline-flex rounded-md p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700"
+    >
+      <ExternalLink className="h-4 w-4" aria-hidden="true" />
+    </Link>
+  );
+}
+
 export function SceneSwitch({ suite, running, busy, onToggle }: {
   suite: HubSceneSuite;
   running: RunningOperation | null;
@@ -188,12 +214,14 @@ export function SceneSwitch({ suite, running, busy, onToggle }: {
   );
 }
 
-export default function SceneCard({ suite, running, busy, zh, handlers, draggable, onDragStart }: {
+export default function SceneCard({ suite, running, busy, zh, handlers, openInTabHref, draggable, onDragStart }: {
   suite: HubSceneSuite;
   running: RunningOperation | null;
   busy: boolean;
   zh: boolean;
   handlers: SceneItemHandlers;
+  /** Where the scene opens in a browser tab of its own; none while it cannot open. */
+  openInTabHref?: string;
   draggable?: boolean;
   onDragStart?: (event: DragEvent, suite: HubSceneSuite) => void;
 }) {
@@ -285,6 +313,7 @@ export default function SceneCard({ suite, running, busy, zh, handlers, draggabl
               </IconAction>
             )}
             <PrimaryButton suite={suite} action={action} onPrimary={handlers.onPrimary} />
+            {openInTabHref && <OpenInTabAction href={openInTabHref} name={name} />}
           </div>
         </div>
       )}

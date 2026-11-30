@@ -328,6 +328,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     error: webuiContractNavError,
   } = useWebUIContractPages();
   const viewingScenes = location.pathname === '/scenes' || location.pathname.startsWith('/scenes/');
+  // The scene manager shows every scene on a card, with the button that opens it in a browser tab of
+  // its own: its page folds the sidebar, which lists nothing a card shows. The fold is the page's own:
+  // the one the user chose (`collapsed`, kept by the browser) stays as it was for every other page.
+  const folded = collapsed || viewingScenes;
   const {
     hasUnseenSuites,
     suites: sceneSuites = [],
@@ -885,8 +889,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   // scene still to configure opens its configuration; one with a WebUI opens
   // its workspace (under its own tab when pinned; here otherwise, its pages
   // listed under it while it is open); one without starts a Rex session that
-  // references it.
-  const sceneManagementSections = useMemo<NavSection[]>(() => {
+  // references it. The scene manager's own page lists none of it: every suite's
+  // scene has a card there. Its folded sidebar keeps the scene workspaces no
+  // suite ships, which have none.
+  const { sceneManagementSections, sceneManagerPageSections } = useMemo(() => {
     const manager: NavSection = {
       id: SCENE_MANAGEMENT,
       items: [{ name: t('sceneManagement'), href: SCENE_SUITES_PATH, icon: Layers }],
@@ -917,7 +923,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     if (unclaimed.length > 0 && !categories.some((category) => category.name === uncategorized)) {
       categories.push({ name: uncategorized, suites: [] });
     }
-    return [manager, ...categories.map(({ name, suites }) => {
+    const menu: NavSection[] = [manager, ...categories.map(({ name, suites }) => {
       // One list per scene: its entry, and its pages while it is open; none when it cannot be opened.
       const entries = suites.map((suite): NavItem[] => {
         const label = (i18n.language.toLowerCase().startsWith('zh') && suite.nameCn) ? suite.nameCn : suite.name;
@@ -950,6 +956,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         items: entries.flat(),
       };
     }).filter((section) => section.items.length > 0)];
+    const managerPage: NavSection[] = unclaimed.length > 0
+      ? [{ id: `${SCENE_MANAGEMENT}:unclaimed`, items: unclaimed.flat() }]
+      : [];
+    return { sceneManagementSections: menu, sceneManagerPageSections: managerPage };
   }, [i18n.language, location.pathname, openSceneWorkspaces, sceneSections, sceneSuites, sceneWorkspaces, t, tabbedSceneIds]);
 
   const { groups: settingsGroups } = useSettingsSectionGroups();
@@ -966,9 +976,13 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     if (viewingConfiguration) return [settingsSection];
     if (currentWorkspace === AGENT_WORKSPACE) return [workbenchSection];
     if (currentWorkspace === AGENT_WORKSHOP) return workshopSections;
-    if (currentWorkspace === SCENE_MANAGEMENT) return sceneManagementSections;
+    if (currentWorkspace === SCENE_MANAGEMENT) {
+      // Until the scenes are read, no workspace is known to be one no suite ships.
+      if (viewingScenes) return navStateReady ? sceneManagerPageSections : [];
+      return sceneManagementSections;
+    }
     return sceneSections.get(currentWorkspace) ?? [];
-  }, [viewingConfiguration, settingsSection, workbenchSection, workshopSections, currentWorkspace, sceneManagementSections, sceneSections]);
+  }, [viewingConfiguration, settingsSection, workbenchSection, workshopSections, currentWorkspace, viewingScenes, navStateReady, sceneManagerPageSections, sceneManagementSections, sceneSections]);
 
   // ── Keep-alive panes: every visited nav href stays mounted ────────────────
   const allNavItems = useMemo<NavItem[]>(() => {
@@ -1138,7 +1152,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     ? { title: t('hasNewVersion', { version: formatUpdateVersion(latestVersion) || '' }), onClick: requestUpdate }
     : null;
 
-  const navLinkClass = (active: boolean) => `flex items-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus ${collapsed ? 'justify-center p-2.5' : 'gap-3 px-3 py-2 text-sm'} ${
+  const navLinkClass = (active: boolean) => `flex items-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus ${folded ? 'justify-center p-2.5' : 'gap-3 px-3 py-2 text-sm'} ${
     active
       ? 'bg-ui-selected font-medium text-ui-text'
       : 'font-normal text-ui-text hover:bg-ui-hover hover:text-ui-text'
@@ -1150,7 +1164,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
       item.accent ? 'text-red-500' : 'text-ui-text'
     }`;
     // A scene in the scene management menu shows no icon in the expanded sidebar; folded, the icon is all there is.
-    const plain = Boolean(item.plain) && !collapsed;
+    const plain = Boolean(item.plain) && !folded;
     if (item.action === 'scene-use' && item.suiteId) {
       const suiteId = item.suiteId;
       return (
@@ -1161,12 +1175,12 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
             setSidebarOpen(false);
             void openSceneForUse({ id: suiteId }, navigate).catch(() => navigate(`${SCENE_SUITES_PATH}?scene=${encodeURIComponent(suiteId)}&tab=detail&detail=overview`));
           }}
-          title={collapsed ? item.name : undefined}
-          data-tip={collapsed ? item.name : undefined}
+          title={folded ? item.name : undefined}
+          data-tip={folded ? item.name : undefined}
           className={`w-full ${navLinkClass(false)} ${plain ? PLAIN_NAV_ITEM_CLASS : ''}`}
         >
           {!plain && <item.icon aria-hidden="true" className={iconClass} />}
-          {!collapsed && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
+          {!folded && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
         </button>
       );
     }
@@ -1176,29 +1190,29 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
           key={item.href}
           type="button"
           onClick={newChat}
-          title={collapsed ? item.name : undefined}
-          data-tip={collapsed ? item.name : undefined}
+          title={folded ? item.name : undefined}
+          data-tip={folded ? item.name : undefined}
           className={`w-full ${navLinkClass(false)} ${item.accent ? 'text-red-600 dark:text-red-400' : ''}`}
         >
           <item.icon aria-hidden="true" className={iconClass} />
-          {!collapsed && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
+          {!folded && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
         </button>
       );
     }
     // The folded sidebar has room for the scene's icon only.
-    const standaloneHref = collapsed ? undefined : item.standaloneHref;
+    const standaloneHref = folded ? undefined : item.standaloneHref;
     const link = (
       <Link
         key={item.href}
         to={navItemPath(item.href)}
         onClick={() => setSidebarOpen(false)}
         aria-current={active ? 'page' : undefined}
-        title={collapsed ? item.name : undefined}
-        data-tip={collapsed ? item.name : undefined}
-        className={`${navLinkClass(active)} ${item.indent && !collapsed ? 'ml-6' : ''} ${plain ? PLAIN_NAV_ITEM_CLASS : ''} ${standaloneHref ? STANDALONE_ROOM_CLASS : ''}`}
+        title={folded ? item.name : undefined}
+        data-tip={folded ? item.name : undefined}
+        className={`${navLinkClass(active)} ${item.indent && !folded ? 'ml-6' : ''} ${plain ? PLAIN_NAV_ITEM_CLASS : ''} ${standaloneHref ? STANDALONE_ROOM_CLASS : ''}`}
       >
         {!plain && <item.icon aria-hidden="true" className={item.indent ? 'h-4 w-4 shrink-0 stroke-[1.75] text-ui-secondary' : iconClass} />}
-        {!collapsed && (
+        {!folded && (
           <>
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
             {item.status ? <span className="shrink-0 text-xs font-normal text-amber-600">{item.status}</span> : null}
@@ -1229,12 +1243,12 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   };
 
   const navigation = (
-      <nav aria-label={t('moduleNavigation')} className={`min-h-0 flex-1 overflow-y-auto overflow-x-hidden py-3 ${collapsed ? 'px-2' : 'px-3'}`}>
+      <nav aria-label={t('moduleNavigation')} className={`min-h-0 flex-1 overflow-y-auto overflow-x-hidden py-3 ${folded ? 'px-2' : 'px-3'}`}>
         {visibleSections.map((section) => {
-          const sectionCollapsed = !collapsed && Boolean(section.collapsible) && collapsedNavSectionIds.has(section.id);
+          const sectionCollapsed = !folded && Boolean(section.collapsible) && collapsedNavSectionIds.has(section.id);
           return (
             <div key={section.id} className="mb-4">
-              {!collapsed && section.name && (
+              {!folded && section.name && (
                 <h3 className="mb-1 px-3 text-xs font-medium uppercase tracking-wide text-ui-secondary">
                   {section.collapsible ? (
                     <button type="button" onClick={() => toggleNavSection(section.id)} aria-expanded={!sectionCollapsed}
@@ -1267,15 +1281,15 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const sidebar = (
     <div className="flex h-full flex-col overflow-hidden">
       <SidebarHistorySplit
-        enabled={showSessionHistory && !collapsed}
+        enabled={showSessionHistory && !folded}
         navigation={navigation}
         history={showSessionHistory ? (
-          <SessionHistoryPanel collapsed={collapsed} onExpandSidebar={() => setCollapsed(false)} onNavigate={() => setSidebarOpen(false)} />
+          <SessionHistoryPanel collapsed={folded} onExpandSidebar={() => setCollapsed(false)} onNavigate={() => setSidebarOpen(false)} />
         ) : null}
       />
-      <div className={`shrink-0 border-t border-ui-border ${collapsed ? 'p-2' : 'p-3'}`}>
+      <div className={`shrink-0 border-t border-ui-border ${folded ? 'p-2' : 'p-3'}`}>
         <AccountMenu
-          collapsed={collapsed}
+          collapsed={folded}
           username={user?.username || productName}
           roleLabel={accountRoleLabel}
           initial={accountInitial}
@@ -1294,7 +1308,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     <div
       className="min-h-screen bg-ui-canvas text-ui-text"
       style={{
-        '--sidebar-width': `${collapsed ? 64 : sidebarResize.width}px`,
+        '--sidebar-width': `${folded ? 64 : sidebarResize.width}px`,
         '--sidebar-expanded-width': `${sidebarResize.width}px`,
       } as CSSProperties}
     >
@@ -1362,7 +1376,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         className={`fixed bottom-0 left-0 top-14 z-40 w-[var(--sidebar-width)] border-r border-ui-border bg-ui-sidebar transition-transform lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
       >
         {sidebar}
-        {!collapsed && (
+        {!folded && (
           <div
             role="separator"
             tabIndex={0}
@@ -1376,17 +1390,20 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
             {...sidebarResize.handleProps}
           />
         )}
-        <button
-          type="button"
-          onClick={toggleCollapsed}
-          // A soft, borderless handle stays flush with the sidebar edge in both states.
-          className="absolute -right-px top-1/2 z-20 hidden h-24 w-[18px] -translate-y-1/2 items-center justify-center rounded-l-xl border-0 bg-black/[0.06] text-ui-muted transition-colors hover:bg-black/10 hover:text-ui-text dark:bg-white/[0.08] dark:hover:bg-white/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus lg:flex"
-          aria-expanded={!collapsed}
-          aria-label={collapsed ? t('expandNav') : t('collapseNav')}
-          title={collapsed ? t('expandNav') : t('collapseNav')}
-        >
-          {collapsed ? <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /> : <ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
-        </button>
+        {/* The scene manager's page folds the sidebar itself: nothing there to unfold. */}
+        {!viewingScenes && (
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            // A soft, borderless handle stays flush with the sidebar edge in both states.
+            className="absolute -right-px top-1/2 z-20 hidden h-24 w-[18px] -translate-y-1/2 items-center justify-center rounded-l-xl border-0 bg-black/[0.06] text-ui-muted transition-colors hover:bg-black/10 hover:text-ui-text dark:bg-white/[0.08] dark:hover:bg-white/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus lg:flex"
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? t('expandNav') : t('collapseNav')}
+            title={collapsed ? t('expandNav') : t('collapseNav')}
+          >
+            {collapsed ? <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /> : <ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
+          </button>
+        )}
       </aside>
 
       <div className={`flex h-screen flex-col pt-14 max-md:h-[100dvh] lg:pl-[var(--sidebar-width)] ${sidebarResize.dragging ? '' : 'transition-[padding]'}`}>
