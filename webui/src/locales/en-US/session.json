@@ -510,7 +510,16 @@
       "allowOnce": "Allow once",
       "replyFailed": "Failed to submit the decision, please retry."
     },
-    "sendFailed": "Send failed"
+    "sendFailed": "Send failed",
+    "control": {
+      "failed": "Command failed",
+      "unsupported": "These commands require a main session and no attachments.",
+      "forkReply": "Fork from this reply",
+      "btwFollowing": "Following the main conversation · refreshed with each question",
+      "insertPending": "Waiting for the next step",
+      "openBtw": "BTW",
+      "sideQuestion": "Side question only"
+    }
   },
   "context": {
     "title": "Context",

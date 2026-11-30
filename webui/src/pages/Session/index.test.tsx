@@ -203,6 +203,11 @@ vi.mock('@/components/common/LoadingSpinner', () => ({
   default: () => <div>loading-spinner</div>,
 }));
 
+vi.mock('@/components/common/DelegateDetailSheet', () => ({
+  default: ({ open, onClose, sessionId }: { open: boolean; onClose: () => void; sessionId: string }) => open
+    ? <div role="dialog" aria-label="BTW" data-session-id={sessionId}><button onClick={onClose}>close-btw</button></div> : null,
+}));
+
 vi.mock('@/components/common/SessionChat', () => ({
   __esModule: true,
   buildInstructionDisplayText: (label: string) => `@@flocks-instruction:${label}`,
@@ -223,6 +228,7 @@ vi.mock('@/components/common/SessionChat', () => ({
     onCreateAndSend,
     onSSEEvent,
     onOpenContextFile,
+    onOpenBtw,
     agentName,
     model,
     executionMode,
@@ -234,6 +240,7 @@ vi.mock('@/components/common/SessionChat', () => ({
     composerPrefill,
     onComposerPrefillApplied,
   }: {
+    onOpenBtw?: (question?: string) => Promise<void>;
     composerPrefill?: { id: string; text: string } | null;
     onComposerPrefillApplied?: (id: string) => void;
     onInitialMessageConsumed?: () => void;
@@ -326,6 +333,7 @@ vi.mock('@/components/common/SessionChat', () => ({
       >
         {sessionId ?? 'no-session'}
         <button type="button" onClick={() => onOpenContextFile?.('requested-file')}>mock-open-context-file</button>
+        <button type="button" onClick={() => void onOpenBtw?.("follow-up")}>mock-btw-command</button>
         <button type="button" onClick={() => onSSEEvent?.({ type: 'session.context.updated', properties: { sessionID: sessionId } })}>mock-context-updated</button>
         <button type="button" onClick={() => onSSEEvent?.({ type: 'session.context.updated', properties: { sessionID: 'unrelated-session' } })}>mock-other-context-updated</button>
         <button type="button" onClick={() => onSseStatusChange?.('connected')}>mock-connected</button>
@@ -1813,6 +1821,57 @@ describe('SessionPage session actions menu', () => {
 
     expect(screen.getByTestId('session-chat')).toHaveAttribute('data-execution-mode', 'build');
     expect(localStorage.getItem('flocks:session-execution-mode:session-1')).toBeNull();
+  });
+
+  it('creates BTW lazily, runs session initialization, and reuses the created main after failure', async () => {
+    const user = userEvent.setup();
+    const initialized: string[] = [];
+    function StartHook({ context }: { context: Record<string, unknown> }) {
+      const register = context.onSessionStart as (hook: SessionStartHook) => () => void;
+      React.useEffect(() => register(() => async id => { initialized.push(id); }), [register]);
+      return <output data-testid="btw-start-hook" />;
+    }
+    extensionRegistry.slots = [{ id: 'btw-start', slot: 'session.settings', component: StartHook }];
+    __resetExtensionSlotCacheForTesting();
+    let fail = true;
+    sessionApi.get.mockImplementation(async id => id === secondSession.id ? secondSession : session);
+    client.post.mockImplementation(async (url: string) => {
+      if (url === '/api/session') return { data: secondSession };
+      if (url.endsWith('/command')) {
+        expect(initialized).toEqual([secondSession.id]);
+        if (fail) { fail = false; throw new Error('btw failed'); }
+        return { data: { sessionID: 'side-1', action: 'btw' } };
+      }
+      return { data: {} };
+    });
+    try {
+      renderSessionPage();
+      await screen.findByTestId('btw-start-hook');
+      expect(screen.getByRole('button', { name: 'chat.control.openBtw' })).toBeEnabled();
+      expect(client.post).not.toHaveBeenCalledWith('/api/session', expect.anything());
+      await user.click(screen.getByRole('button', { name: 'chat.control.openBtw' }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith('chat.control.failed', 'btw failed'));
+      await user.click(screen.getByRole('button', { name: 'chat.control.openBtw' }));
+      expect(await screen.findByRole('dialog', { name: 'BTW' })).toHaveAttribute('data-session-id', 'side-1');
+      expect(client.post.mock.calls.filter(([url]) => url === '/api/session')).toHaveLength(1);
+      await user.click(screen.getByText('close-btw'));
+      const requests = client.post.mock.calls.length;
+      await user.click(screen.getByRole('button', { name: 'chat.control.openBtw' }));
+      expect(client.post.mock.calls).toHaveLength(requests);
+    } finally {
+      extensionRegistry.slots = [];
+      __resetExtensionSlotCacheForTesting();
+    }
+  });
+
+  it('uses the shared BTW opener for an existing session command with the selected model', async () => {
+    const user = userEvent.setup();
+    client.post.mockResolvedValue({ data: { sessionID: 'side-1', action: 'btw' } });
+    renderSessionPage('/sessions?session=session-1');
+    await user.click(await screen.findByText('mock-btw-command'));
+    expect(await screen.findByRole('dialog', { name: 'BTW' })).toBeInTheDocument();
+    expect(client.post).toHaveBeenCalledWith('/api/session/session-1/command', expect.objectContaining({ command: 'btw', arguments: 'follow-up', agent: 'rex' }));
+    expect(client.post).not.toHaveBeenCalledWith('/api/session', expect.anything());
   });
 
   it('promotes a draft Plan mode when the first message creates a session', async () => {

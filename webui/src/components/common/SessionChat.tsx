@@ -29,6 +29,7 @@ import {
   ChevronDown,
   Clock,
   Copy,
+  GitFork,
   Download,
   Eye,
   FileText,
@@ -86,6 +87,7 @@ import { workspaceAPI } from '@/api/workspace';
 import { formatSmartTime } from '@/utils/time';
 import { getAgentDisplayDescription } from '@/utils/agentDisplay';
 import { copyText } from '@/utils/clipboard';
+import { sessionPath } from '@/utils/sessionUrl';
 import { createMessageId } from '@/utils/messageId';
 import {
   FILE_INPUT_ACCEPT_IMAGES,
@@ -253,6 +255,7 @@ function getMessagePartDisplayText(part: MessagePart, hideTaskMetadata = false):
 }
 
 export interface SessionChatProps {
+  sideQuestion?: boolean;
   /** Domain-authorized transport; shares the workbench UI without generic session writes. */
   transport?: { messages?: Message[]; disabled?: boolean; send: (text: string) => Promise<unknown>; stop?: () => Promise<unknown> };
   draftKey?: string;
@@ -336,6 +339,7 @@ export interface SessionChatProps {
   centerToolbarSlot?: React.ReactNode;
   /** Render live cache usage in the context panel. Null hides it while the panel is closed. */
   cacheUsageContainer?: HTMLElement | null;
+  onOpenBtw?: (question?: string) => Promise<void>;
   /** Context window size for the current model; enables composer usage ring. */
   contextWindowTokens?: number | null;
   /**
@@ -1496,6 +1500,18 @@ export interface ChatTimelineItem {
   isActive: boolean;
 }
 
+// Inserted user messages can trail the assistant that is still executing.
+// Only the latest assistant can own the current execution indicator.
+export function getActiveAssistantIndex(messages: Message[]): number {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role !== 'assistant') continue;
+    return !message.finish || message.finish === 'unknown' || hasActiveToolPart(message.parts)
+      ? index : -1;
+  }
+  return -1;
+}
+
 export function buildChatTimelineItems({
   messages,
   skipIndices,
@@ -1506,14 +1522,11 @@ export function buildChatTimelineItems({
   isStreaming: boolean;
 }): ChatTimelineItem[] {
   const items: ChatTimelineItem[] = [];
+  const activeIndex = isStreaming ? getActiveAssistantIndex(messages) : -1;
   for (let index = 0; index < messages.length; index++) {
     if (skipIndices.has(index)) continue;
     const message = messages[index];
-    const isActive =
-      isStreaming &&
-      index === messages.length - 1 &&
-      message.role === 'assistant' &&
-      !message.finish;
+    const isActive = index === activeIndex;
     if (!shouldRenderMessage(message, { isActive })) continue;
     items.push({ message, isActive });
   }
@@ -1961,6 +1974,7 @@ function formatComposerReference(reference: ComposerReference): string {
 }
 
 export default function SessionChat({
+  sideQuestion = false,
   transport,
   draftKey,
   renderMessageFooter,
@@ -2010,10 +2024,26 @@ export default function SessionChat({
   centerToolbarSlot,
   contextWindowTokens,
   cacheUsageContainer,
+  onOpenBtw,
   mentionAgents = [],
 }: SessionChatProps) {
   const { t, i18n } = useTranslation('session');
   const toast = useToast();
+  const controlRequestBusy = useRef(false);
+  const activeControlSession = useRef(sessionId);
+  activeControlSession.current = sessionId;
+  const handleFork = useCallback(async (messageId?: string) => {
+    if (!sessionId || controlRequestBusy.current) return;
+    controlRequestBusy.current = true;
+    try {
+      const result = await client.post(`/api/session/${sessionId}/fork`, {
+        messageID: messageId, inclusive: !!messageId, completedOnly: true,
+      });
+      if (activeControlSession.current === sessionId) window.location.assign(sessionPath(result.data.id));
+    } catch (error) {
+      toast.error(extractErrorMessage(error, t('chat.control.failed')));
+    } finally { controlRequestBusy.current = false; }
+  }, [sessionId, toast, t]);
   const compact = display?.compact ?? true;
   const fullWidth = display?.fullWidth ?? false;
   const pageCanvas = display?.pageCanvas ?? false;
@@ -4123,6 +4153,12 @@ export default function SessionChat({
       return;
     }
     const draftText = input.trim();
+    const control = parseSlashCommand(draftText);
+    if (control && ['btw', 'insert', 'steer', 'fork'].includes(control.command)
+        && (attachmentsRef.current.length > 0 || sideQuestion)) {
+      toast.error(t('chat.control.unsupported'));
+      return;
+    }
     const referencesToSend = [...composerReferences];
     const referenceText = referencesToSend.map(formatComposerReference).join(' ');
     const rawText = [referenceText, draftText].filter(Boolean).join(' ');
@@ -4181,6 +4217,41 @@ export default function SessionChat({
     if (parsed?.command === 'new') {
       if (onCreateNewSession) {
         await onCreateNewSession();
+      }
+      return;
+    }
+
+    if (parsed?.command === 'btw') {
+      if (!onOpenBtw || controlRequestBusy.current) { restoreDraft(); return; }
+      controlRequestBusy.current = true;
+      try { await onOpenBtw(parsed.args); }
+      catch (error) { rejectSubmission(error); toast.error(extractErrorMessage(error, t('chat.control.failed'))); }
+      finally { controlRequestBusy.current = false; }
+      return;
+    }
+
+    if (parsed && ['insert', 'steer', 'fork'].includes(parsed.command)) {
+      if (!sessionId || sideQuestion || controlRequestBusy.current) {
+        restoreDraft();
+        return;
+      }
+      controlRequestBusy.current = true;
+      setSending(true);
+      const targetSessionId = sessionId;
+      try {
+        const result = await client.post(`/api/session/${targetSessionId}/command`, {
+          command: parsed.command, arguments: parsed.args,
+        }, { timeout: 0 });
+        if (activeControlSession.current !== targetSessionId) return;
+        if (result.data.action === 'fork') {
+          window.location.assign(sessionPath(result.data.sessionID));
+        }
+      } catch (error) {
+        rejectSubmission(error);
+        toast.error(extractErrorMessage(error, t('chat.control.failed')));
+      } finally {
+        controlRequestBusy.current = false;
+        setSending(false);
       }
       return;
     }
@@ -4937,7 +5008,7 @@ export default function SessionChat({
               onQuestionReject={handleQuestionReject}
               showActions={showActions}
               showTimestamp={showTimestamp}
-              showCacheUsage={cacheUsageContainer === undefined}
+              showCacheUsage={!sideQuestion && cacheUsageContainer === undefined}
               collapseIntermediateSteps={collapseIntermediateSteps}
               processGroupsDefaultOpen={processGroupsDefaultOpen}
               processGroupsOpenWhileActive={processGroupsOpenWhileActive}
@@ -4945,6 +5016,7 @@ export default function SessionChat({
               onProcessGroupOpenChange={handleProcessGroupOpenChange}
               compact={compact}
               onCopy={handleCopy}
+              onFork={!transport && !sideQuestion && sessionId ? handleFork : undefined}
               editingMessageId={editingMessageId}
               editingText={editingText}
               actionsDisabled={sending || isStreaming}
@@ -4966,7 +5038,7 @@ export default function SessionChat({
               onQuestionReject={handleQuestionReject}
               showActions={showActions}
               showTimestamp={showTimestamp}
-              showCacheUsage={cacheUsageContainer === undefined}
+              showCacheUsage={!sideQuestion && cacheUsageContainer === undefined}
               collapseIntermediateSteps={collapseIntermediateSteps}
               processGroupsDefaultOpen={processGroupsDefaultOpen}
               processGroupsOpenWhileActive={processGroupsOpenWhileActive}
@@ -4974,6 +5046,7 @@ export default function SessionChat({
               onProcessGroupOpenChange={handleProcessGroupOpenChange}
               compact={compact}
               onCopy={handleCopy}
+              onFork={!transport && !sideQuestion && sessionId ? handleFork : undefined}
               editingMessageId={editingMessageId}
               editingText={editingText}
               actionsDisabled={sending || isStreaming}
@@ -5076,8 +5149,8 @@ export default function SessionChat({
             )}
 
             {/* Standalone thinking indicator when no incomplete message exists */}
-            {(isStreaming || sending) && !isCompacting && !(messages.length > 0 && messages[messages.length - 1].role === 'assistant' && !messages[messages.length - 1].finish) && (
-              <div className={`group relative ${!compact ? 'w-full' : ''} flex`}>
+            {(isStreaming || sending) && !isCompacting && getActiveAssistantIndex(messages) === -1 && (
+              <div data-testid="chat-pending-reply" className={`group relative ${!compact ? 'w-full' : ''} flex`}>
                 <div className={compact ? `flex gap-2.5 ${getMessageGroupClassName({ compact, isUser: false, isEditing: false })}` : 'flex w-full min-w-0'}>
                   <span
                     className={`inline-flex items-center justify-center rounded-full ${getAgentAvatarColor(pendingAgentName)} text-white font-bold shadow-sm ring-2 ring-white dark:ring-zinc-950 flex-shrink-0 ${
@@ -5802,6 +5875,7 @@ export interface ChatMessageBubbleProps {
   /** Message body only: no avatar or agent name, for a caller that draws its own sender frame. */
   bare?: boolean;
   onCopy?: (text: string) => void;
+  onFork?: (messageId: string) => void;
   editingMessageId?: string | null;
   editingText?: string;
   actionsDisabled?: boolean;
@@ -5844,6 +5918,7 @@ function ChatMessageTimelineInner({
   compact,
   bare,
   onCopy,
+  onFork,
   editingMessageId,
   editingText,
   actionsDisabled,
@@ -5945,6 +6020,7 @@ function ChatMessageTimelineInner({
             compact={compact}
             bare={bare}
             onCopy={onCopy}
+            onFork={onFork}
             editingMessageId={editingMessageId}
             editingText={editingText}
             actionsDisabled={actionsDisabled}
@@ -6034,6 +6110,7 @@ function ChatMessageBubbleInner({
   compact = true,
   bare = false,
   onCopy,
+  onFork,
   editingMessageId,
   editingText = '',
   actionsDisabled = false,
@@ -6150,6 +6227,16 @@ function ChatMessageBubbleInner({
     );
   });
 
+  const insertPending = isUser && parts.some(part => part.type === 'text' && part.metadata?.insertPending === true);
+  const renderUserBubble = (bubblePlaceholder: React.ReactNode) => (
+    <div className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
+      {insertPending && <span role="status" className="inline-flex shrink-0 items-center gap-1 text-xs text-ui-muted">
+        <Clock className="h-3 w-3" aria-hidden="true" />
+        {t('chat.control.insertPending')}
+      </span>}
+      {bubblePlaceholder}
+    </div>
+  );
   const avatarSize = compact ? 'w-7 h-7 text-xs' : 'w-8 h-8 text-sm';
   const avatar = isUser ? (
     <span className={`inline-flex items-center justify-center rounded-full bg-gradient-to-b from-sky-400 to-blue-500 text-white shadow-sm ring-2 ring-white dark:ring-zinc-950 flex-shrink-0 ${avatarSize}`}>
@@ -6719,6 +6806,13 @@ function ChatMessageBubbleInner({
           </>
         ) : (
           <>
+            {!sender && onFork && !isActive && message.finish && message.finish !== 'tool-calls' && (
+              <button type="button" onClick={() => onFork(targetMessageId)}
+                className={iconButtonClass} aria-label={t('chat.control.forkReply')}>
+                <GitFork aria-hidden="true" className="w-3 h-3" />
+                <span className={tooltipClass}>{t('chat.control.forkReply')}</span>
+              </button>
+            )}
             {!sender && <button
               onClick={() => void onRegenerate?.(targetMessageId)}
               disabled={actionsDisabled || isActionPending}
@@ -6769,7 +6863,7 @@ function ChatMessageBubbleInner({
       return (
         <div className="group relative flex w-full min-w-0 justify-end">
           <div className={`flex min-w-0 flex-col items-end ${isEditing ? 'w-full' : 'max-w-[88%]'}`}>
-            {bubble}
+            {renderUserBubble(bubble)}
             {footer}
           </div>
           {/* Hidden on phones like the assistant's: 40px outside the column it
@@ -6792,7 +6886,7 @@ function ChatMessageBubbleInner({
       <div className={`group relative ${!compact ? 'w-full' : ''} flex min-w-0 justify-end`}>
         <div className={`flex min-w-0 items-start justify-end gap-2 ${messageGroupClass}`}>
           <div className={`flex min-w-0 flex-col items-end ${isEditing ? 'w-full' : 'max-w-full'}`}>
-            {bubble}
+            {renderUserBubble(bubble)}
             {footer}
           </div>
           <div className={getUserAvatarContainerClassName(compact)}>
@@ -7618,6 +7712,7 @@ export const ChatMessageBubble = memo(ChatMessageBubbleInner, (prev, next) => {
   if (prev.actionMessageId !== next.actionMessageId) return false;
   if (prev.onOpenContextFile !== next.onOpenContextFile) return false;
   if (prev.onOpenContext !== next.onOpenContext) return false;
+  if (prev.onFork !== next.onFork) return false;
   if (prev.message.finish !== next.message.finish) return false;
   if (prev.message.error !== next.message.error) return false;
   if (prev.message.id !== next.message.id || prev.message.sessionID !== next.message.sessionID) return false;

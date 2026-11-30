@@ -1,3 +1,4 @@
+import DelegateDetailSheet from '@/components/common/DelegateDetailSheet';
 import { useContext, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Plus,
@@ -549,6 +550,8 @@ export default function SessionPage() {
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
   const [trajectorySessionId, setTrajectorySessionId] = useState<string | null>(null);
+  const [btw, setBtw] = useState<{ main: string; side: string; open: boolean } | null>(null);
+  const btwRequestBusy = useRef(false);
   const [cacheUsageContainer, setCacheUsageContainer] = useState<HTMLDivElement | null>(null);
   const [contextPanelWidth, setContextPanelWidth] = useState(() => Math.min(340, getInitialSidePanelWidth()));
   const [contextSnapshot, setContextSnapshot] = useState<SessionContextSnapshot | null>(null);
@@ -1500,6 +1503,49 @@ export default function SessionPage() {
     }
   }, [canSelectAuto, refetchSessions, selectedModelKey, selectedSessionId, toast, t]);
 
+  const createInitializedSession = useCallback(async () => {
+    const sessionStartWork = Array.from(sessionStartHooksRef.current)
+      .map(prepare => prepare())
+      .filter((run): run is (sessionId: string) => Promise<void> => typeof run === 'function');
+    const response = await client.post('/api/session', {
+      title: 'New Session',
+      ...(selectedProjectIDForCreate ? { projectID: selectedProjectIDForCreate } : {}),
+      ...(selectedModelAuto ? { model_auto: true } : {}),
+    });
+    for (const run of sessionStartWork) await run(response.data.id);
+    return response.data;
+  }, [selectedProjectIDForCreate, selectedModelAuto]);
+
+  const handleOpenBtw = async (question = '') => {
+    if (btwRequestBusy.current) return;
+    if (!question && btw?.main === activeChatSessionId) {
+      setBtw({ ...btw, open: true });
+      return;
+    }
+    btwRequestBusy.current = true;
+    try {
+      let main = activeChatSessionId;
+      const navigationKey = navigationRef.current.key;
+      if (!main) {
+        const session = await createInitializedSession();
+        if (!mountedRef.current || navigationRef.current.key !== navigationKey) return;
+        main = session.id;
+        // Select the created main even if the subsequent BTW request fails.
+        // Retry then uses this session instead of creating another one.
+        addSession(session);
+        setSelectedSessionFallback(session);
+        promoteDraftExecutionMode(main!, selectedExecutionMode === 'goal' ? DEFAULT_SESSION_EXECUTION_MODE : selectedExecutionMode);
+        selectSession(main);
+      }
+      const result = await client.post(`/api/session/${main}/command`, {
+        command: 'btw', arguments: question,
+        agent: selectedAgent || 'rex',
+        ...(selectedPromptModel ? { model: `${selectedPromptModel.providerID}/${selectedPromptModel.modelID}` } : {}),
+      });
+      if (mountedRef.current) setBtw({ main: main!, side: result.data.sessionID, open: true });
+    } finally { btwRequestBusy.current = false; }
+  };
+
   const handleCreateAndSend = useCallback(async (
     text: string,
     fileParts?: FilePartData[],
@@ -1510,17 +1556,9 @@ export default function SessionPage() {
   ) => {
     const navigationKey = navigationRef.current.key;
     try {
-      // What each extension needs done on the new session, fixed now: the
-      // page may move on (and the extension go away) while it is created.
-      const sessionStartWork = Array.from(sessionStartHooksRef.current)
-        .map((prepare) => prepare())
-        .filter((run): run is (sessionId: string) => Promise<void> => typeof run === 'function');
       const effectiveExecutionMode = executionModeOverride || selectedExecutionMode;
-      const response = await client.post('/api/session', {
-        title: 'New Session',
-        ...(selectedProjectIDForCreate ? { projectID: selectedProjectIDForCreate } : {}),
-        ...(selectedModelAuto ? { model_auto: true } : {}),
-      });
+      const createdSession = await createInitializedSession();
+      const response = { data: createdSession };
       const newSessionId = response.data.id;
       const messageId = createMessageId();
       const effectiveAgent = agentOverride || selectedAgent || 'rex';
@@ -1552,11 +1590,6 @@ export default function SessionPage() {
       if (options?.displayText) payload.displayText = options.displayText;
       payload.executionMode = effectiveExecutionMode;
 
-      // Work an extension needs done on a new session before its first
-      // prompt (session.settings); a hook that throws stops the send.
-      for (const run of sessionStartWork) {
-        await run(newSessionId);
-      }
       await client.post(`/api/session/${newSessionId}/prompt_async`, payload);
 
       addSession(response.data);
@@ -1603,6 +1636,7 @@ export default function SessionPage() {
       throw err;
     }
   }, [
+    createInitializedSession,
     selectSession,
     addSession,
     fetchProjects,
@@ -1832,6 +1866,11 @@ export default function SessionPage() {
                 <Activity className="h-3.5 w-3.5" /><span>{t('common:trajectory.title')}</span>
               </button>
             </div>
+            <button type="button" disabled={selectedSession?.canWrite === false || resolvingSelectedSession}
+              onClick={() => void handleOpenBtw().catch(error => toast.error(t('chat.control.failed'), error.message))}
+              className="flex h-8 items-center whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-ui-secondary hover:bg-ui-hover hover:text-ui-text disabled:opacity-40">
+              {t('chat.control.openBtw')}
+            </button>
             <button
               type="button"
               disabled={!activeChatSessionId}
@@ -1855,6 +1894,11 @@ export default function SessionPage() {
           </div>
         </header>
 
+        {btw && btw.main === activeChatSessionId && (
+          <DelegateDetailSheet open={btw.open} onClose={() => setBtw(current => current ? { ...current, open: false } : null)}
+            sessionId={btw.side} agentName="BTW" description={t('chat.control.btwFollowing')} status="" sideQuestion />
+        )}
+
         {showingTrajectory && activeChatSessionId && <SessionTrajectory key={activeChatSessionId} sessionId={activeChatSessionId} />}
         <div hidden={showingTrajectory} className={`relative min-h-0 flex-1 overflow-hidden ${showingTrajectory ? 'hidden' : 'flex'}`}>
         {/* Keep chat mounted so drafts and streaming survive view switches. */}
@@ -1873,6 +1917,7 @@ export default function SessionPage() {
           <SessionChat
             key={activeChatSessionId ?? 'empty-session'}
             sessionId={activeChatSessionId}
+            onOpenBtw={handleOpenBtw}
             live={Boolean(activeChatSessionId)}
           hideInput={selectedSession?.canWrite === false}
           display={{

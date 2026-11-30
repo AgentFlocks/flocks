@@ -1,3 +1,4 @@
+import DelegateDetailSheet from './DelegateDetailSheet';
 import React from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -8394,5 +8395,95 @@ describe('ChatMessageBubble without its sender frame', () => {
 
     rerender(React.createElement(ChatMessageBubble, { message, collapseIntermediateSteps: true }));
     expect(screen.getByText('Rex')).toBeInTheDocument();
+  });
+});
+
+describe('session control commands', () => {
+  it.each(['insert', 'steer', 'btw', 'fork'])('routes /%s before the streaming prompt queue', async (command) => {
+    const openBtw = vi.fn().mockResolvedValue(undefined);
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1', live: true, initialMessage: 'start', onOpenBtw: openBtw,
+    }));
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/prompt_async', expect.anything(),
+    ));
+    clientPostMock.mockClear();
+    const args = command === 'fork' ? '' : 'question';
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: `/${command} ${args}` } });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    if (command === 'btw') await waitFor(() => expect(openBtw).toHaveBeenCalledWith(args));
+    else await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command', { command, arguments: args }, { timeout: 0 },
+    ));
+    expect(sessionApiEnqueuePromptMock).not.toHaveBeenCalled();
+  });
+
+  it('offers a fork action only for a completed reply', () => {
+    const onFork = vi.fn();
+    const message = makeMessage({ id: 'reply', finish: 'stop', parts: [{ id: 'text', type: 'text', text: 'answer' }] });
+    const view = render(React.createElement(ChatMessageBubble, {
+      message, compact: false, showActions: true, onFork,
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'chat.control.forkReply' }));
+    expect(onFork).toHaveBeenCalledWith('reply');
+    view.rerender(React.createElement(ChatMessageBubble, {
+      message: { ...message, finish: undefined }, compact: false, showActions: true, isActive: true, onFork,
+    }));
+    expect(screen.queryByRole('button', { name: 'chat.control.forkReply' })).toBeNull();
+  });
+
+  it('continues BTW using the session agent, not its display title', async () => {
+    render(React.createElement(DelegateDetailSheet, { sessionId: 'side-1', open: true, onClose: vi.fn(), agentName: 'BTW', description: 'Side question', status: '', sideQuestion: true }));
+    const dialog = await screen.findByRole('dialog', { name: 'BTW' });
+    const sideBox = within(dialog).getByRole('textbox');
+    fireEvent.change(sideBox, { target: { value: 'What changed?' } });
+    fireEvent.keyDown(sideBox, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/side-1/prompt_async', expect.objectContaining({ parts: [{ type: 'text', text: 'What changed?' }] }),
+    ));
+    const sent = clientPostMock.mock.calls.find(([url]) => url === '/api/session/side-1/prompt_async')?.[1];
+    expect(sent?.agent).toBeUndefined();
+  });
+});
+
+describe('BTW command delegation', () => {
+  it.each([null, 'sess-1'])('uses the same opener for session %s', async (sessionId) => {
+    const open = vi.fn().mockResolvedValue(undefined);
+    render(React.createElement(SessionChat, { sessionId, onOpenBtw: open }));
+    expect(open).not.toHaveBeenCalled();
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: '/btw question' } });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(open).toHaveBeenCalledWith('question'));
+    expect(clientPostMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('insert message execution display', () => {
+  it.each([undefined, 'tool-calls'])('keeps the running assistant active before inserted input (finish=%s)', async (finish) => {
+    const messages = [
+      makeMessage({ id: 'first-user', role: 'user' }),
+      makeMessage({ id: 'running', finish, parts: [{ id: 'sleep', type: 'tool', tool: 'sleep', state: { status: 'running', input: { timeout_s: 40 } } }] }),
+      makeMessage({ id: 'inserted', role: 'user', parts: [{ id: 'insert-text', type: 'text', text: 'print hello' }] }),
+    ];
+    useSessionMessagesMock.mockReturnValue({ ...useSessionMessagesMock(), messages });
+    const items = buildChatTimelineItems({ messages: mergeConsecutiveAssistantMessages(messages), skipIndices: new Set(), isStreaming: true });
+    expect(items.find(item => item.message.id === 'running')?.isActive).toBe(true);
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', initialMessage: 'start', live: true }));
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalled());
+    expect(screen.getByText('print hello')).toBeInTheDocument();
+    expect(screen.queryByTestId('chat-pending-reply')).toBeNull();
+  });
+});
+
+describe('insert pending acknowledgement', () => {
+  it('keeps the waiting label until persisted read acknowledgement arrives', () => {
+    const message = makeMessage({ role: 'user', parts: [{ id: 'insert', type: 'text', text: 'print hello', metadata: { insertPending: true } }] });
+    const view = render(React.createElement(ChatMessageBubble, { message, compact: false }));
+    expect(screen.getByRole('status')).toHaveTextContent('chat.control.insertPending');
+    view.rerender(React.createElement(ChatMessageBubble, { message: { ...message, parts: [{ ...message.parts[0], metadata: { insertPending: false, insertReadAt: 123 } }] }, compact: false }));
+    expect(screen.queryByText('chat.control.insertPending')).toBeNull();
+    expect(screen.getByText('print hello')).toBeInTheDocument();
   });
 });
