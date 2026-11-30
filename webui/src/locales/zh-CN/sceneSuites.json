@@ -195,12 +195,11 @@
   },
   "versions": {
     "localVersion": "本地版本",
-    "installedVersion": "安装版本",
     "source": "来源",
     "installPath": "安装路径",
-    "notInstalled": "未安装",
     "notRecorded": "未记录",
     "current": "当前版本",
+    "installable": "可安装版本",
     "updatableTo": "可更新至 {{version}}",
     "newVersion": "有新版本",
     "upToDate": "已是最新版本",
@@ -229,7 +228,6 @@
       "failed": "失败",
       "cancelled": "已取消"
     },
-    "noLocalResource": "当前本地目录未包含可用场景资源",
     "prepareSecretPlaceholder": "输入凭据（只保存到凭据库，更新成功后生效）"
   },
   "workbench": {

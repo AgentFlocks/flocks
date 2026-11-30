@@ -26,10 +26,12 @@ function RecordIcon({ status }: { status: SceneOperationRecord['status'] }) {
 }
 
 /**
- * 版本: the local and installed versions, what each version changed (the
- * newest available one open), the update records of this workspace (the
- * last three, older ones on request), and what a newer version needs filled
- * in before it can be installed.
+ * 版本: where the scene comes from and where it is installed, one card for
+ * its version (the installed one and whether a newer one is here, or the one
+ * an install would bring), what each version changed (the newest available
+ * one open), the update records of this workspace (the last three, older
+ * ones on request), and what a newer version needs filled in before it can
+ * be installed.
  */
 export default function SceneVersions({ suite, detail, check, onSavePrepared }: {
   suite: HubSceneSuite;
@@ -44,7 +46,14 @@ export default function SceneVersions({ suite, detail, check, onSavePrepared }: 
   const [preparedSecrets, setPreparedSecrets] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [prepareError, setPrepareError] = useState<string | null>(null);
+  const installed = isInstalled(suite);
   const updatable = isUpdatable(suite);
+  const installedVersion = detail.installedVersion ?? suite.installedVersion;
+  const localVersion = detail.localVersion ?? suite.version;
+  // The card is the one place the versions show: besides an update target, the
+  // catalog's version whenever it is not the installed one (an install left
+  // incomplete, a version never recorded), and then not called up to date.
+  const otherLocalVersion = installed && !updatable && localVersion && localVersion !== installedVersion ? localVersion : null;
   const records = showAll ? detail.updateRecords : detail.updateRecords.slice(0, 3);
   const openVersion = detail.versions.find((entry) => entry.status === 'available')?.version
     ?? detail.versions[0]?.version;
@@ -66,10 +75,6 @@ export default function SceneVersions({ suite, detail, check, onSavePrepared }: 
   return (
     <div className="space-y-5">
       <dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-2 rounded-lg border border-gray-200 bg-gray-50 px-4 py-3 text-sm">
-        <dt className="text-gray-500">{t('versions.localVersion')}</dt>
-        <dd className="text-gray-900">{detail.localVersion ? `v${detail.localVersion}` : t('versions.noLocalResource')}</dd>
-        <dt className="text-gray-500">{t('versions.installedVersion')}</dt>
-        <dd className="text-gray-900">{isInstalled(suite) ? (detail.installedVersion ? `v${detail.installedVersion}` : t('versions.notRecorded')) : t('versions.notInstalled')}</dd>
         <dt className="text-gray-500">{t('versions.source')}</dt>
         <dd className="text-gray-900">{detail.sourceLabel}</dd>
         {detail.installPath && (
@@ -80,17 +85,27 @@ export default function SceneVersions({ suite, detail, check, onSavePrepared }: 
         )}
       </dl>
 
-      {isInstalled(suite) && (
-        <div className="flex items-center justify-between rounded-lg border border-gray-200 px-4 py-3">
-          <p className="text-sm">
-            <span className="font-semibold text-gray-900">{t('versions.current')} v{detail.installedVersion ?? suite.installedVersion}</span>
-            {updatable && <span className="ml-2 text-xs text-gray-500">{t('versions.updatableTo', { version: `v${suite.version}` })}</span>}
-          </p>
-          <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${updatable ? 'bg-amber-50 text-amber-700' : 'bg-green-50 text-green-700'}`}>
-            {updatable ? t('versions.newVersion') : t('versions.upToDate')}
-          </span>
-        </div>
-      )}
+      <div className="flex items-center justify-between rounded-lg border border-gray-200 px-4 py-3">
+        {installed ? (
+          <>
+            <p className="text-sm">
+              <span className="font-semibold text-gray-900">
+                {t('versions.current')} {installedVersion ? `v${installedVersion}` : t('versions.notRecorded')}
+              </span>
+              {updatable && <span className="ml-2 text-xs text-gray-500">{t('versions.updatableTo', { version: `v${suite.version}` })}</span>}
+              {otherLocalVersion && <span className="ml-2 text-xs text-gray-500">{t('versions.localVersion')} v{otherLocalVersion}</span>}
+            </p>
+            {!otherLocalVersion && (
+              <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${updatable ? 'bg-amber-50 text-amber-700' : 'bg-green-50 text-green-700'}`}>
+                {updatable ? t('versions.newVersion') : t('versions.upToDate')}
+              </span>
+            )}
+          </>
+        ) : (
+          // The header's badge already says it is not installed.
+          <p className="text-sm font-semibold text-gray-900">{t('versions.installable')} v{localVersion}</p>
+        )}
+      </div>
 
       {updatable && check && !check.ok && (
         <section className="space-y-3 rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-3 text-sm">
