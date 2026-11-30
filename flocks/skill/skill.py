@@ -7,10 +7,12 @@ access to skill information. Mirrors original Flocks Skill namespace.
 
 import json
 import asyncio
+import errno
 import os
 import glob
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -607,11 +609,16 @@ class Skill:
             if strict:
                 # glob passes over what it cannot read: walk first, so an unreadable folder raises --
                 # into linked folders too, as the recursive glob below goes into them (once each).
+                # Only the folder the pattern can match in: the rest of *directory* (a workspace,
+                # logs, a database) holds nothing the glob below reads and can be very large.
                 def _raise(error: OSError) -> None:
                     raise error
 
+                root = cls._pattern_root(directory, pattern)
                 walked: set[str] = set()
-                for dirpath, dirnames, _filenames in os.walk(directory, onerror=_raise, followlinks=True):
+                for dirpath, dirnames, _filenames in (
+                    os.walk(root, onerror=_raise, followlinks=True) if root is not None else ()
+                ):
                     real = os.path.realpath(dirpath)
                     if real in walked:
                         dirnames[:] = []
@@ -658,6 +665,29 @@ class Skill:
             })
             if strict:
                 raise
+
+    @staticmethod
+    def _pattern_root(directory: str, pattern: str) -> Optional[str]:
+        """The folder under *directory* that *pattern* can match in: its folders named before the
+        first wildcard (``skills`` of ``skills/**/SKILL.md``).  None when there is no such folder
+        (nothing matches then); one that may not be looked at raises."""
+        fixed: List[str] = []
+        for part in pattern.split("/")[:-1]:
+            if any(char in part for char in "*?["):
+                break
+            fixed.append(part)
+        root = os.path.join(directory, *fixed)
+        try:
+            mode = os.stat(root).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None  # not there
+        except OSError as error:
+            # A link that leads nowhere (to itself, round in a ring): ELOOP, and on Windows
+            # ERROR_CANT_RESOLVE_FILENAME (1921), which arrives as EINVAL.
+            if error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921:
+                return None
+            raise  # what is below cannot be told (no permission, a failing disk): not "no skills"
+        return root if stat.S_ISDIR(mode) else None
 
     @classmethod
     def definitions(cls) -> List[SkillInfo]:
