@@ -164,11 +164,14 @@ export function IconAction({ label, disabled, onClick, children }: {
 }
 
 /**
- * Opens the scene in a browser tab of its own (utils/standaloneScene). A link, so the browser's own
- * ways to open one work as well; a click on it is not one on the card or row around it.
+ * Opens the scene in a browser tab of its own (utils/standaloneScene): the main button of a scene
+ * that opens, in the place of the other main buttons (安装, 配置), saying what it does. A link, so
+ * the browser's own ways to open one work as well; a click on it is not one on the card or row
+ * around it.
  */
 export function OpenInTabAction({ href, name }: { href: string; name: string }) {
   const { t } = useTranslation('sceneSuites');
+  // Names the scene for a screen reader, and starts with the words on the button.
   const label = t('actions.openStandalone', { name });
   return (
     <Link
@@ -177,13 +180,15 @@ export function OpenInTabAction({ href, name }: { href: string; name: string }) 
       rel="noopener noreferrer"
       aria-label={label}
       title={label}
-      // Dragged, the card moves to a group, as from its other icons.
+      // Dragged, the card moves to a group, as from its other actions.
       draggable={false}
       data-scene-standalone
       onClick={(event) => event.stopPropagation()}
-      className="inline-flex rounded-md p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-700"
+      // Inverted in the dark theme (as LicenceUi's main button): a dark fill there would be the card's own.
+      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-1 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
     >
-      <ExternalLink className="h-4 w-4" aria-hidden="true" />
+      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+      {t('actions.openInNewTab')}
     </Link>
   );
 }
@@ -277,9 +282,10 @@ export default function SceneCard({ suite, running, busy, zh, handlers, openInTa
         <ExtensionSlot name="sceneSuites.notice" context={{ suite, awaitingLaunch: soon }} />
       </div>
       {!soon && (
-        <div className="flex items-center justify-between gap-2 border-t border-gray-100 px-4 py-2.5">
+        // Wraps on a narrow card (a phone, English words): the buttons keep their words and stay on the card.
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 px-4 py-2.5">
           <SceneSwitch suite={suite} running={running} busy={busy} onToggle={handlers.onToggle} />
-          <div className="flex items-center gap-1">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
             {icons.uninstall && (
               <IconAction
                 label={t('actions.uninstall')}

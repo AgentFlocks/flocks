@@ -667,6 +667,9 @@ describe('SceneSuitesPage', () => {
       expect(link).toHaveAttribute('draggable', 'false');
       // Last in the card's footer, after its other actions.
       expect(link.parentElement?.lastElementChild).toBe(link);
+      // A filled button that says what it does, inverted in the dark theme (a dark fill would be the card's own there).
+      expect(link).toHaveTextContent('actions.openInNewTab');
+      expect(link).toHaveClass('bg-zinc-950', 'text-white', 'dark:bg-zinc-100', 'dark:text-zinc-950');
     });
 
     it('opens the tab without opening the card under it', async () => {
@@ -692,6 +695,7 @@ describe('SceneSuitesPage', () => {
         const link = within(table).getByRole('link', { name: 'actions.openStandalone' });
         expect(opensInTab()).toEqual([link]);
         expect(link.closest('tr')).toHaveAttribute('data-suite-id', 'opens');
+        expect(link).toHaveTextContent('actions.openInNewTab');
         expect(link).toHaveAttribute('href', '/contracts/webui/workspaces/opens_ui?standalone=1');
         expect(clickLeftToBrowser(link)).toBe(true);
         expect(screen.getByTestId('location').textContent).toBe('/scenes/suites');
