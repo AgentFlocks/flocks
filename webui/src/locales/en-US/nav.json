@@ -160,6 +160,7 @@
   "switchWorkspace": "Switch workspace",
   "sceneManagement": "Scene management",
   "pinnedScene": "Pinned to the top bar",
+  "openSceneStandalone": "Open {{name}} on its own in a new tab",
   "pinScenes": "Pin scenes",
   "pinScenesHint": "Choose the scenes shown in the top bar",
   "pinScenesTitle": "Scenes in the top bar",

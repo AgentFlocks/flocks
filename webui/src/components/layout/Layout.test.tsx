@@ -23,7 +23,10 @@ const {
   getActiveNotifications: vi.fn(),
   ackNotification: vi.fn(),
   getNotificationAckStatus: vi.fn(),
-  productNameContextValue: { productName: 'Flocks', configuredDisplayName: null as string | null, logoUrl: '/favicon.svg' as string | null },
+  productNameContextValue: {
+    productName: 'Flocks', configuredDisplayName: null as string | null, logoUrl: '/favicon.svg' as string | null,
+    setPageTitle: vi.fn(),
+  },
   useAuth: vi.fn(),
   useWebUIContractPages: vi.fn(),
   useSceneSuiteUpdates: vi.fn(() => ({ hasUnseenSuites: false })),
@@ -156,6 +159,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   updateModalProps.length = 0;
   localStorage.clear();
+  sessionStorage.clear();
   openTabsHook.real = false;
   Object.assign(productNameContextValue, { productName: 'Flocks', configuredDisplayName: null, logoUrl: '/favicon.svg' });
   useAuth.mockReturnValue({ user: { id: 'u1', username: 'admin', role: 'admin' }, logout: vi.fn() });
@@ -330,7 +334,8 @@ describe('Layout chrome', () => {
       configured: true, configState: 'validated', canMaintain: true, category, hasWebui: false, origin: 'custom',
       composition: [], locked: false, ...over,
     });
-    const entries = () => Array.from(screen.getByRole('navigation', { name: 'moduleNavigation' }).querySelectorAll('a, button'))
+    // The entries by name; the button that opens a scene in a browser tab of its own has a test of its own.
+    const entries = () => Array.from(screen.getByRole('navigation', { name: 'moduleNavigation' }).querySelectorAll('a:not([data-scene-standalone]), button'))
       .map((element) => element.textContent);
 
     it('lists the manager first, then each category with the number of scenes it lists', async () => {
@@ -531,6 +536,75 @@ describe('Layout chrome', () => {
       expect(within(sidebar).queryByRole('link', { name: 'sceneManagement' })).not.toBeInTheDocument();
     });
 
+    it('offers to open a scene that has a workspace in a browser tab of its own, pinned or not', async () => {
+      const workspaces = [
+        sceneWorkspace('board_ui', '看板工作区'), sceneWorkspace('soc_ui', 'SOC 工作区'), sceneWorkspace('dev_ui', '开发中的场景'),
+        sceneWorkspace('b_ui', '乙的工作区'),
+      ];
+      useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces });
+      useSceneSuiteUpdates.mockReturnValue({
+        hasUnseenSuites: false,
+        suites: [
+          scene('board', '看板场景', '安全运营', { hasWebui: true, workspaceId: 'board_ui' }),
+          scene('soc', '告警运营', '安全运营', { hasWebui: true, workspaceId: 'soc_ui', pinOrder: 0 }),
+          // Nothing to show in a tab of its own: no workspace, or still to configure.
+          scene('a', '甲', '安全运营'),
+          scene('b', '乙', '安全运营', { hasWebui: true, workspaceId: 'b_ui', configured: false, configState: 'unconfigured' }),
+        ],
+      });
+      await act(async () => { renderAt('/scenes/suites'); });
+      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
+      const opens = Array.from(sidebar.querySelectorAll('a[data-scene-standalone]'));
+      expect(opens.map((link) => [link.getAttribute('aria-label'), link.getAttribute('href')])).toEqual([
+        ['openSceneStandalone:看板场景', '/contracts/webui/workspaces/board_ui?standalone=1'],
+        ['openSceneStandalone:告警运营', '/contracts/webui/workspaces/soc_ui?standalone=1'],
+        // A project's own scene workspace, which no suite ships.
+        ['openSceneStandalone:开发中的场景', '/contracts/webui/workspaces/dev_ui?standalone=1'],
+      ]);
+      for (const link of opens) {
+        expect(link).toHaveAttribute('target', '_blank');
+        expect(link.getAttribute('rel')).toContain('noopener');
+        expect(link).toHaveAttribute('title', link.getAttribute('aria-label'));
+      }
+      // The scenes with nothing to show keep their own entry, and get no button.
+      expect(within(sidebar).getByRole('button', { name: '甲' })).toBeInTheDocument();
+      expect(within(sidebar).getByRole('link', { name: '乙 socNeedsConfig' })).toHaveAttribute('href', '/scenes/suites?scene=b&tab=workbench&detail=overview');
+      expect(within(sidebar).queryByRole('link', { name: /^openSceneStandalone:[甲乙]/ })).not.toBeInTheDocument();
+      // Next to the scene's own entry, which still opens the scene here; never inside it.
+      const entry = within(sidebar).getByRole('link', { name: '看板场景' });
+      expect(entry).toHaveAttribute('href', '/contracts/webui/workspaces/board_ui');
+      expect(entry).not.toHaveAttribute('target');
+      expect(entry.nextElementSibling).toBe(opens[0]);
+      expect(within(sidebar).getByRole('link', { name: '告警运营 pinnedScene' }).nextElementSibling).toBe(opens[1]);
+      // Out of sight until its entry is pointed at or focused: at rest the menu is drawn as it always was.
+      for (const link of opens) expect(link).toHaveClass('opacity-0', 'pointer-events-none', 'group-hover/scene:opacity-100', 'group-focus-within/scene:opacity-100');
+      expect(entry).not.toHaveClass('pr-9');
+      // Folded, an entry is its icon alone.
+      fireEvent.click(screen.getByRole('button', { name: 'collapseNav' }));
+      expect(sidebar.querySelector('[data-scene-standalone]')).toBeNull();
+    });
+
+    it('always shows that button on the scene that is open in the menu', async () => {
+      const workspaces = [sceneWorkspace('board_ui', '看板工作区'), sceneWorkspace('other_ui', '另一个工作区')];
+      useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces });
+      useSceneSuiteUpdates.mockReturnValue({
+        hasUnseenSuites: false,
+        suites: [
+          scene('board', '看板场景', '安全运营', { hasWebui: true, workspaceId: 'board_ui' }),
+          scene('other', '另一个场景', '安全运营', { hasWebui: true, workspaceId: 'other_ui' }),
+        ],
+      });
+      await act(async () => { renderAt('/contracts/webui/workspaces/board_ui/board_ui-overview'); });
+      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
+      // Its pages are listed under it: the button stays, and the entry keeps the room for it.
+      expect(within(sidebar).getByRole('link', { name: '看板工作区 概览' })).toBeInTheDocument();
+      const open = within(sidebar).getByRole('link', { name: 'openSceneStandalone:看板场景' });
+      expect(open).not.toHaveClass('opacity-0');
+      expect(open).not.toHaveClass('pointer-events-none');
+      expect(within(sidebar).getByRole('link', { name: '看板场景' })).toHaveClass('pr-9');
+      expect(within(sidebar).getByRole('link', { name: 'openSceneStandalone:另一个场景' })).toHaveClass('opacity-0', 'pointer-events-none');
+    });
+
     it('keeps the other folding headers of the sidebar as they were, without a number', async () => {
       useWebUIContractPages.mockReturnValue({
         pages: [], loading: false, error: null, refetch: vi.fn(),
@@ -548,6 +622,123 @@ describe('Layout chrome', () => {
       const header = await within(sidebar).findByRole('button', { name: '运营' });
       expect(header.textContent).toBe('运营');
       expect(header.lastElementChild?.tagName.toLowerCase()).toBe('svg');
+    });
+  });
+
+  describe('a browser tab opened for one scene', () => {
+    const page = (workspaceId: string, id: string, title: string, order: number) => ({
+      id, title, route: `/contracts/webui/${id}`, icon: 'ShieldCheck', order, enabled: true,
+      placement: 'home.after', buildHash: 'r', buildStatus: 'ready', workspaceId,
+    });
+    const suite = (id: string, nameCn: string, workspaceId: string, over: Record<string, any> = {}) => ({
+      id, name: id, nameCn, version: '1.0.0', state: 'installed', installed: true, enabled: true, navPlacement: 'soc',
+      configured: true, configState: 'validated', canMaintain: true, category: '安全运营', hasWebui: true, workspaceId,
+      origin: 'custom', composition: ['WebUI'], locked: false, ...over,
+    });
+    const sidebarEntries = () => Array.from(screen.getByRole('navigation', { name: 'moduleNavigation' }).querySelectorAll('a:not([data-scene-standalone]), button'))
+      .map((element) => element.textContent);
+    const lastPageTitle = () => productNameContextValue.setPageTitle.mock.calls.at(-1)?.[0];
+
+    beforeEach(() => {
+      useWebUIContractPages.mockReturnValue({
+        pages: [], loading: false, error: null, refetch: vi.fn(),
+        workspaces: [
+          sceneWorkspace('board_ui', '看板工作区', { pages: [page('board_ui', 'board-home', '看板', 10), page('board_ui', 'board-list', '清单', 20)] }),
+          sceneWorkspace('soc_ui', 'SOC 工作区'),
+          sceneWorkspace('other_ui', '另一个工作区'),
+        ],
+      });
+      useSceneSuiteUpdates.mockReturnValue({
+        hasUnseenSuites: false,
+        // The scene of this tab is not pinned; another one is.
+        suites: [suite('board', '看板场景', 'board_ui'), suite('soc', '告警运营', 'soc_ui', { pinOrder: 0 }), suite('other', '另一个场景', 'other_ui')],
+      });
+      sessionStorage.setItem('flocks_layout_standalone_scene', 'board_ui');
+    });
+
+    it('shows the scene with its own sidebar and without the module tabs', async () => {
+      await act(async () => { renderAt('/contracts/webui/workspaces/board_ui/board-home'); });
+      // The sidebar a pinned scene has under its tab, though this scene is not pinned.
+      expect(sidebarEntries()).toEqual(['看板', '清单']);
+      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
+      expect(within(sidebar).getByRole('link', { name: '看板' })).toHaveAttribute('aria-current', 'page');
+      const header = document.querySelector('[data-workspace-header]') as HTMLElement;
+      expect(screen.queryByRole('navigation', { name: 'modules' })).not.toBeInTheDocument();
+      expect(header.querySelector('[data-header-module]')).toBeNull();
+      expect(within(header).queryByRole('button', { name: 'pinScenes' })).not.toBeInTheDocument();
+      // The rest of the header stays: the product, and its own controls.
+      expect(within(header).getByRole('link', { name: 'Flocks' })).toHaveAttribute('href', '/');
+      const controls = ['language', 'theme', 'notifications', 'help'];
+      expect(Array.from(header.querySelectorAll('button[aria-label]'))
+        .map((element) => element.getAttribute('aria-label'))
+        .filter((label) => controls.includes(label!))).toEqual(controls);
+      // The account menu too, as under any sidebar.
+      expect(document.querySelector('aside')).toHaveTextContent('admin');
+      // With no tab to name the scene, the browser tab's title does.
+      expect(lastPageTitle()).toBe('看板工作区');
+      // The scene's own links stay in the scene, on its own.
+      fireEvent.click(within(sidebar).getByRole('link', { name: '清单' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/board_ui/board-list'));
+      expect(screen.queryByRole('navigation', { name: 'modules' })).not.toBeInTheDocument();
+      expect(sidebarEntries()).toEqual(['看板', '清单']);
+    });
+
+    it('hides the module tabs from the first frame, before the scenes are read', async () => {
+      useWebUIContractPages.mockReturnValue({ pages: [], workspaces: [], loading: true, error: null, refetch: vi.fn() });
+      useSceneSuiteUpdates.mockReturnValue({ hasUnseenSuites: false, suites: [], loading: true });
+      await act(async () => { renderAt('/contracts/webui/workspaces/board_ui'); });
+      expect(screen.queryByRole('navigation', { name: 'modules' })).not.toBeInTheDocument();
+      expect(sidebarEntries()).toEqual([]);
+    });
+
+    it('brings the module tabs back on a page outside the scene, and hides them again on the way back', async () => {
+      await act(async () => { renderAt('/contracts/webui/workspaces/board_ui/board-home'); });
+      expect(screen.queryByRole('navigation', { name: 'modules' })).not.toBeInTheDocument();
+      // The account menu leads out of the scene: without the tabs there would be no way on from there.
+      fireEvent.click(screen.getByRole('button', { name: /admin/ }));
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'systemConfiguration' }));
+      await waitFor(() => expect(activeProbe().textContent).toMatch(/^\/settings/));
+      const menu = screen.getByRole('navigation', { name: 'modules' });
+      expect(lastPageTitle()).toBeNull();
+      // Another scene opens as in any tab: under scene management when it is not pinned.
+      fireEvent.click(within(menu).getByRole('button', { name: 'sceneManagement' }));
+      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
+      fireEvent.click(await within(sidebar).findByRole('link', { name: '另一个场景' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/other_ui'));
+      expect(within(menu).getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
+      expect(sidebarEntries()).toContain('sceneManagement');
+      // Back in the scene of this tab: on its own again.
+      fireEvent.click(within(sidebar).getByRole('link', { name: '看板场景' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/board_ui'));
+      expect(screen.queryByRole('navigation', { name: 'modules' })).not.toBeInTheDocument();
+      expect(sidebarEntries()).toEqual(['看板', '清单']);
+      expect(lastPageTitle()).toBe('看板工作区');
+    });
+
+    it('keeps the module tabs over a pinned scene that is not the one of this tab', async () => {
+      await act(async () => { renderAt('/contracts/webui/workspaces/soc_ui'); });
+      const menu = screen.getByRole('navigation', { name: 'modules' });
+      expect(within(menu).getByRole('button', { name: 'SOC 工作区' })).toHaveAttribute('aria-current', 'page');
+      expect(lastPageTitle()).toBeNull();
+    });
+
+    it('opens the scene the usual way in a tab that was not opened for it', async () => {
+      sessionStorage.clear();
+      await act(async () => { renderAt('/contracts/webui/workspaces/board_ui/board-home'); });
+      const menu = screen.getByRole('navigation', { name: 'modules' });
+      expect(within(menu).getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
+      expect(sidebarEntries()).toEqual(['sceneManagement', '安全运营 3', '看板场景', '看板', '清单', '告警运营pinnedScene', '另一个场景']);
+      expect(lastPageTitle()).toBeNull();
+    });
+
+    it('does not show a workspace of the workbench on its own', async () => {
+      useWebUIContractPages.mockReturnValue({
+        pages: [], loading: false, error: null, refetch: vi.fn(),
+        workspaces: [sceneWorkspace('board_ui', '看板工作区', { placement: 'aiWorkbench' })],
+      });
+      useSceneSuiteUpdates.mockReturnValue({ hasUnseenSuites: false, suites: [] });
+      await act(async () => { renderAt('/contracts/webui/workspaces/board_ui/board_ui-overview'); });
+      expect(within(screen.getByRole('navigation', { name: 'modules' })).getByRole('button', { name: 'workbench' })).toHaveAttribute('aria-current', 'page');
     });
   });
 

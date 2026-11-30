@@ -157,6 +157,7 @@
   "switchWorkspace": "切换工作区",
   "sceneManagement": "场景管理",
   "pinnedScene": "已置顶到顶部导航",
+  "openSceneStandalone": "在新标签页独立打开「{{name}}」",
   "pinScenes": "置顶场景",
   "pinScenesHint": "选择放在顶部导航的场景",
   "pinScenesTitle": "放在顶部导航的场景",
