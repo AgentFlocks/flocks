@@ -271,12 +271,9 @@ describe('Layout chrome', () => {
     await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
     expect(sceneMgmt).toHaveAttribute('aria-current', 'page');
     expect(within(menu).getByRole('button', { name: 'SOC 工作区' })).not.toHaveAttribute('aria-current');
-    // Scene management has a sidebar of its own: the manager first, then every scene.
-    expect(within(sidebar).getByRole('link', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
-    expect(within(sidebar).getByRole('link', { name: 'SOC 工作区' })).toHaveAttribute('href', '/contracts/webui/workspaces/soc_ui');
-    expect(within(sidebar).queryByRole('link', { name: 'SOC 工作区 概览' })).not.toBeInTheDocument();
-    expect(within(sidebar).queryByRole('link', { name: 'flocksHome' })).not.toBeInTheDocument();
-    expect(within(sidebar).queryByRole('link', { name: 'settingsPreferences' })).not.toBeInTheDocument();
+    // The scene manager's page shows every scene on a card: its sidebar lists none of them, nor
+    // anything of the module it came from.
+    expect(sidebar.querySelectorAll('a, button')).toHaveLength(0);
     expect(screen.queryByTestId('history-panel')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
     await waitFor(() => expect(activeProbe().textContent).toBe('/'));
@@ -285,6 +282,36 @@ describe('Layout chrome', () => {
     expect(sceneMgmt).not.toHaveAttribute('aria-current');
     fireEvent.click(sceneMgmt);
     await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
+  });
+
+  it("folds the sidebar on the scene manager's page, and leaves the fold the user chose to every other page", async () => {
+    useWebUIContractPages.mockReturnValue({ pages: [], workspaces: [sceneWorkspace('soc_ui', 'SOC 工作区')], loading: false, error: null, refetch: vi.fn() });
+    renderAt('/');
+    const layout = document.querySelector('aside')!.parentElement!;
+    expect(layout.style.getPropertyValue('--sidebar-width')).toBe('192px');
+    fireEvent.click(screen.getByRole('button', { name: 'sceneManagement' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
+    // Folded, with nothing in it to unfold: the account menu at its foot stays.
+    expect(layout.style.getPropertyValue('--sidebar-width')).toBe('64px');
+    expect(screen.getByRole('navigation', { name: 'moduleNavigation' }).querySelectorAll('a, button')).toHaveLength(0);
+    expect(screen.queryByRole('button', { name: /^(collapseNav|expandNav)$/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('separator', { name: 'resizeNav' })).not.toBeInTheDocument();
+    expect(within(document.querySelector('aside')!).getByRole('button', { name: /admin/ })).toBeInTheDocument();
+    // Not the user's fold: any other page has the sidebar as it was left, open...
+    expect(localStorage.getItem('flocks_layout_sidebar_collapsed')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'SOC 工作区' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/soc_ui'));
+    expect(layout.style.getPropertyValue('--sidebar-width')).toBe('192px');
+    expect(screen.getByRole('separator', { name: 'resizeNav' })).toBeInTheDocument();
+    // ...or folded, after the scene manager too.
+    fireEvent.click(screen.getByRole('button', { name: 'collapseNav' }));
+    fireEvent.click(screen.getByRole('button', { name: 'sceneManagement' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
+    fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/'));
+    expect(layout.style.getPropertyValue('--sidebar-width')).toBe('64px');
+    expect(screen.getByRole('button', { name: 'expandNav' })).toBeInTheDocument();
+    expect(localStorage.getItem('flocks_layout_sidebar_collapsed')).toBe('true');
   });
 
   it('offers the pin menu right after the tabs, and only when a scene can be pinned', () => {
@@ -302,29 +329,33 @@ describe('Layout chrome', () => {
   });
 
   it('keeps one scene manager pane when a scene still to configure links into it from the scene management menu', async () => {
-    // The menu links a scene still to configure to the scene manager's workbench;
-    // that link must not become a pane of its own, or the manager mounts again (and
-    // drops the conversation on screen) whenever the address moves between the two.
+    // The menu (beside a scene that is not pinned) links a scene still to configure to the scene
+    // manager's workbench; that link must not become a pane of its own, or the manager mounts again
+    // (and drops the conversation on screen) whenever the address moves between the two.
+    const demo = {
+      id: 'demo', name: 'Demo', nameCn: '演示场景', version: '1.0.0', state: 'installed', installed: true,
+      enabled: true, navPlacement: 'soc', configured: false, configState: 'unconfigured', canMaintain: true,
+      category: '安全运营', hasWebui: false, origin: 'custom', composition: [], locked: false,
+    };
+    useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces: [sceneWorkspace('board_ui', '看板工作区')] });
     useSceneSuiteUpdates.mockReturnValue({
       hasUnseenSuites: false,
-      suites: [{
-        id: 'demo', name: 'Demo', nameCn: '演示场景', version: '1.0.0', state: 'installed', installed: true,
-        enabled: true, navPlacement: 'soc', configured: false, configState: 'unconfigured', canMaintain: true,
-        category: '安全运营', hasWebui: false, origin: 'custom', composition: [], locked: false,
-      }],
+      suites: [demo, { ...demo, id: 'board', nameCn: '看板场景', configured: true, configState: 'validated', hasWebui: true, workspaceId: 'board_ui' }],
     });
-    renderAt('/scenes/suites?scene=demo&tab=workbench&detail=overview');
-    const before = activeProbe();
-    expect(before.textContent).toBe('/scenes/suites?scene=demo&tab=workbench&detail=overview');
+    renderAt('/contracts/webui/workspaces/board_ui');
     const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
-    fireEvent.click(within(sidebar).getByRole('link', { name: 'sceneManagement' }));
-    await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
-    expect(activeProbe()).toBe(before);
-    fireEvent.click(within(sidebar).getByRole('link', { name: '演示场景 socNeedsConfig' }));
+    fireEvent.click(await within(sidebar).findByRole('link', { name: '演示场景 socNeedsConfig' }));
     await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites?scene=demo&tab=workbench&detail=overview'));
-    expect(activeProbe()).toBe(before);
+    const manager = activeProbe();
+    fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/'));
+    fireEvent.click(screen.getByRole('button', { name: 'sceneManagement' }));
+    await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
+    expect(activeProbe()).toBe(manager);
   });
 
+  // The scene management menu, beside a scene that is not pinned: the scene manager's own page lists
+  // every scene on its cards, and none in its sidebar.
   describe('the scene management sidebar', () => {
     const scene = (id: string, nameCn: string, category: string, over: Record<string, any> = {}) => ({
       id, name: id, nameCn, version: '1.0.0', state: 'installed', installed: true, enabled: true, navPlacement: 'soc',
@@ -346,13 +377,17 @@ describe('Layout chrome', () => {
           scene('d', '丁', '风险与漏洞'),
           // Nothing to fill in, but its check failed: said so, not 待配置.
           scene('e', '戊', '风险与漏洞', { configured: false, configState: 'failed' }),
+          // The scene on screen, its pages under it.
+          scene('f', '己', '其他', { hasWebui: true, workspaceId: 'f_ui' }),
         ],
       });
-      await act(async () => { renderAt('/scenes/suites'); });
+      useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces: [sceneWorkspace('f_ui', '己的工作区')] });
+      await act(async () => { renderAt('/contracts/webui/workspaces/f_ui'); });
       expect(entries()).toEqual([
         'sceneManagement',
         '安全运营 2', '甲', '乙socNeedsConfig',
         '风险与漏洞 2', '丁', '戊socCheckFailed',
+        '其他 1', '己', '己的工作区 概览',
       ]);
       const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
       const category = within(sidebar).getByRole('button', { name: '安全运营 2' });
@@ -378,9 +413,13 @@ describe('Layout chrome', () => {
     it('lists a scene by its name alone, and by its icon once the sidebar is folded', async () => {
       useSceneSuiteUpdates.mockReturnValue({
         hasUnseenSuites: false,
-        suites: [scene('a', '甲', '安全运营'), scene('b', '乙', '安全运营', { configured: false, configState: 'unconfigured' })],
+        suites: [
+          scene('a', '甲', '安全运营'), scene('b', '乙', '安全运营', { configured: false, configState: 'unconfigured' }),
+          scene('w', '丙', '安全运营', { hasWebui: true, workspaceId: 'w_ui' }),
+        ],
       });
-      await act(async () => { renderAt('/scenes/suites'); });
+      useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces: [sceneWorkspace('w_ui', '丙的工作区')] });
+      await act(async () => { renderAt('/contracts/webui/workspaces/w_ui'); });
       const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
       const icon = (element: HTMLElement) => element.querySelector('svg');
       expect(icon(within(sidebar).getByRole('link', { name: 'sceneManagement' }))).not.toBeNull();
@@ -389,29 +428,31 @@ describe('Layout chrome', () => {
       fireEvent.click(screen.getByRole('button', { name: 'collapseNav' }));
       // Folded, an entry is its icon: one without would be an empty row.
       const folded = Array.from(sidebar.querySelectorAll('a, button')) as HTMLElement[];
-      expect(folded).toHaveLength(3);
+      expect(folded).toHaveLength(5);
       for (const entry of folded) expect(icon(entry)).not.toBeNull();
-      expect(folded.map((entry) => entry.getAttribute('title'))).toEqual(['sceneManagement', '甲', '乙']);
+      expect(folded.map((entry) => entry.getAttribute('title'))).toEqual(['sceneManagement', '甲', '乙', '丙', '丙的工作区 概览']);
     });
 
     it('keeps its place and every entry as it was when the scenes arrive', async () => {
       const tree = () => (
-        <MemoryRouter initialEntries={['/scenes/suites']}>
+        <MemoryRouter initialEntries={['/contracts/webui/workspaces/x_ui']}>
           <Routes><Route path="/*" element={<Layout contentRoutes={routes} />} /></Routes>
         </MemoryRouter>
       );
+      useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces: [sceneWorkspace('x_ui', '乙的工作区')] });
       useSceneSuiteUpdates.mockReturnValue({
         hasUnseenSuites: false,
         suites: [scene('off', '停用的', '安全运营', { enabled: false })],
       });
       let view!: ReturnType<typeof render>;
       await act(async () => { view = render(tree()); });
-      expect(entries()).toEqual(['sceneManagement']);
+      // No suite of the list ships the workspace on screen yet.
+      expect(entries()).toEqual(['sceneManagement', 'socUncategorized 1', '乙的工作区', '乙的工作区 概览']);
       const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
       const before = Array.from(sidebar.querySelectorAll('a, button'));
-      useSceneSuiteUpdates.mockReturnValue({ hasUnseenSuites: false, suites: [scene('a', '甲', '安全运营')] });
+      useSceneSuiteUpdates.mockReturnValue({ hasUnseenSuites: false, suites: [scene('a', '甲', '安全运营'), scene('b', '乙', '安全运营', { hasWebui: true, workspaceId: 'x_ui' })] });
       await act(async () => { view.rerender(tree()); });
-      expect(entries()).toEqual(['sceneManagement', '安全运营 1', '甲']);
+      expect(entries()).toEqual(['sceneManagement', '安全运营 2', '甲', '乙', '乙的工作区 概览']);
       // The same element, not a new one in its place: one that held the keyboard focus still holds it.
       const after = Array.from(sidebar.querySelectorAll('a, button'));
       expect(after[0]).toBe(before[0]);
@@ -475,11 +516,39 @@ describe('Layout chrome', () => {
       });
       useSceneSuiteUpdates.mockReturnValue({ hasUnseenSuites: false, suites: [scene('a', '甲', '安全运营')] });
       renderAt('/scenes/suites');
-      await waitFor(() => expect(entries()).toEqual(['sceneManagement', '安全运营 1', '甲', 'socUncategorized 1', '开发中的场景']));
-      fireEvent.click(within(screen.getByRole('navigation', { name: 'moduleNavigation' })).getByRole('link', { name: '开发中的场景' }));
+      // No card on the scene manager's page shows it: its folded sidebar keeps it, by its icon.
+      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
+      const entry = await within(sidebar).findByRole('link', { name: '开发中的场景' });
+      expect(sidebar.querySelectorAll('a, button')).toHaveLength(1);
+      expect(entry.querySelector('svg')).not.toBeNull();
+      fireEvent.click(entry);
       await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/dev_ui'));
-      await waitFor(() => expect(entries()).toContain('开发中的场景 概览'));
+      await waitFor(() => expect(entries()).toEqual(['sceneManagement', '安全运营 1', '甲', 'socUncategorized 1', '开发中的场景', '开发中的场景 概览']));
       expect(screen.getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
+    });
+
+    it("waits for the scene list before keeping a workspace on the scene manager's folded sidebar", async () => {
+      const tree = () => (
+        <MemoryRouter initialEntries={['/scenes/suites']}>
+          <Routes><Route path="/*" element={<Layout contentRoutes={routes} />} /></Routes>
+        </MemoryRouter>
+      );
+      useWebUIContractPages.mockReturnValue({
+        pages: [], loading: false, error: null, refetch: vi.fn(),
+        workspaces: [sceneWorkspace('board_ui', '看板工作区'), sceneWorkspace('dev_ui', '开发中的场景')],
+      });
+      // The workspaces are read, the scenes not yet: no workspace is known to be one no suite ships.
+      useSceneSuiteUpdates.mockReturnValue({ hasUnseenSuites: false, suites: [], loading: true });
+      let view!: ReturnType<typeof render>;
+      await act(async () => { view = render(tree()); });
+      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
+      expect(sidebar.querySelectorAll('a, button')).toHaveLength(0);
+      useSceneSuiteUpdates.mockReturnValue({
+        hasUnseenSuites: false, loading: false,
+        suites: [scene('board', '看板场景', '安全运营', { hasWebui: true, workspaceId: 'board_ui' })],
+      });
+      await act(async () => { view.rerender(tree()); });
+      expect(Array.from(sidebar.querySelectorAll('a, button')).map((entry) => entry.getAttribute('title'))).toEqual(['开发中的场景']);
     });
 
     it('shows every pinned scene as a tab, a fourth one too', () => {
@@ -516,13 +585,16 @@ describe('Layout chrome', () => {
       });
       useWebUIContractPages.mockReturnValue({
         pages: [], loading: false, error: null, refetch: vi.fn(),
-        workspaces: [sceneWorkspace('board_ui', '看板工作区', { navPlacement: 'soc', pages: [page('board-home', '看板', 10)] })],
+        workspaces: [sceneWorkspace('board_ui', '看板工作区', { navPlacement: 'soc', pages: [page('board-home', '看板', 10)] }), sceneWorkspace('other_ui', '另一个工作区')],
       });
       useSceneSuiteUpdates.mockReturnValue({
         hasUnseenSuites: false,
-        suites: [scene('board', '看板场景', '安全运营', { hasWebui: true, workspaceId: 'board_ui', pinOrder: 0 })],
+        suites: [
+          scene('board', '看板场景', '安全运营', { hasWebui: true, workspaceId: 'board_ui', pinOrder: 0 }),
+          scene('other', '另一个场景', '安全运营', { hasWebui: true, workspaceId: 'other_ui' }),
+        ],
       });
-      renderAt('/scenes/suites');
+      renderAt('/contracts/webui/workspaces/other_ui');
       const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
       const entry = within(sidebar).getByRole('link', { name: '看板场景' });
       // The pin menu of the top navigation tells which scenes are pinned; the menu does not.
@@ -551,7 +623,7 @@ describe('Layout chrome', () => {
           scene('b', '乙', '安全运营', { hasWebui: true, workspaceId: 'b_ui', configured: false, configState: 'unconfigured' }),
         ],
       });
-      await act(async () => { renderAt('/scenes/suites'); });
+      await act(async () => { renderAt('/contracts/webui/workspaces/board_ui'); });
       const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
       const opens = Array.from(sidebar.querySelectorAll('a[data-scene-standalone]'));
       expect(opens.map((link) => [link.getAttribute('aria-label'), link.getAttribute('href')])).toEqual([
@@ -585,6 +657,11 @@ describe('Layout chrome', () => {
       expect(sidebar.querySelector('.lucide-pin')).toBeNull();
       // Folded, an entry is its icon alone.
       fireEvent.click(screen.getByRole('button', { name: 'collapseNav' }));
+      expect(sidebar.querySelector('[data-scene-standalone]')).toBeNull();
+      // On the scene manager's page the buttons are on the scenes' cards: its sidebar has none.
+      fireEvent.click(screen.getByRole('button', { name: 'expandNav' }));
+      fireEvent.click(within(sidebar).getByRole('link', { name: 'sceneManagement' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
       expect(sidebar.querySelector('[data-scene-standalone]')).toBeNull();
     });
 
@@ -696,6 +773,8 @@ describe('Layout chrome', () => {
     });
 
     it('brings the module tabs back on a page outside the scene, and hides them again on the way back', async () => {
+      // Scene management was left on another scene, one that is not pinned.
+      localStorage.setItem('flocks_layout_workspace_paths', JSON.stringify({ 'scene-management': '/contracts/webui/workspaces/other_ui' }));
       await act(async () => { renderAt('/contracts/webui/workspaces/board_ui/board-home'); });
       expect(screen.queryByRole('navigation', { name: 'modules' })).not.toBeInTheDocument();
       // The account menu leads out of the scene: without the tabs there would be no way on from there.
@@ -706,9 +785,8 @@ describe('Layout chrome', () => {
       expect(lastPageTitle()).toBeNull();
       // Another scene opens as in any tab: under scene management when it is not pinned.
       fireEvent.click(within(menu).getByRole('button', { name: 'sceneManagement' }));
-      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
-      fireEvent.click(await within(sidebar).findByRole('link', { name: '另一个场景' }));
       await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/other_ui'));
+      const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
       expect(within(menu).getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
       expect(sidebarEntries()).toContain('sceneManagement');
       // Back in the scene of this tab: on its own again.
@@ -761,8 +839,8 @@ describe('Layout chrome', () => {
     await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
     expect(screen.queryByRole('heading', { name: 'moreScenes' })).not.toBeInTheDocument();
     expect(within(menu).getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
-    const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
-    expect(within(sidebar).getByRole('link', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
+    // Its page folds the sidebar, which lists nothing there.
+    expect(screen.getByRole('navigation', { name: 'moduleNavigation' }).querySelectorAll('a, button')).toHaveLength(0);
   });
 
   it('drops SOC from the header but keeps scene management after all installed scenes are removed', async () => {
@@ -1208,7 +1286,7 @@ describe('Layout chrome', () => {
     expect(localStorage.getItem('flocks_layout_open_tabs') ?? '').not.toContain('private-of-a');
     fireEvent.click(screen.getByRole('button', { name: 'sceneManagement' }));
     await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
-    expect(screen.getByRole('link', { name: 'sceneManagement' })).toHaveAttribute('href', '/scenes/suites');
+    expect(screen.getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
   });
 
   it('keeps the scene management sidebar, not the module it came from, while SOC is disabled', async () => {
@@ -1228,9 +1306,10 @@ describe('Layout chrome', () => {
       </MemoryRouter>,
     );
     const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
-    await waitFor(() => expect(within(sidebar).getByRole('link', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page'));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page'));
     expect(within(sidebar).queryByRole('link', { name: '代码漏洞审计工作区 概览' })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole('link', { name: 'newChat' })).not.toBeInTheDocument();
+    expect(document.querySelector('aside')!.parentElement!.style.getPropertyValue('--sidebar-width')).toBe('64px');
   });
 
   it('hides the history panel outside the Agent workspace', async () => {

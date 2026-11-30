@@ -1,6 +1,6 @@
 import { StrictMode } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { useEffect } from 'react';
@@ -10,8 +10,10 @@ import { __resetSceneSuiteUpdatesForTesting } from '@/hooks/useSceneSuiteUpdates
 import { __resetExtensionSlotCacheForTesting } from '@/components/extensions/ExtensionSlot';
 import type { HubSceneSuite } from '@/api/hub';
 
-const { hubAPI, sceneSuitesAPI, extensionRegistry, toast, confirm, chatMounts } = vi.hoisted(() => ({
+const { hubAPI, sceneSuitesAPI, extensionRegistry, toast, confirm, chatMounts, contractNav } = vi.hoisted(() => ({
   chatMounts: [] as string[],
+  // The scene workspaces the navigation lists (useWebUIContractPages).
+  contractNav: { workspaces: [] as Array<Record<string, unknown>>, refetch: vi.fn() },
   hubAPI: {
     sceneSuites: vi.fn(),
     installStream: vi.fn(),
@@ -53,6 +55,9 @@ const { hubAPI, sceneSuitesAPI, extensionRegistry, toast, confirm, chatMounts } 
 
 vi.mock('@/api/hub', () => ({ hubAPI, HubStreamError: class extends Error {} }));
 vi.mock('@/api/sceneSuites', () => ({ sceneSuitesAPI }));
+vi.mock('@/hooks/useWebUIContractPages', () => ({
+  useWebUIContractPages: () => ({ pages: [], workspaces: contractNav.workspaces, loading: false, error: null, refetch: contractNav.refetch }),
+}));
 vi.mock('@ext/registry', () => ({ __esModule: true, default: extensionRegistry }));
 // Like the real provider: every notice changes the context value the page reads.
 vi.mock('@/components/common/Toast', async () => {
@@ -173,6 +178,7 @@ describe('SceneSuitesPage', () => {
     __resetSceneSuiteUpdatesForTesting();
     extensionRegistry.slots = [];
     __resetExtensionSlotCacheForTesting();
+    contractNav.workspaces = [];
     hubAPI.sceneSuites.mockResolvedValue({ data: ALL });
     hubAPI.previewUpdate.mockResolvedValue({ data: { scope: 'global', token: 't', requiresConfirmation: false, items: [] } });
     hubAPI.installStream.mockResolvedValue(undefined);
@@ -613,6 +619,84 @@ describe('SceneSuitesPage', () => {
       renderPage();
       await screen.findByText('plain-名称');
       expect(screen.queryByText('pinHint')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('opening a scene in a browser tab of its own', () => {
+    const ready = { installed: true, state: 'installed' as const, installedVersion: '1.0.0', enabled: true, configured: true, configState: 'validated' as const };
+    const workspace = (id: string, over: Record<string, unknown> = {}) => ({
+      id, title: id, route: `/contracts/webui/workspaces/${id}`, placement: 'sceneWorkspace', enabled: true, locked: false, pages: [], ...over,
+    });
+    const OPENS = suite('opens', { ...ready, workspaceId: 'opens_ui', packageOrder: 0 });
+    // Nothing that opens in a tab now: switched off, still to configure, no pages of its own, its
+    // workspace closed or not listed, the scene locked by its licence.
+    const OFF = suite('off', { ...ready, enabled: false, workspaceId: 'off_ui', packageOrder: 1 });
+    const UNCONFIGURED = suite('unconfigured', { ...ready, configured: false, configState: 'unconfigured', workspaceId: 'unconfigured_ui', packageOrder: 2 });
+    const NO_WEBUI = suite('no-webui', { ...ready, hasWebui: false, workspaceId: null, composition: ['Skill'], packageOrder: 3 });
+    const CLOSED = suite('closed', { ...ready, workspaceId: 'closed_ui', packageOrder: 4 });
+    const UNLISTED = suite('unlisted', { ...ready, workspaceId: 'unlisted_ui', packageOrder: 5 });
+    const LICENSED = suite('licensed', { ...ready, locked: true, lockReason: 'license', workspaceId: 'licensed_ui', packageOrder: 6 });
+
+    beforeEach(() => {
+      hubAPI.sceneSuites.mockResolvedValue({ data: [OPENS, OFF, UNCONFIGURED, NO_WEBUI, CLOSED, UNLISTED, LICENSED] });
+      contractNav.workspaces = [
+        workspace('opens_ui'),
+        workspace('off_ui', { enabled: false }),
+        workspace('unconfigured_ui', { locked: true, lockReason: 'unconfigured' }),
+        workspace('closed_ui', { locked: true }),
+        workspace('licensed_ui', { locked: true, lockReason: 'license' }),
+      ];
+    });
+
+    const opensInTab = () => Array.from(document.querySelectorAll('a[data-scene-standalone]'));
+
+    // jsdom opens no tab: what counts is that the page leaves the click to the browser (not cancelled).
+    const clickLeftToBrowser = (link: HTMLElement) => fireEvent.click(link);
+
+    it('is offered on the card of a scene that opens, and on no other', async () => {
+      renderPage();
+      await screen.findByText('opens-名称');
+      const link = within(card('opens')).getByRole('link', { name: 'actions.openStandalone' });
+      expect(opensInTab()).toEqual([link]);
+      expect(link).toHaveAttribute('href', '/contracts/webui/workspaces/opens_ui?standalone=1');
+      expect(link).toHaveAttribute('target', '_blank');
+      expect(link.getAttribute('rel')).toContain('noopener');
+      expect(link).toHaveAttribute('title', 'actions.openStandalone');
+      // Dragging it drags the card (to a group), as from the card's other icons.
+      expect(link).toHaveAttribute('draggable', 'false');
+      // Last in the card's footer, after its other actions.
+      expect(link.parentElement?.lastElementChild).toBe(link);
+    });
+
+    it('opens the tab without opening the card under it', async () => {
+      renderPage();
+      await screen.findByText('opens-名称');
+      expect(clickLeftToBrowser(within(card('opens')).getByRole('link', { name: 'actions.openStandalone' }))).toBe(true);
+      expect(screen.getByTestId('location').textContent).toBe('/scenes/suites');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    it('reads the workspaces again on 刷新, with the scenes', async () => {
+      renderPage();
+      await screen.findByText('opens-名称');
+      await userEvent.click(screen.getByRole('button', { name: 'refresh' }));
+      expect(contractNav.refetch).toHaveBeenCalled();
+    });
+
+    it('is offered in the list too, without opening the row', async () => {
+      window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
+      try {
+        renderPage();
+        const table = await screen.findByRole('table');
+        const link = within(table).getByRole('link', { name: 'actions.openStandalone' });
+        expect(opensInTab()).toEqual([link]);
+        expect(link.closest('tr')).toHaveAttribute('data-suite-id', 'opens');
+        expect(link).toHaveAttribute('href', '/contracts/webui/workspaces/opens_ui?standalone=1');
+        expect(clickLeftToBrowser(link)).toBe(true);
+        expect(screen.getByTestId('location').textContent).toBe('/scenes/suites');
+      } finally {
+        window.localStorage.removeItem('flocks:plugin-view:scene-suites');
+      }
     });
   });
 
