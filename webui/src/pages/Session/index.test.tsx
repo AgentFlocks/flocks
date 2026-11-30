@@ -1,3 +1,6 @@
+vi.mock('@/api/trajectory', () => ({
+  getTrajectory: vi.fn().mockResolvedValue({ sessionID: 'session-1', records: [], hasOlder: false, before: null, hasNewer: false, messageCount: 0 }),
+}));
 import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -928,6 +931,24 @@ describe('SessionPage session actions menu', () => {
     expect(agentButton).toHaveAttribute('aria-haspopup', 'menu');
     expect(agentIconContainer).not.toHaveClass('rounded-lg', 'border', 'bg-white');
     expect(agentIconContainer?.className).not.toContain('shadow-');
+  });
+
+  it('switches between full-page trajectory and chat without remounting chat', async () => {
+    renderSessionPage('/sessions?session=session-1');
+    const chat = screen.getByTestId('session-chat');
+    const trajectoryButton = await screen.findByRole('button', { name: 'common:trajectory.title' });
+    const chatButton = screen.getByRole('button', { name: 'common:trajectory.chat' });
+    expect(chatButton.compareDocumentPosition(trajectoryButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(trajectoryButton);
+    expect(await screen.findByRole('region', { name: 'trajectory.title' })).toBeVisible();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(chat).not.toBeVisible();
+    expect(trajectoryButton).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(chatButton);
+    expect(screen.queryByRole('region', { name: 'trajectory.title' })).not.toBeInTheDocument();
+    expect(screen.getByTestId('session-chat')).toBe(chat);
+    expect(chat).toBeVisible();
+    expect(chatButton).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('opens the Session Context panel from the header', async () => {

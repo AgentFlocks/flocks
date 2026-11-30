@@ -161,3 +161,57 @@ async def test_open_running_tool_retains_its_interval_after_storage_reload():
     assert reloaded.state.time == {"start": 1000}
     legacy = Message.deserialize_part({**tool.model_dump(mode="json"), "state": {"status": "running", "input": {}}})
     assert legacy.state.time == {"start": 0, "end": 0}
+
+
+async def test_request_input_survives_close_and_reload_without_duplicate_on_resume(recording):
+    activity, clock, store, _ = recording
+    snapshot = {"version": 1, "payload": {"messages": [{"role": "user", "content": "original"}]}}
+    await activity.start(request_input=snapshot)
+    async with activity.suspend():
+        pass
+    await activity.stop()
+    closed = [c.args[2] for c in store.await_args_list if c.args[2].time.end is not None]
+    assert Message.deserialize_part(closed[0].model_dump(mode="json")).requestInput == snapshot
+    assert closed[1].requestInput is None
+
+
+async def test_first_content_and_generation_boundaries_persist_without_per_token_writes(recording):
+    activity, clock, store, _ = recording
+    await activity.start()
+    clock.now = 2
+    await activity.note_output()
+    writes = store.await_count
+    clock.now = 4
+    await activity.note_output()
+    assert store.await_count == writes
+    clock.now = 5
+    async with activity.suspend():
+        clock.now = 50
+    clock.now = 51
+    await activity.note_output()
+    clock.now = 52
+    await activity.stop()
+    await activity.finish_request()
+    timing = Message.deserialize_part(store.await_args_list[-1].args[2].model_dump()).modelTiming
+    assert timing == {"requestStart": 1000, "firstOutput": 2000, "lastOutput": 51000, "finished": True}
+    assert store.await_args_list[-1].args[2].time.end == 5000
+
+
+async def test_no_output_does_not_fabricate_first_token(recording):
+    activity, _, store, _ = recording
+    await activity.start()
+    await activity.stop()
+    await activity.finish_request()
+    assert store.await_args_list[-1].args[2].modelTiming["firstOutput"] is None
+
+
+async def test_request_snapshot_is_persisted_but_never_broadcast(recording):
+    activity, clock, store, publish = recording
+    snapshot = {"payload": {"messages": [{"content": "x" * 900000}]}}
+    await activity.start(request_input=snapshot)
+    clock.now = 2
+    await activity.note_output()
+    await activity.stop()
+    await activity.finish_request()
+    assert store.await_args_list[-1].args[2].requestInput == snapshot
+    assert all("requestInput" not in call.args[1]["part"] for call in publish.await_args_list)

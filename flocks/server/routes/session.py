@@ -1726,6 +1726,42 @@ async def get_session(sessionID: str, request: Request) -> SessionDetailResponse
     return SessionDetailResponse(**response.model_dump(), webUrl=_session_web_url(session.id))
 
 
+@router.get("/{sessionID}/trajectory/{messageID}/requests/{partID}", summary="Read a recorded model request")
+async def get_trajectory_request(sessionID: str, messageID: str, partID: str, request: Request) -> Dict[str, Any]:
+    from flocks.session.message import Message
+
+    current_user = require_user(request)
+    session = await _get_session_by_id_unfiltered(sessionID)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _require_session_read_access(session, current_user)
+    message = await Message.get_with_parts(sessionID, messageID)
+    if message:
+        for part in message.parts:
+            if part.id == partID and part.type == "step-start" and part.requestInput is not None:
+                return part.requestInput
+    raise HTTPException(status_code=404, detail="Recorded request not found")
+
+
+@router.get("/{sessionID}/trajectory", summary="Inspect the session execution trajectory")
+async def get_session_trajectory(
+    sessionID: str, request: Request,
+    before: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+) -> Dict[str, Any]:
+    from flocks.session.trajectory import read_trajectory
+
+    current_user = require_user(request)
+    session = await _get_session_by_id_unfiltered(sessionID)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _require_session_read_access(session, current_user)
+    try:
+        return await read_trajectory(sessionID, before=before, limit=limit)
+    except LookupError as exc:
+        raise HTTPException(status_code=400, detail="Trajectory cursor not found") from exc
+
+
 @router.get(
     "/{sessionID}/context-usage",
     response_model=ContextUsageSnapshot,

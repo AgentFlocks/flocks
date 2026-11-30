@@ -391,6 +391,14 @@ async def test_call_llm_blocks_provider_when_hook_stage_probe_fails(monkeypatch:
 
 @pytest.mark.asyncio
 async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypatch: pytest.MonkeyPatch):
+    from flocks.session import request_snapshot
+    original_snapshot = request_snapshot.build_request_snapshot
+    snapshots = []
+    def capture_snapshot(**kwargs):
+        captured = original_snapshot(**kwargs)
+        snapshots.append(captured)
+        return captured
+    monkeypatch.setattr(request_snapshot, "build_request_snapshot", capture_snapshot)
     runner = _make_runner("ses_runner_langfuse_redacted")
     runner.session.metadata = {
         "langfuse": {
@@ -477,6 +485,9 @@ async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypa
         assistant_msg=assistant_msg,
     )
 
+    assert len(snapshots) == 1
+    assert "alice@example.com" not in str(snapshots)
+    assert "[[V_EMAIL_1]]" in str(snapshots)
     assert result.action == "stop"
     assert generation_inputs
     assert trace_inputs
@@ -892,6 +903,8 @@ async def test_model_timing_closes_on_every_stream_exit(monkeypatch, outcome):
     class Provider:
         async def chat_stream(self, **_kwargs):
             assert saved[0]["time"]["start"] == 1000  # Before first response.
+            yield SimpleNamespace(delta=None, reasoning=None, tool_calls=None)  # Heartbeat, not output.
+            now[0] = 2.0
             for _ in range(100):
                 yield SimpleNamespace(delta="a", reasoning=None, tool_calls=None)
             now[0] = 11.0
@@ -909,7 +922,8 @@ async def test_model_timing_closes_on_every_stream_exit(monkeypatch, outcome):
     else:
         with pytest.raises(RuntimeError if outcome == "error" else asyncio.CancelledError):
             await call
-    assert len(saved) == 2  # No per-token writes.
+    assert len(saved) == 4  # Start, first content, close, final metrics; never per-token.
+    assert saved[-1]["modelTiming"] == {"requestStart": 1000, "firstOutput": 2000, "lastOutput": 2000, "finished": True}
     assert saved[-1]["time"]["end"] == 11000
     assert saved[-1]["id"] == saved[0]["id"]
 

@@ -280,6 +280,8 @@ class StepStartPart(BaseModel):
     messageID: str = Field(..., description="Message ID")
     type: Literal["step-start"] = "step-start"
     snapshot: Optional[str] = Field(None, description="Snapshot ID")
+    requestInput: Optional[Dict[str, Any]] = Field(None, description="Recorded provider-bound request; absent for legacy activity")
+    modelTiming: Optional[Dict[str, Any]] = Field(None, description="Observed request/first-content/last-content times")
     # Optional model-stream activity. Legacy step markers have no timing.
     time: Optional[PartTime] = None
 

@@ -1,6 +1,8 @@
 import { useContext, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Plus,
+  Activity,
+  MessageSquare,
   ChevronDown,
   ChevronRight,
   Sparkles,
@@ -32,6 +34,7 @@ import LoadingSpinner from '@/components/common/LoadingSpinner';
 import { useToast } from '@/components/common/Toast';
 import SessionChat, { buildInstructionDisplayText, type ComposerPrefill, type PromptDisplayOptions, type SendWelcomePrompt, type SSEChatEvent, type SSEConnectionStatus } from '@/components/common/SessionChat';
 import SessionContextPanel from './SessionContextPanel';
+import SessionTrajectory from '@/components/common/SessionTrajectory';
 import { getInitialSidePanelWidth, getMaxSidePanelWidth, SIDE_PANEL_MIN_WIDTH } from '@/components/common/sidePanelSizing';
 import SuiteInstallProgressPanel, {
   applySuiteInstallProgressEvent,
@@ -545,6 +548,7 @@ export default function SessionPage() {
   const [pendingOptimisticMessage, setPendingOptimisticMessage] = useState<Message | null>(null);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
+  const [trajectorySessionId, setTrajectorySessionId] = useState<string | null>(null);
   const [cacheUsageContainer, setCacheUsageContainer] = useState<HTMLDivElement | null>(null);
   const [contextPanelWidth, setContextPanelWidth] = useState(() => Math.min(340, getInitialSidePanelWidth()));
   const [contextSnapshot, setContextSnapshot] = useState<SessionContextSnapshot | null>(null);
@@ -735,6 +739,8 @@ export default function SessionPage() {
     ?? (selectedSessionFallback?.id === selectedSessionId ? selectedSessionFallback : null);
   const activeSessionError = sessionLoadError?.sessionId === selectedSessionId ? sessionLoadError : null;
   const activeChatSessionId = selectedSession && !activeSessionError ? selectedSessionId : null;
+  const showingTrajectory = Boolean(activeChatSessionId && trajectorySessionId === activeChatSessionId);
+  useEffect(() => { setTrajectorySessionId(null); }, [activeChatSessionId]);
   // A session 立即使用 opened for a scene without a WebUI offers 开始使用场景 until its first message.
   const sceneUse = sceneUseState(location.state, activeChatSessionId);
   const clearSceneUse = useCallback(() => {
@@ -1815,11 +1821,21 @@ export default function SessionPage() {
           )}
           {activeChatSessionId && <SSEStatusIndicator status={sseStatus} t={t} />}
 
-          <div className="ml-auto flex items-center">
+          <div className="ml-auto flex items-center gap-1">
+            <div className="flex items-center gap-1" role="group" aria-label={t('common:trajectory.view')}>
+              <button type="button" aria-pressed={!showingTrajectory} onClick={() => setTrajectorySessionId(null)}
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium ${!showingTrajectory ? 'bg-ui-selected text-ui-text' : 'text-ui-secondary hover:bg-ui-hover'}`}>
+                <MessageSquare className="h-3.5 w-3.5" /><span>{t('common:trajectory.chat')}</span>
+              </button>
+              <button type="button" disabled={!activeChatSessionId} aria-pressed={showingTrajectory} onClick={() => setTrajectorySessionId(activeChatSessionId)}
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium disabled:opacity-40 ${showingTrajectory ? 'bg-ui-selected text-ui-text' : 'text-ui-secondary hover:bg-ui-hover'}`}>
+                <Activity className="h-3.5 w-3.5" /><span>{t('common:trajectory.title')}</span>
+              </button>
+            </div>
             <button
               type="button"
               disabled={!activeChatSessionId}
-              onClick={() => setContextPanelOpen((open) => !open)}
+              onClick={() => { setTrajectorySessionId(null); setContextPanelOpen((open) => !open); }}
               className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 max-md:shrink-0 max-md:whitespace-nowrap ${
                 contextPanelOpen
                   ? 'bg-ui-selected text-ui-text'
@@ -1839,7 +1855,9 @@ export default function SessionPage() {
           </div>
         </header>
 
-        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {showingTrajectory && activeChatSessionId && <SessionTrajectory key={activeChatSessionId} sessionId={activeChatSessionId} />}
+        <div hidden={showingTrajectory} className={`relative min-h-0 flex-1 overflow-hidden ${showingTrajectory ? 'hidden' : 'flex'}`}>
+        {/* Keep chat mounted so drafts and streaming survive view switches. */}
         {/* Chat — powered by unified SessionChat */}
         {activeSessionError ? (
           <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
