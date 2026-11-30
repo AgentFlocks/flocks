@@ -273,7 +273,7 @@ describe('Layout chrome', () => {
     expect(within(menu).getByRole('button', { name: 'SOC 工作区' })).not.toHaveAttribute('aria-current');
     // Scene management has a sidebar of its own: the manager first, then every scene.
     expect(within(sidebar).getByRole('link', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
-    expect(within(sidebar).getByRole('link', { name: 'SOC 工作区 pinnedScene' })).toHaveAttribute('href', '/contracts/webui/workspaces/soc_ui');
+    expect(within(sidebar).getByRole('link', { name: 'SOC 工作区' })).toHaveAttribute('href', '/contracts/webui/workspaces/soc_ui');
     expect(within(sidebar).queryByRole('link', { name: 'SOC 工作区 概览' })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole('link', { name: 'flocksHome' })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole('link', { name: 'settingsPreferences' })).not.toBeInTheDocument();
@@ -509,7 +509,7 @@ describe('Layout chrome', () => {
         .toEqual(['agent', 'agent-workshop', 'scene:shared_ui', 'scene-management']);
     });
 
-    it('marks a pinned scene, which opens under its own tab with its own sidebar', async () => {
+    it('opens a pinned scene under its own tab with its own sidebar, without marking it in the menu', async () => {
       const page = (id: string, title: string, order: number) => ({
         id, title, route: `/contracts/webui/${id}`, icon: 'ShieldCheck', order, enabled: true,
         placement: 'home.after', buildHash: 'r', buildStatus: 'ready', workspaceId: 'board_ui',
@@ -524,7 +524,9 @@ describe('Layout chrome', () => {
       });
       renderAt('/scenes/suites');
       const sidebar = screen.getByRole('navigation', { name: 'moduleNavigation' });
-      const entry = within(sidebar).getByRole('link', { name: '看板场景 pinnedScene' });
+      const entry = within(sidebar).getByRole('link', { name: '看板场景' });
+      // The pin menu of the top navigation tells which scenes are pinned; the menu does not.
+      expect(sidebar.querySelector('.lucide-pin')).toBeNull();
       fireEvent.click(entry);
       await waitFor(() => expect(activeProbe().textContent).toBe('/contracts/webui/workspaces/board_ui'));
       expect(screen.getByRole('button', { name: '看板工作区' })).toHaveAttribute('aria-current', 'page');
@@ -572,16 +574,21 @@ describe('Layout chrome', () => {
       expect(entry).toHaveAttribute('href', '/contracts/webui/workspaces/board_ui');
       expect(entry).not.toHaveAttribute('target');
       expect(entry.nextElementSibling).toBe(opens[0]);
-      expect(within(sidebar).getByRole('link', { name: '告警运营 pinnedScene' }).nextElementSibling).toBe(opens[1]);
-      // Out of sight until its entry is pointed at or focused: at rest the menu is drawn as it always was.
-      for (const link of opens) expect(link).toHaveClass('opacity-0', 'pointer-events-none', 'group-hover/scene:opacity-100', 'group-focus-within/scene:opacity-100');
-      expect(entry).not.toHaveClass('pr-9');
+      const pinnedEntry = within(sidebar).getByRole('link', { name: '告警运营' });
+      expect(pinnedEntry.nextElementSibling).toBe(opens[1]);
+      // Always in sight, pinned or not, with the room for it kept at the end of the entry; no pin mark in its place.
+      for (const link of opens) {
+        expect(link).not.toHaveClass('opacity-0');
+        expect(link).not.toHaveClass('pointer-events-none');
+      }
+      for (const scene of [entry, pinnedEntry]) expect(scene).toHaveClass('pr-9');
+      expect(sidebar.querySelector('.lucide-pin')).toBeNull();
       // Folded, an entry is its icon alone.
       fireEvent.click(screen.getByRole('button', { name: 'collapseNav' }));
       expect(sidebar.querySelector('[data-scene-standalone]')).toBeNull();
     });
 
-    it('always shows that button on the scene that is open in the menu', async () => {
+    it('keeps that button on the scene that is open in the menu, its pages listed under it', async () => {
       const workspaces = [sceneWorkspace('board_ui', '看板工作区'), sceneWorkspace('other_ui', '另一个工作区')];
       useWebUIContractPages.mockReturnValue({ pages: [], loading: false, error: null, refetch: vi.fn(), workspaces });
       useSceneSuiteUpdates.mockReturnValue({
@@ -599,7 +606,7 @@ describe('Layout chrome', () => {
       expect(open).not.toHaveClass('opacity-0');
       expect(open).not.toHaveClass('pointer-events-none');
       expect(within(sidebar).getByRole('link', { name: '看板场景' })).toHaveClass('pr-9');
-      expect(within(sidebar).getByRole('link', { name: 'openSceneStandalone:另一个场景' })).toHaveClass('opacity-0', 'pointer-events-none');
+      expect(within(sidebar).getByRole('link', { name: 'openSceneStandalone:另一个场景' })).not.toHaveClass('opacity-0');
     });
 
     it('keeps the other folding headers of the sidebar as they were, without a number', async () => {
@@ -724,7 +731,7 @@ describe('Layout chrome', () => {
       await act(async () => { renderAt('/contracts/webui/workspaces/board_ui/board-home'); });
       const menu = screen.getByRole('navigation', { name: 'modules' });
       expect(within(menu).getByRole('button', { name: 'sceneManagement' })).toHaveAttribute('aria-current', 'page');
-      expect(sidebarEntries()).toEqual(['sceneManagement', '安全运营 3', '看板场景', '看板', '清单', '告警运营pinnedScene', '另一个场景']);
+      expect(sidebarEntries()).toEqual(['sceneManagement', '安全运营 3', '看板场景', '看板', '清单', '告警运营', '另一个场景']);
       expect(lastPageTitle()).toBeNull();
     });
 
