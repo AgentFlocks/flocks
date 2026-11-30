@@ -46,6 +46,8 @@ Case list (编号 | 场景):
   SM49 卸载并删除: a policy deletes a custom scene it lists deletable, only for a maintainer who may
        see it, once no copy is installed and no other operation runs on it; its refusal is answered
        as it said; with no policy nothing is deletable; a deleted private scene is not named
+  SM51 a group order names each group once: one naming a group twice is refused (a group deleted
+       meanwhile is passed over); a group an earlier version stored twice reads, and is kept, once
 """
 
 from __future__ import annotations
@@ -325,6 +327,38 @@ async def test_groups_are_per_user(scene_root):
         assert moved["members"] == {}
         assert (await admin.delete(f"/hub/scene-groups/{group_id}")).json()["groups"] == []
         assert (await admin.put(f"/hub/scene-groups/members/{SOON}", json={"groupId": None})).status_code == 409
+
+
+async def test_group_order_names_each_group_once(scene_root):
+    """SM51: an order naming a group twice is refused; a group stored twice reads, and is kept, once."""
+    from flocks.hub.scenes import store as scene_store
+    from flocks.storage.storage import Storage
+
+    key = scene_store._key("groups", ADMIN.id)
+    async with _client() as admin:
+        daily = (await admin.post("/hub/scene-groups", json={"name": "日常运营"})).json()["groups"][0]["id"]
+        report = (await admin.post("/hub/scene-groups", json={"name": "风险汇报"})).json()["groups"][1]["id"]
+        stored = await Storage.get(key)
+        refused = await admin.put("/hub/scene-groups/order", json={"ids": [daily, daily, report]})
+        assert refused.status_code == 422, refused.text
+        assert refused.json()["detail"]["code"] == "scene_group_order_invalid"
+        assert await Storage.get(key) == stored  # nothing written, not even a copy read away later
+        assert [group["id"] for group in (await admin.get("/hub/scene-groups")).json()["groups"]] == [daily, report]
+        # A group deleted in another tab meanwhile is passed over, as before.
+        moved = await admin.put("/hub/scene-groups/order", json={"ids": [report, "g_gone", daily]})
+        assert moved.status_code == 200, moved.text
+        assert [group["id"] for group in moved.json()["groups"]] == [report, daily]
+
+        # What the order route stored before it checked this: one group twice.
+        await Storage.set(key, {
+            "groups": [{"id": daily, "name": "日常运营"}, {"id": report, "name": "风险汇报"}, {"id": daily, "name": "日常运营"}],
+            "members": {},
+        })
+        assert [group["id"] for group in (await admin.get("/hub/scene-groups")).json()["groups"]] == [daily, report]
+        renamed = (await admin.patch(f"/hub/scene-groups/{daily}", json={"name": "每日运营"})).json()["groups"]
+        assert [(group["id"], group["name"]) for group in renamed] == [(daily, "每日运营"), (report, "风险汇报")]
+        # The next change stores the group once.
+        assert [group["id"] for group in (await Storage.get(key))["groups"]] == [daily, report]
 
 
 async def test_switch_needs_maintainer_and_is_recorded(scene_root, secrets):
