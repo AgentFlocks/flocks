@@ -10,7 +10,7 @@ const {
   getActiveNotifications, ackNotification, getNotificationAckStatus,
   productNameContextValue,
   useAuth, useWebUIContractPages, useSceneSuiteUpdates, useTaskDashboard,
-  confirmMock, tokenPolicy, changeLanguage, updateModalProps, notificationModal,
+  confirmMock, changeLanguage, updateModalProps, notificationModal,
 } = vi.hoisted(() => ({
   changeLanguage: vi.fn(),
   checkUpdate: vi.fn(),
@@ -32,7 +32,6 @@ const {
   useSceneSuiteUpdates: vi.fn(() => ({ hasUnseenSuites: false })),
   useTaskDashboard: vi.fn(() => ({ counts: { running: 1, queued: 2 } })),
   confirmMock: vi.fn(() => Promise.resolve(true)),
-  tokenPolicy: { ready: true, notice: null, close: vi.fn(), onPresented: vi.fn() },
   updateModalProps: [] as Record<string, unknown>[],
   notificationModal: vi.fn(),
 }));
@@ -54,7 +53,6 @@ vi.mock('@/components/common/Toast', () => ({ useToast: () => ({ success: vi.fn(
 vi.mock('@/hooks/useSceneSuiteUpdates', () => ({ useSceneSuiteUpdates }));
 vi.mock('@/hooks/useWebUIContractPages', () => ({ useWebUIContractPages }));
 vi.mock('@/hooks/useTasks', () => ({ useTaskDashboard }));
-vi.mock('@/hooks/useTokenPolicyNotice', () => ({ useTokenPolicyNotice: () => tokenPolicy }));
 // Open-tab records stay in memory unless a test opts into the real, stored ones.
 const openTabsHook = vi.hoisted(() => ({ real: false }));
 vi.mock('@/hooks/useLayoutOpenTabs', async (importOriginal) => {
@@ -89,7 +87,6 @@ vi.mock('@/components/common/NotificationModal', () => ({
     return null;
   },
 }));
-vi.mock('@/components/common/TokenPolicyNotice', () => ({ default: () => null }));
 vi.mock('@/components/common/BackendStatusBanner', () => ({
   BackendStatusBanner: ({ inline }: { inline?: boolean }) => <div data-testid="backend-status-banner" data-inline={String(Boolean(inline))} />,
 }));
