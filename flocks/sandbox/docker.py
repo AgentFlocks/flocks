@@ -8,6 +8,7 @@ Docker 容器管理 (CLI 方式)
 """
 
 import asyncio
+import hashlib
 import math
 import os
 import time
@@ -360,6 +361,33 @@ async def create_sandbox_container(
 # ==================== 确保容器就绪 ====================
 
 
+def sandbox_container_name(
+    cfg: SandboxConfig,
+    *,
+    scope_key: str,
+    workspace_dir: str,
+    agent_workspace_dir: str,
+) -> str:
+    """The container for this scope and these mounts.
+
+    The host directories a container mounts (and how) are fixed when it is
+    created, so they are part of its name: a session in another directory
+    gets its own container instead of one still mounting the first session's
+    directory (with the ``agent`` scope every session shares the scope key).
+    """
+    slug = "shared" if cfg.scope == "shared" else slugify_session_key(scope_key)
+    mounts = [os.path.realpath(os.path.expanduser(workspace_dir))]
+    if cfg.workspace_access != "none" and workspace_dir != agent_workspace_dir:
+        mounts.append(os.path.realpath(os.path.expanduser(agent_workspace_dir)))
+    mounts.extend(sorted(cfg.docker.binds or []))
+    digest = hashlib.sha256(
+        "\0".join([cfg.workspace_access, *mounts]).encode("utf-8")
+    ).hexdigest()[:12]
+    base = f"{cfg.docker.container_prefix}{slug}"
+    # Docker 容器名最大 63 字符；截的是前缀，挂载摘要保留完整
+    return f"{base[:63 - len(digest) - 1]}-{digest}"
+
+
 async def ensure_sandbox_container(
     session_key: str,
     workspace_dir: str,
@@ -380,9 +408,12 @@ async def ensure_sandbox_container(
         容器名称
     """
     scope_key = resolve_sandbox_scope_key(cfg.scope, session_key)
-    slug = "shared" if cfg.scope == "shared" else slugify_session_key(scope_key)
-    name = f"{cfg.docker.container_prefix}{slug}"
-    container_name = name[:63]  # Docker 容器名最大 63 字符
+    container_name = sandbox_container_name(
+        cfg,
+        scope_key=scope_key,
+        workspace_dir=workspace_dir,
+        agent_workspace_dir=agent_workspace_dir,
+    )
 
     container_user = await sandbox_container_user(cfg.docker)
     expected_hash = compute_sandbox_config_hash(
