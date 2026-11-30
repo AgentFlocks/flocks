@@ -327,6 +327,8 @@ export default function SandboxPreference() {
     }
   };
 
+  if (config?.visible === false || (!config && loadError === null)) return null;
+
   const status = config ? describeStatus(config, t) : null;
   const tone = status ? TONES[status.tone] : null;
   const unavailable = Boolean(config && !config.enabled && config.engine.state !== 'ready');
@@ -423,13 +425,16 @@ export default function SandboxPreference() {
       description={t('sandboxModeDescription')}
       details={details}
     >
-      <PreferenceSwitch
-        checked={Boolean(config?.enabled)}
-        disabled={!config || checking || saving || unavailable || following}
-        unavailable={unavailable && !checking && !saving}
-        label={t('sandboxMode')}
-        onChange={() => void toggle()}
-      />
+      {/* Not read (the request failed): no switch to offer, only the error and "Recheck". */}
+      {config && (
+        <PreferenceSwitch
+          checked={config.enabled}
+          disabled={checking || saving || unavailable || following}
+          unavailable={unavailable && !checking && !saving}
+          label={t('sandboxMode')}
+          onChange={() => void toggle()}
+        />
+      )}
     </PreferenceRow>
   );
 }

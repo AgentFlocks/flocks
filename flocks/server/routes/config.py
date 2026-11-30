@@ -297,6 +297,7 @@ class SandboxPreference(BaseModel):
     model_config = {"populate_by_name": True}
 
     enabled: bool
+    visible: bool
     engine: SandboxEngineInfo
     image: str
     image_state: str = Field(..., alias="imageState")
@@ -835,6 +836,7 @@ async def _sandbox_state():
     from flocks.sandbox.config import resolve_sandbox_config_for_agent
     from flocks.sandbox.engine import probe_sandbox_engine
     from flocks.sandbox.setup import setup_status
+    from flocks.updater.deploy import is_managed_deployment
 
     config = await Config.get()
     config_data = config.model_dump(by_alias=True, exclude_none=True)
@@ -848,8 +850,13 @@ async def _sandbox_state():
         else None
     )
     setup = await setup_status(probe.state, probe.account, probe.bundle_available)
+    enabled = sandbox.mode == "on"
     preference = SandboxPreference(
-        enabled=sandbox.mode == "on",
+        enabled=enabled,
+        # A managed install offers sandbox mode on Linux only. One that has it on anyway (turned on
+        # before, or carried over in flocks.json) keeps the switch: it is still in effect, and this is
+        # the one place it is seen and turned off.
+        visible=enabled or sys.platform.startswith("linux") or not is_managed_deployment(),
         engine=SandboxEngineInfo(state=probe.state, version=probe.version, detail=probe.detail),
         image=sandbox.docker.image,
         imageState=probe.image_state,
