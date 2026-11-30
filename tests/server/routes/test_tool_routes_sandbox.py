@@ -207,3 +207,44 @@ async def test_naming_self_improve_does_not_open_the_host_skill_directory(
         result = _result(await _run(client, "read", ids, agent="self-improve", endpoint=endpoint, filePath=str(skill)))
         assert result["success"] is False, (endpoint, result)
         assert MARKER not in json.dumps(result), endpoint
+
+
+@pytest.mark.asyncio
+async def test_a_member_cannot_use_a_session_bound_to_a_hidden_agent(
+    client: AsyncClient, sandbox_setting, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    # Its write access to the session (the agent test entry makes one for any agent) is not enough.
+    from flocks.auth.context import AuthUser
+    from flocks.server import auth as auth_module
+
+    member = AuthUser(id="usr_member", username="member", role="member", status="active")
+
+    class _Stored:
+        def to_auth_user(self) -> AuthUser:
+            return member
+
+    async def _has_users():
+        return True
+
+    async def _user_by_cookie(_cookie: str):
+        return _Stored()
+
+    monkeypatch.setattr(auth_module.AuthService, "has_users", _has_users)
+    monkeypatch.setattr(auth_module.AuthService, "get_user_by_session_id", _user_by_cookie)
+    sandbox_setting({"mode": "on"})
+    (tmp_path / "project").mkdir()
+    session = await Session.create(
+        project_id="default", directory=str(tmp_path / "project"), title="[Test] self-improve",
+        agent="self-improve", owner_user_id=member.id, owner_username=member.username,
+    )
+    message = await Message.create(session_id=session.id, role=MessageRole.USER, content="run", agent="self-improve")
+
+    response = await client.post(
+        "/api/tools/read/execute",
+        headers={"cookie": "flocks_session=member-cookie"},
+        json={"params": {"filePath": "notes.txt"}, "sessionID": session.id, "messageID": message.id},
+    )
+
+    result = _result(response)
+    assert result["success"] is False
+    assert "reserved for the system" in (result.get("error") or "")

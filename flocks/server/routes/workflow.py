@@ -80,7 +80,7 @@ from flocks.workflow.io import load_workflow, dump_workflow
 from flocks.workflow.store import WorkflowStore
 from flocks.workflow.definition_io import parse_definition, write_definition
 from flocks.workflow.ownership import abandon_execution, execution_cancelled
-from flocks.workflow.tool_context import build_workflow_tool_context
+from flocks.workflow.tool_context import build_workflow_tool_context, cleanup_workflow_tool_context
 from flocks.workflow.tools import get_tool_registry
 from flocks.workflow.visibility import is_hidden_workflow_data
 from flocks.workflow.triggers import (
@@ -461,20 +461,58 @@ async def _build_workflow_tool_context(
     message_id: Optional[str] = None,
     agent: Optional[str] = None,
 ) -> ToolContext:
-    """Build a real ToolContext for workflow execution."""
+    """Build a real ToolContext for workflow execution.
+
+    The agent the workflow's tools run as is not the request's to pick freely:
+    in a session it is the session's own agent; without one, an agent the
+    caller names only if it is not a hidden one (self-improve reaches host
+    paths other agents do not), else the default. A session whose own agent
+    is a hidden one is refused to anyone but an admin.
+    """
+    from flocks.agent.registry import may_act_as
+    from flocks.auth.context import get_current_auth_user
+    from flocks.session.session import Session
+
+    def refused(name: str) -> HTTPException:
+        return HTTPException(status_code=403, detail=f"Agent {name} is reserved for the system; workflows cannot run as it")
+
+    user = get_current_auth_user()
+    if str(session_id or "").strip():
+        # Before the builder writes a message or the execution profile into the session.
+        session = await Session.get_by_id(str(session_id).strip())
+        own = str(getattr(session, "agent", "") or "").strip() or "rex"
+        if session is not None and not await may_act_as(own, user):
+            raise refused(own)
     context_kwargs: Dict[str, Any] = {}
     execution_context = current_execution_context()
     if execution_context:
         context_kwargs["execution_context"] = execution_context
-    return await build_workflow_tool_context(
+    tool_context = await build_workflow_tool_context(
         workflow_id=workflow_id,
         action_name=action_name,
         session_id=session_id,
         message_id=message_id,
-        agent=agent,
+        agent=await _workflow_request_agent(session_id, agent),
         event_publish_callback=publish_event,
         **context_kwargs,
     )
+    if not await may_act_as(tool_context.agent, user):
+        await cleanup_workflow_tool_context(tool_context)
+        raise refused(tool_context.agent)
+    return tool_context
+
+
+async def _workflow_request_agent(session_id: Optional[str], requested: Optional[str]) -> Optional[str]:
+    """The request's agent when it may be used, else None (the builder's choice)."""
+    name = str(requested or "").strip()
+    if not name or str(session_id or "").strip():
+        return None
+    from flocks.agent.registry import Agent
+
+    info = await Agent.get(name)
+    if info is None or getattr(info, "hidden", False):
+        return None
+    return info.name
 
 
 def _write_workflow_to_fs(

@@ -715,7 +715,8 @@ async def _attach_session_sandbox(ctx: ToolContext, *, tool_name: str, session_i
     agent (self-improve's skill directory). Returns the refusal, or None once
     *ctx* carries what the runner would give the call.
     """
-    from flocks.agent.registry import Agent
+    from flocks.agent.registry import Agent, may_act_as
+    from flocks.auth.context import get_current_auth_user
     from flocks.config import Config
     from flocks.sandbox.config import resolve_sandbox_config_for_agent
     from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
@@ -739,12 +740,15 @@ async def _attach_session_sandbox(ctx: ToolContext, *, tool_name: str, session_i
             main_session_key=main_session_key,
         )
         sandbox_config = resolve_sandbox_config_for_agent(config_data, agent_id) if runtime.sandboxed else None
+        allowed = not runtime.sandboxed or await may_act_as(agent_id, get_current_auth_user())
     except Exception as exc:
         log.warn("tool.execute.sandbox_unresolved", {"tool": tool_name, "session": session_id, "error": str(exc)})
         return refusal(
             "Whether this session runs in a sandbox could not be determined; the tool was not run. "
             f"({type(exc).__name__})"
         )
+    if not allowed:
+        return refusal(f"Agent {agent_id} is reserved for the system; tools cannot run as it over this API")
 
     async def sandbox_context():
         from flocks.sandbox.context import resolve_sandbox_context
