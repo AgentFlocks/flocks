@@ -65,9 +65,7 @@
     "broken": "安装异常"
   },
   "card": {
-    "composition": "组成",
     "version": "版本",
-    "pendingComposition": "待确认",
     "pendingVersion": "待发布",
     "updatableTo": "可更新至",
     "detailLocked": "未授权，无法查看详情",
@@ -100,7 +98,7 @@
   "table": {
     "type": "类型",
     "name": "场景名称",
-    "composition": "组成与版本",
+    "version": "版本",
     "enabled": "启用",
     "actions": "操作"
   },

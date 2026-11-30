@@ -245,6 +245,29 @@ describe('SceneSuitesPage', () => {
     expect(within(card('intel-impact')).queryAllByRole('button')).toHaveLength(0);
   });
 
+  it("shows a scene's version on its card and row, and leaves what it is made of to the drawer", async () => {
+    const view = renderPage();
+    await screen.findByText('vuln-exposure-名称');
+    const installed = card('device-inspection');
+    expect(within(installed).getByText('card.version')).toBeInTheDocument();
+    expect(within(installed).getByText('v1.0.0')).toBeInTheDocument();
+    expect(within(installed).queryByText('card.composition')).toBeNull();
+    expect(within(installed).queryByText('WebUI')).toBeNull();
+    view.unmount();
+    __resetSceneSuiteUpdatesForTesting();
+    window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
+    try {
+      renderPage();
+      const table = await screen.findByRole('table');
+      expect(within(table).getByRole('columnheader', { name: 'table.version' })).toBeInTheDocument();
+      expect(within(table).queryByRole('columnheader', { name: 'table.composition' })).toBeNull();
+      expect(within(table).queryByText('Skill')).toBeNull();
+      expect(within(table.querySelector('tr[data-suite-id="device-inspection"]') as HTMLElement).getByText('v1.0.0')).toBeInTheDocument();
+    } finally {
+      window.localStorage.removeItem('flocks:plugin-view:scene-suites');
+    }
+  });
+
   it('opens a card in the drawer, but not a locked or coming-soon one', async () => {
     renderPage();
     await userEvent.click(await screen.findByText('asset-management-名称'));

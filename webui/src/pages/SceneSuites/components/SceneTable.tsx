@@ -4,11 +4,11 @@ import type { HubSceneSuite } from '@/api/hub';
 import { canOpenDetail, cardIcons, displayDescription, displayName, isComingSoon, primaryAction, type RunningOperation } from '../model';
 import { SceneIcon } from '../sceneIcons';
 import {
-  CompositionAndVersion,
   IconAction,
   OpenInTabAction,
   PrimaryButton,
   SceneSwitch,
+  SceneVersion,
   SourceBadge,
   StatusBadges,
   type SceneItemHandlers,
@@ -16,8 +16,8 @@ import {
 
 /**
  * The list view, laid out like the skills table: name and description in one
- * column, parts and version, the switch and the actions aligned. Uninstall is
- * a card action only.
+ * column, the version, the switch and the actions aligned. Uninstall is a card
+ * action only.
  */
 export default function SceneTable({ suites, running, busyId, zh, handlers, openInTabHref }: {
   suites: HubSceneSuite[];
@@ -36,7 +36,7 @@ export default function SceneTable({ suites, running, busyId, zh, handlers, open
           <tr>
             <th className="w-20 px-4 py-2.5 font-medium">{t('table.type')}</th>
             <th className="px-4 py-2.5 font-medium">{t('table.name')}</th>
-            <th className="w-56 px-4 py-2.5 font-medium">{t('table.composition')}</th>
+            <th className="w-56 px-4 py-2.5 font-medium">{t('table.version')}</th>
             <th className="w-24 px-4 py-2.5 font-medium">{t('table.enabled')}</th>
             <th className="w-48 px-4 py-2.5 text-right font-medium">{t('table.actions')}</th>
           </tr>
@@ -71,7 +71,7 @@ export default function SceneTable({ suites, running, busyId, zh, handlers, open
                   </div>
                 </td>
                 <td className="px-4 py-3">
-                  <CompositionAndVersion suite={suite} onVersion={() => handlers.onOpen(suite, 'versions')} />
+                  <SceneVersion suite={suite} onVersion={() => handlers.onOpen(suite, 'versions')} />
                 </td>
                 <td className="px-4 py-3" onClick={(event) => event.stopPropagation()}>
                   {soon || suite.locked ? <span className="text-gray-300">—</span> : (

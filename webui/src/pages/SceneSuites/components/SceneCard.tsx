@@ -68,37 +68,28 @@ export function StatusBadges({ suite, running }: { suite: HubSceneSuite; running
   );
 }
 
-export function CompositionAndVersion({ suite, onVersion }: { suite: HubSceneSuite; onVersion?: () => void }) {
+/** The scene's version, and the one it can update to. What it is made of is the drawer's to list. */
+export function SceneVersion({ suite, onVersion }: { suite: HubSceneSuite; onVersion?: () => void }) {
   const { t } = useTranslation('sceneSuites');
   const soon = isComingSoon(suite);
   const version = isInstalled(suite) ? suite.installedVersion || suite.version : suite.version;
   return (
-    <div className="space-y-1.5 text-xs text-gray-500">
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-gray-400">{t('card.composition')}</span>
-        {soon || !(suite.composition?.length) ? (
-          <span className="text-gray-600">{t('card.pendingComposition')}</span>
-        ) : suite.composition.map((kind) => (
-          <span key={kind} className="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-600">{kind}</span>
-        ))}
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-gray-400">{t('card.version')}</span>
-        <span className="font-medium text-gray-800">{soon ? t('card.pendingVersion') : `v${version}`}</span>
-        {isUpdatable(suite) && (
-          <>
-            <span className="text-gray-400">·</span>
-            <span>{t('card.updatableTo')}</span>
-            <button
-              type="button"
-              onClick={(event) => { event.stopPropagation(); onVersion?.(); }}
-              className="font-medium text-red-600 underline-offset-2 hover:underline"
-            >
-              v{suite.version}
-            </button>
-          </>
-        )}
-      </div>
+    <div className="flex flex-wrap items-center gap-1.5 text-xs text-gray-500">
+      <span className="text-gray-400">{t('card.version')}</span>
+      <span className="font-medium text-gray-800">{soon ? t('card.pendingVersion') : `v${version}`}</span>
+      {isUpdatable(suite) && (
+        <>
+          <span className="text-gray-400">·</span>
+          <span>{t('card.updatableTo')}</span>
+          <button
+            type="button"
+            onClick={(event) => { event.stopPropagation(); onVersion?.(); }}
+            className="font-medium text-red-600 underline-offset-2 hover:underline"
+          >
+            v{suite.version}
+          </button>
+        </>
+      )}
     </div>
   );
 }
@@ -278,7 +269,7 @@ export default function SceneCard({ suite, running, busy, zh, handlers, openInTa
         <p className="line-clamp-2 text-xs leading-5 text-gray-500" title={displayDescription(suite, zh)}>
           {displayDescription(suite, zh)}
         </p>
-        <CompositionAndVersion suite={suite} onVersion={() => handlers.onOpen(suite, 'versions')} />
+        <SceneVersion suite={suite} onVersion={() => handlers.onOpen(suite, 'versions')} />
         <ExtensionSlot name="sceneSuites.notice" context={{ suite, awaitingLaunch: soon }} />
       </div>
       {!soon && (

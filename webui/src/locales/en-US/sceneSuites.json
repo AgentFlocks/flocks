@@ -65,9 +65,7 @@
     "broken": "Broken"
   },
   "card": {
-    "composition": "Parts",
     "version": "Version",
-    "pendingComposition": "To be confirmed",
     "pendingVersion": "Unreleased",
     "updatableTo": "Update to",
     "detailLocked": "Not licensed: details unavailable",
@@ -100,7 +98,7 @@
   "table": {
     "type": "Type",
     "name": "Scene",
-    "composition": "Parts and version",
+    "version": "Version",
     "enabled": "Enabled",
     "actions": "Actions"
   },
