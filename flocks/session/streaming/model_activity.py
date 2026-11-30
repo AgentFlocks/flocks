@@ -4,7 +4,9 @@ from contextlib import asynccontextmanager
 import time
 from typing import Any, Awaitable, Callable, Optional
 
+from flocks.session import request_snapshots
 from flocks.session.message import Message, PartTime, StepStartPart
+from flocks.utils.id import Identifier
 from flocks.utils.log import Log
 
 log = Log.create(service="session.model_activity")
@@ -25,11 +27,13 @@ class ModelActivity:
         self.first_output: Optional[int] = None
         self.last_output: Optional[int] = None
 
-    async def _save(self, part: StepStartPart) -> None:
+    async def _save(self, part: StepStartPart) -> bool:
         # Timing is observational: failures must not fail/replay a model/tool call.
+        stored = True
         try:
             await Message.store_part(self.session_id, self.message_id, part)
         except Exception as exc:
+            stored = False
             log.warn("persist_failed", {"error": str(exc)})
         try:
             if self.publish:
@@ -38,17 +42,28 @@ class ModelActivity:
                 })
         except Exception as exc:
             log.warn("publish_failed", {"error": str(exc)})
+        return stored
+
+    async def _keep_request(self, part_id: str, request_input: dict[str, Any]) -> None:
+        # The request goes to its own document (request_snapshots), after its
+        # part: a part refused (its session gone) leaves no request behind.
+        try:
+            await request_snapshots.save(self.session_id, part_id, request_input)
+        except Exception as exc:
+            log.warn("request_snapshot.save_failed", {"error": str(exc)})
 
     async def start(self, request_input: Optional[dict[str, Any]] = None) -> None:
         if self.current is not None:
             return
         started = int(time.time() * 1000)
         opens_request = self.request_part is None
+        part_id = Identifier.ascending("part")
         self.current = StepStartPart(
+            id=part_id,
             sessionID=self.session_id,
             messageID=self.message_id,
             time=PartTime(start=started),
-            requestInput=request_input,
+            requestInput=request_snapshots.describe(request_input),
             # The request is told by its timing from the first write: its input
             # may not be kept (sealed agent, failed capture, a runtime's choice).
             modelTiming=({"requestStart": started, "firstOutput": None, "lastOutput": None, "finished": False}
@@ -56,7 +71,8 @@ class ModelActivity:
         )
         if opens_request:
             self.request_part = self.current
-        await self._save(self.current)
+        if await self._save(self.current) and request_input is not None:
+            await self._keep_request(part_id, request_input)
 
     async def note_output(self) -> None:
         """Content-bearing chunks only; no writes on subsequent token ticks."""

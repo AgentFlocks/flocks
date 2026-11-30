@@ -1728,8 +1728,9 @@ async def get_session(sessionID: str, request: Request) -> SessionDetailResponse
 
 @router.get("/{sessionID}/trajectory/{messageID}/requests/{partID}", summary="Read a recorded model request")
 async def get_trajectory_request(sessionID: str, messageID: str, partID: str, request: Request) -> Dict[str, Any]:
+    from flocks.session import request_snapshots
     from flocks.session.message import Message
-    from flocks.session.trajectory import sealed_agent_names
+    from flocks.session.trajectory import sealed_agent_names, withholds_requests
 
     current_user = require_user(request)
     session = await _get_session_by_id_unfiltered(sessionID)
@@ -1738,11 +1739,13 @@ async def get_trajectory_request(sessionID: str, messageID: str, partID: str, re
     _require_session_read_access(session, current_user)
     # One message's parts only: the full read hydrates every message of the
     # session, each with its own recorded request, into the cache.
-    message = await Message.get_with_parts_lazy(sessionID, messageID)
+    message = None if withholds_requests(session) else await Message.get_with_parts_lazy(sessionID, messageID)
     if message and getattr(message.info, "agent", None) not in await sealed_agent_names():
         for part in message.parts:
             if part.id == partID and part.type == "step-start" and part.requestInput is not None:
-                return part.requestInput
+                recorded = await request_snapshots.load(sessionID, partID, part.requestInput)
+                if recorded is not None:
+                    return recorded
     raise HTTPException(status_code=404, detail="Recorded request not found")
 
 
@@ -1752,7 +1755,7 @@ async def get_session_trajectory(
     before: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=200),
 ) -> Dict[str, Any]:
-    from flocks.session.trajectory import read_trajectory
+    from flocks.session.trajectory import read_trajectory, withholds_requests
 
     current_user = require_user(request)
     session = await _get_session_by_id_unfiltered(sessionID)
@@ -1760,7 +1763,8 @@ async def get_session_trajectory(
         raise HTTPException(status_code=404, detail="Session not found")
     _require_session_read_access(session, current_user)
     try:
-        return await read_trajectory(sessionID, before=before, limit=limit)
+        return await read_trajectory(sessionID, before=before, limit=limit,
+                                     withhold_requests=withholds_requests(session))
     except LookupError as exc:
         raise HTTPException(status_code=400, detail="Trajectory cursor not found") from exc
 

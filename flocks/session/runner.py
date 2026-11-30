@@ -5185,9 +5185,12 @@ class SessionRunner:
             from flocks.session.request_snapshot import build_request_snapshot
             request_input = None
             try:
-                # A sealed agent's prompt is never shown through the API; its
-                # requests carry that prompt, so only their timing is kept.
-                if not getattr(agent, "prompt_protected", False):
+                # A sealed agent's prompt is never shown through the API, and a
+                # side question (/btw) carries its main session's history, which
+                # the side session's readers need not be able to read: their
+                # requests keep only their timing.
+                if not (getattr(agent, "prompt_protected", False)
+                        or self.session.metadata.get("contextSource", {}).get("mode") == "live"):
                     request_input = build_request_snapshot(
                         messages=messages, tools=provider_tools, options=provider_options,
                         provider_id=self.provider_id, model_id=self.model_id,

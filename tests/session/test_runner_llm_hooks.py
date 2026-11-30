@@ -1019,11 +1019,13 @@ async def test_cancel_while_queued_for_provider_slot_returns_loop_budget(monkeyp
         concurrency.reset_limiters_for_testing()
 
 
-@pytest.mark.parametrize("sealed", [True, False])
+@pytest.mark.parametrize("sealed", [True, False, "btw"])
 async def test_a_sealed_agent_prompt_is_not_recorded_with_the_request(monkeypatch, sealed):
     # The agent API never shows a sealed (prompt_protected) agent's prompt; the
     # recorded request must not hand it to whoever can read the session.
     runner = _make_runner("ses_sealed_request")
+    if sealed == "btw":  # a side question quotes its main session: same as a sealed prompt
+        runner.session.metadata = {"contextSource": {"sessionID": "ses_main", "mode": "live"}}
     saved = []
 
     async def store(_session, _message, part):
@@ -1041,9 +1043,15 @@ async def test_a_sealed_agent_prompt_is_not_recorded_with_the_request(monkeypatc
     await runner._call_llm(
         provider=Provider(),
         messages=[ChatMessage(role="system", content="SEALED-PROMPT-TEXT"), ChatMessage(role="user", content="hi")],
-        tools=[], agent=SimpleNamespace(name="sealed", prompt_protected=sealed),
+        tools=[], agent=SimpleNamespace(name="sealed", prompt_protected=sealed is True),
         assistant_msg=SimpleNamespace(id="msg_sealed_request"),
     )
+    from flocks.session import request_snapshots
+
     assert saved[-1]["modelTiming"]["finished"] is True
-    assert ("SEALED-PROMPT-TEXT" in str(saved)) is not sealed
-    assert (saved[0]["requestInput"] is None) is sealed
+    withheld = sealed is not False
+    assert (saved[0]["requestInput"] is None) is withheld
+    recorded = (await request_snapshots.load("ses_sealed_request", saved[0]["id"], saved[0]["requestInput"])
+                if saved[0]["requestInput"] is not None else None)
+    assert ("SEALED-PROMPT-TEXT" in str(recorded)) is not withheld
+    assert "SEALED-PROMPT-TEXT" not in str(saved)  # never inside the parts

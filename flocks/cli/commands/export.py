@@ -15,6 +15,7 @@ from rich.prompt import Prompt
 
 from flocks.session.session import Session
 from flocks.session.message import Message
+from flocks.session.request_snapshots import describe
 from flocks.storage.storage import Storage
 
 
@@ -116,7 +117,15 @@ async def _export_session(
         "messages": [
             {
                 "info": msg.info.model_dump(by_alias=True),
-                "parts": [part.model_dump() for part in msg.parts],
+                # A recorded model request is exported as its description:
+                # its payload (kept apart, or inline in older records) can
+                # hold messages since deleted or expired.
+                "parts": [
+                    {**part.model_dump(), "requestInput": describe(part.requestInput)}
+                    if part.type == "step-start" and isinstance(getattr(part, "requestInput", None), dict)
+                    else part.model_dump()
+                    for part in msg.parts
+                ],
             }
             for msg in messages
         ],

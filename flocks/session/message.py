@@ -2338,6 +2338,9 @@ class Message:
                     raise
 
                 log.info("message.deleted", {"id": message_id, "session_id": session_id})
+                from flocks.session import request_snapshots
+                await request_snapshots.forget_since(
+                    session_id, request_snapshots.earliest_created([removed_message]))
                 return True
             return False
 
@@ -2485,6 +2488,9 @@ class Message:
         # reload sees the just-written kept list. (Retention only deletes from
         # idle sessions, which have no pending part flush.)
         cls._drop_cached_session(session_id, discard_lock=False)
+        from flocks.session import request_snapshots
+        await request_snapshots.forget_since(session_id, request_snapshots.earliest_created(
+            item for item in stored if isinstance(item, dict) and item.get("id") in targets))
 
         if removed_uploads and sweep_uploads:
             await UploadSweep(sessions=[session_id]).run()
@@ -2588,6 +2594,8 @@ class Message:
             cls._parts_storage_format[session_id] = "per_message"
             cls._parts_fully_loaded.add(session_id)
             cls._cancel_parts_flush_task(session_id)
+            from flocks.session import request_snapshots
+            await request_snapshots.forget_since(session_id, None)
 
             log.info("messages.cleared", {
                 "session_id": session_id,
@@ -3086,6 +3094,12 @@ class Message:
                     except BaseException:
                         cls._restore_parts(session_id, message_id, before)
                         raise
+                    from flocks.session import request_snapshots
+                    index = cls._msg_id_index.get(session_id, {}).get(message_id)
+                    messages = cls._messages_cache.get(session_id, [])
+                    await request_snapshots.forget_since(session_id, (
+                        request_snapshots.earliest_created([messages[index]])
+                        if index is not None and index < len(messages) else None))
                     
                     log.info("message.part_removed", {
                         "message_id": message_id,

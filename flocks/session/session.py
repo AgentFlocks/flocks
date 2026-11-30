@@ -1259,6 +1259,7 @@ class Session:
                         f"message_parts:{session.id}:",
                         f"message_diff:{session.id}:",
                         f"system_prompts:{session.id}:",
+                        f"request_snapshot:{session.id}:",
                     )
                 ],
                 pre_transaction_hook=_recheck_delete_permission if actor is not None else None,
@@ -1839,6 +1840,10 @@ class Session:
                 **({"metadata": metadata} if metadata is not None else {}),
             )
 
+            from flocks.session import request_snapshots
+            from flocks.session.trajectory import withholds_requests
+
+            requests_to_copy: list[tuple[str, str, dict]] = []
             # Copy messages with all parts (include archived so fork preserves full history)
             for msg in messages_to_copy:
                 new_id = id_map[msg.id]
@@ -1870,6 +1875,16 @@ class Session:
                     part_data["id"] = Identifier.ascending("part")
                     part_data["sessionID"] = new_session.id
                     part_data["messageID"] = new_id
+                    if part.type == "step-start" and isinstance(part_data.get("requestInput"), dict):
+                        # The request itself is kept apart under the source's ids:
+                        # copied once every placeholder above is gone (removing
+                        # one drops the requests recorded since its message).
+                        # A side question's requests are not offered, nor is one
+                        # recorded inline before (its payload is in the part): neither is copied.
+                        if withholds_requests(original) or "payload" in part_data["requestInput"]:
+                            part_data["requestInput"] = None
+                        else:
+                            requests_to_copy.append((part.id, part_data["id"], part_data["requestInput"]))
                     if part.type == "file" and part_data.get("url"):
                         # The fork's own copy: trimming or deleting the
                         # original then takes nothing the fork still shows.
@@ -1878,6 +1893,8 @@ class Session:
                         part_data["url"] = await adopt_session_upload(new_session.id, part_data["url"])
                     cloned_part = Message.deserialize_part(part_data)
                     await Message.store_part(new_session.id, new_id, cloned_part)
+            for source_part, part_id, recorded in requests_to_copy:
+                await request_snapshots.copy(session_id, source_part, new_session.id, part_id, recorded)
 
             log.info("session.forked", {
                 "from": session_id,
