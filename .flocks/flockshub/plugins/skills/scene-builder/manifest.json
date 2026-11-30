@@ -1,0 +1,72 @@
+{
+  "schemaVersion": "hub.plugin.v1",
+  "id": "scene-builder",
+  "type": "skill",
+  "name": "Scene Builder",
+  "nameCn": "创建场景",
+  "description": "Lets Rex build a new scene package in the conversation and submit it through the scene upload checks. Needs FlocksPro (scene upload).",
+  "descriptionCn": "创建场景：让 Rex 在对话里从零做一个场景包，按上传场景的同一套规则检查后登记到场景管理，用户在卡片上点安装。需要企业版的场景上传。",
+  "version": "1.0.0",
+  "author": "Flocks Team",
+  "license": "MIT",
+  "homepage": "",
+  "category": "devtools",
+  "tags": [
+    "integration"
+  ],
+  "useCases": [
+    "other"
+  ],
+  "domains": [
+    "security-ops"
+  ],
+  "capabilities": [
+    "llm-agent"
+  ],
+  "trust": "official",
+  "source": {
+    "kind": "bundled",
+    "path": ".flocks/flockshub/plugins/skills/scene-builder"
+  },
+  "compatibility": {
+    "flocks": ">=0.8.0",
+    "os": [
+      "darwin",
+      "linux"
+    ]
+  },
+  "dependencies": {
+    "skills": [],
+    "tools": [],
+    "python": [],
+    "external": []
+  },
+  "permissions": {
+    "tools": [
+      "skill_load",
+      "question",
+      "bash",
+      "read",
+      "write",
+      "edit",
+      "tool_search",
+      "scene_package"
+    ],
+    "network": false,
+    "shell": true,
+    "filesystem": "read-write"
+  },
+  "risk": {
+    "level": "medium",
+    "reasons": [
+      "运行技能自带的 Python 脚本，只在会话的过程目录里生成场景包文件；提交后按上传场景的规则检查，通过即登记到场景管理（未安装），安装由用户在卡片上点"
+    ]
+  },
+  "entrypoints": [
+    "SKILL.md"
+  ],
+  "checksums": {
+    "SKILL.md": "sha256:4d4e039f8127b24df5993f5a1f6205e6772cb7e1fa1571109005964303ca3265",
+    "scripts/create.py": "sha256:83019e66e8a96cfeb87df5c13b54fcf722294c067f6a53fb4f8f437a4934a326"
+  }
+}

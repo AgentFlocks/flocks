@@ -33,6 +33,25 @@
       }
     },
     {
+      "id": "scene-builder",
+      "type": "skill",
+      "name": "Scene Builder",
+      "nameCn": "创建场景",
+      "description": "Lets Rex build a new scene package in the conversation and submit it through the scene upload checks. Needs FlocksPro (scene upload).",
+      "descriptionCn": "创建场景：让 Rex 在对话里从零做一个场景包，按上传场景的同一套规则检查后登记到场景管理，用户在卡片上点安装。需要企业版的场景上传。",
+      "version": "1.0.0",
+      "category": "devtools",
+      "tags": [
+        "integration"
+      ],
+      "useCases": [
+        "other"
+      ],
+      "trust": "official",
+      "riskLevel": "medium",
+      "manifestPath": "plugins/skills/scene-builder/manifest.json"
+    },
+    {
       "id": "ndr-alert-analysis",
       "type": "skill",
       "name": "NDR Alert Analysis",
