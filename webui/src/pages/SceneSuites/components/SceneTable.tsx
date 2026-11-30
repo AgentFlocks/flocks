@@ -31,14 +31,17 @@ export default function SceneTable({ suites, running, busyId, zh, handlers, open
   const { t } = useTranslation('sceneSuites');
   return (
     <div className="overflow-x-auto rounded-xl border border-gray-200 bg-white">
-      <table className="w-full min-w-[860px] text-left text-sm">
+      {/* A narrow window (below lg) scrolls a table under 720px sideways; a wide one fits it to its box, whatever the box. */}
+      <table className="w-full min-w-[720px] text-left text-sm lg:min-w-0">
         <thead className="border-b border-gray-200 bg-gray-50 text-xs text-gray-500">
           <tr>
             <th className="w-20 px-4 py-2.5 font-medium">{t('table.type')}</th>
             <th className="px-4 py-2.5 font-medium">{t('table.name')}</th>
-            <th className="w-56 px-4 py-2.5 font-medium">{t('table.version')}</th>
-            <th className="w-24 px-4 py-2.5 font-medium">{t('table.enabled')}</th>
-            <th className="w-48 px-4 py-2.5 text-right font-medium">{t('table.actions')}</th>
+            <th className="w-40 px-4 py-2.5 font-medium">{t('table.version')}</th>
+            {/* Room for the switch and its 启用 / 停用 on one line. */}
+            <th className="w-28 px-4 py-2.5 font-medium">{t('table.enabled')}</th>
+            {/* Kept in sight at the right edge when a narrow box scrolls the table sideways. */}
+            <th className="sticky right-0 w-48 bg-gray-50 px-4 py-2.5 text-right font-medium">{t('table.actions')}</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-gray-100">
@@ -53,10 +56,12 @@ export default function SceneTable({ suites, running, busyId, zh, handlers, open
                 key={suite.id}
                 data-suite-id={suite.id}
                 onClick={() => { if (opens) handlers.onOpen(suite); }}
-                className={opens ? 'cursor-pointer hover:bg-gray-50' : ''}
+                className={`group ${opens ? 'cursor-pointer hover:bg-gray-50' : ''}`}
               >
                 <td className="px-4 py-3 align-middle"><SourceBadge suite={suite} /></td>
-                <td className="px-4 py-3">
+                {/* Takes what the other columns leave (max-w-0), its description cut short: a long
+                    description would otherwise widen the table past its box and push the actions out of sight. */}
+                <td className="max-w-0 px-4 py-3">
                   <div className="flex items-start gap-3">
                     <SceneIcon suite={suite} />
                     <div className="min-w-0">
@@ -78,7 +83,8 @@ export default function SceneTable({ suites, running, busyId, zh, handlers, open
                     <SceneSwitch suite={suite} running={operation} busy={busyId === suite.id} onToggle={handlers.onToggle} />
                   )}
                 </td>
-                <td className="px-4 py-3">
+                {/* Hovered, the row's own colour, in the dark theme too (where the row takes the raised surface). */}
+                <td className={`sticky right-0 bg-white px-4 py-3 ${opens ? 'group-hover:bg-gray-50 dark:group-hover:bg-[var(--flocks-dark-surface-raised)]' : ''}`}>
                   {soon ? <span className="block text-right text-gray-300">—</span> : (
                     <div className="flex items-center justify-end gap-1">
                       {icons.group && (

@@ -558,6 +558,29 @@ describe('SceneSuitesPage', () => {
     window.localStorage.removeItem('flocks:plugin-view:scene-suites');
   });
 
+  it('keeps the table in its box: the name column gives way, the actions stay at the right edge', async () => {
+    window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
+    try {
+      renderPage();
+      const table = await screen.findByRole('table');
+      // The name column takes what the other columns leave: a long description is cut short instead of
+      // widening the table past its box (and the actions out of sight).
+      expect(table.querySelector('tr[data-suite-id] td:nth-child(2)')).toHaveClass('max-w-0');
+      // A narrow window scrolls the table sideways, the actions staying at the right edge; a wide one fits it
+      // to its box, whatever the box (no floor at lg).
+      expect(table).toHaveClass('min-w-[720px]', 'lg:min-w-0');
+      expect(within(table).getByRole('columnheader', { name: 'table.actions' })).toHaveClass('sticky', 'right-0');
+      for (const cell of Array.from(table.querySelectorAll('tr[data-suite-id] td:last-child'))) {
+        expect(cell).toHaveClass('sticky', 'right-0', 'bg-white');
+      }
+      // Hovered, a row that opens keeps one colour across, the fixed cell too, in the dark theme as well.
+      expect(table.querySelector('tr[data-suite-id="device-inspection"] td:last-child'))
+        .toHaveClass('group-hover:bg-gray-50', 'dark:group-hover:bg-[var(--flocks-dark-surface-raised)]');
+    } finally {
+      window.localStorage.removeItem('flocks:plugin-view:scene-suites');
+    }
+  });
+
   it('closes the drawer when its scene becomes locked', async () => {
     renderPage('/scenes/suites?scene=asset-management&tab=detail');
     await screen.findByText('asset-management-名称');
