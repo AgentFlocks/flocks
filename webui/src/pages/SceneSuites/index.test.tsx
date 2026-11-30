@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { useEffect } from 'react';
 import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
+import { LayoutAccountSlotContext } from '@/components/layout/LayoutAccountSlot';
 import SceneSuitesPage from './index';
 import { __resetSceneSuiteUpdatesForTesting } from '@/hooks/useSceneSuiteUpdates';
 import { __resetExtensionSlotCacheForTesting } from '@/components/extensions/ExtensionSlot';
@@ -698,6 +699,32 @@ describe('SceneSuitesPage', () => {
         window.localStorage.removeItem('flocks:plugin-view:scene-suites');
       }
     });
+  });
+
+  it("gives the layout's account menu a place at the foot of the groups column, inside the layout only", async () => {
+    const giveSlot = vi.fn();
+    const view = render(
+      <MemoryRouter initialEntries={['/scenes/suites']}>
+        <LayoutAccountSlotContext.Provider value={giveSlot}>
+          <SceneSuitesPage />
+        </LayoutAccountSlotContext.Provider>
+      </MemoryRouter>,
+    );
+    await screen.findByText('vuln-exposure-名称');
+    const slot = document.querySelector('[data-layout-account-slot]') as HTMLElement;
+    expect(giveSlot.mock.lastCall?.[0]).toBe(slot);
+    // Last in the column the groups head, kept at its foot.
+    const column = slot.parentElement!;
+    expect(column).toContainElement(screen.getByRole('navigation', { name: 'groups.title' }));
+    expect(column.lastElementChild).toBe(slot);
+    expect(slot).toHaveClass('mt-auto', 'sticky', 'bottom-0');
+    view.unmount();
+    expect(giveSlot.mock.lastCall?.[0]).toBeNull();
+    // Outside the layout: no place for a menu that is not there.
+    __resetSceneSuiteUpdatesForTesting();
+    renderPage();
+    await screen.findByText('vuln-exposure-名称');
+    expect(document.querySelector('[data-layout-account-slot]')).toBeNull();
   });
 
   it('opens a scene whose workspace is waiting for its configuration and says why', async () => {

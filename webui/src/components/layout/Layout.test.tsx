@@ -3,6 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, type RouteObject } from 'react-router-dom';
 import Layout from './Layout';
+import { LayoutAccountSlotContext } from './LayoutAccountSlot';
+import registry from '@ext/registry';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 
 const {
@@ -312,6 +314,155 @@ describe('Layout chrome', () => {
     expect(layout.style.getPropertyValue('--sidebar-width')).toBe('64px');
     expect(screen.getByRole('button', { name: 'expandNav' })).toBeInTheDocument();
     expect(localStorage.getItem('flocks_layout_sidebar_collapsed')).toBe('true');
+  });
+
+  describe("the scene manager's page, which gives the account menu a place of its own", () => {
+    // The page's part: a place for the account menu, as the scene manager's groups column has.
+    function SlotPage() {
+      const giveSlot = React.useContext(LayoutAccountSlotContext);
+      return (
+        <>
+          <RouteProbe />
+          {giveSlot && <div data-testid="account-slot" ref={giveSlot} />}
+        </>
+      );
+    }
+    const slotRoutes: RouteObject[] = [{ path: 'scenes/suites', element: <SlotPage /> }, ...routes];
+    const renderWithSlot = (path: string) => render(
+      <MemoryRouter initialEntries={[path]}>
+        <Routes><Route path="/*" element={<Layout contentRoutes={slotRoutes} />} /></Routes>
+      </MemoryRouter>,
+    );
+    const aside = () => document.querySelector('aside')!;
+    const content = () => screen.getByRole('main').parentElement!;
+
+    it('does without the sidebar on a wide screen and puts the account menu there', async () => {
+      useWebUIContractPages.mockReturnValue({ pages: [], workspaces: [sceneWorkspace('soc_ui', 'SOC 工作区')], loading: false, error: null, refetch: vi.fn() });
+      await act(async () => { renderWithSlot('/scenes/suites'); });
+      const slot = screen.getByTestId('account-slot');
+      // No sidebar on a wide screen, and no room kept for it; a narrow screen keeps its drawer.
+      expect(aside()).toHaveClass('lg:hidden');
+      expect(content()).not.toHaveClass('lg:pl-[var(--sidebar-width)]');
+      expect(within(slot).getByRole('button', { name: /admin/ })).toBeInTheDocument();
+      // The menu works from there.
+      fireEvent.click(within(slot).getByRole('button', { name: /admin/ }));
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'systemConfiguration' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/settings/preferences'));
+      // Any other page has the sidebar, and its account menu, as before.
+      expect(aside()).not.toHaveClass('lg:hidden');
+      expect(content()).toHaveClass('lg:pl-[var(--sidebar-width)]');
+      expect(slot).toBeEmptyDOMElement();
+      fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/'));
+      expect(aside()).not.toHaveClass('lg:hidden');
+      expect(within(aside()).getByRole('button', { name: /admin/ })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'sceneManagement' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
+      expect(aside()).toHaveClass('lg:hidden');
+      expect(within(slot).getByRole('button', { name: /admin/ })).toBeInTheDocument();
+    });
+
+    it('keeps one account menu, where it is on screen: a menu left open in the sidebar does not stay open', async () => {
+      useWebUIContractPages.mockReturnValue({ pages: [], workspaces: [sceneWorkspace('soc_ui', 'SOC 工作区')], loading: false, error: null, refetch: vi.fn() });
+      await act(async () => { renderWithSlot('/scenes/suites'); });
+      const slot = screen.getByTestId('account-slot');
+      fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/'));
+      fireEvent.click(within(aside()).getByRole('button', { name: /admin/ }));
+      expect(await screen.findByRole('menuitem', { name: 'systemConfiguration' })).toBeInTheDocument();
+      // Back on the scene manager's page (the browser's back, say) with the menu still open.
+      fireEvent.click(screen.getByRole('button', { name: 'sceneManagement' }));
+      await waitFor(() => expect(activeProbe().textContent).toBe('/scenes/suites'));
+      expect(screen.queryByRole('menuitem', { name: 'systemConfiguration' })).not.toBeInTheDocument();
+      expect(screen.getAllByRole('button', { name: /admin/ })).toHaveLength(1);
+      expect(slot).toContainElement(screen.getByRole('button', { name: /admin/ }));
+    });
+
+    it('takes the account menu to the drawer on a narrow screen, and back, closing it on the way', async () => {
+      const listeners = new Set<() => void>();
+      const wide = {
+        matches: true,
+        addEventListener: (_type: string, listener: () => void) => { listeners.add(listener); },
+        removeEventListener: (_type: string, listener: () => void) => { listeners.delete(listener); },
+      };
+      const setWide = (value: boolean) => { wide.matches = value; listeners.forEach((listener) => listener()); };
+      vi.stubGlobal('matchMedia', (query: string) => (query === '(min-width: 1024px)'
+        ? wide
+        : { matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }));
+      try {
+        useWebUIContractPages.mockReturnValue({ pages: [], workspaces: [sceneWorkspace('soc_ui', 'SOC 工作区')], loading: false, error: null, refetch: vi.fn() });
+        await act(async () => { renderWithSlot('/scenes/suites'); });
+        const slot = screen.getByTestId('account-slot');
+        fireEvent.click(within(slot).getByRole('button', { name: /admin/ }));
+        expect(await screen.findByRole('menuitem', { name: 'systemConfiguration' })).toBeInTheDocument();
+        act(() => setWide(false));
+        expect(screen.queryByRole('menuitem', { name: 'systemConfiguration' })).not.toBeInTheDocument();
+        expect(slot).toBeEmptyDOMElement();
+        expect(within(aside()).getByRole('button', { name: /admin/ })).toBeInTheDocument();
+        act(() => setWide(true));
+        expect(within(slot).getByRole('button', { name: /admin/ })).toBeInTheDocument();
+        expect(within(aside()).queryByRole('button', { name: /admin/ })).not.toBeInTheDocument();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('keeps a dialog opened from the account menu open, with what was typed in it, while the menu changes place', async () => {
+      function TypedDialog({ onClose }: { onClose: () => void }) {
+        const [text, setText] = React.useState('');
+        return (
+          <div role="dialog" aria-label="licence">
+            <input aria-label="applicant" value={text} onChange={(event) => setText(event.target.value)} />
+            <button type="button" onClick={onClose}>close</button>
+          </div>
+        );
+      }
+      const listeners = new Set<() => void>();
+      const wide = {
+        matches: true,
+        addEventListener: (_type: string, listener: () => void) => { listeners.add(listener); },
+        removeEventListener: (_type: string, listener: () => void) => { listeners.delete(listener); },
+      };
+      const setWide = (value: boolean) => { wide.matches = value; listeners.forEach((listener) => listener()); };
+      vi.stubGlobal('matchMedia', (query: string) => (query === '(min-width: 1024px)'
+        ? wide
+        : { matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }));
+      const navItems = registry.navItems as unknown[];
+      navItems.push({
+        id: 'licence', labelKey: 'licenceItem', href: '/settings/flockspro', icon: () => null, placement: 'accountMenu',
+        dialog: { load: async () => ({ default: TypedDialog }) },
+      });
+      try {
+        useWebUIContractPages.mockReturnValue({ pages: [], workspaces: [sceneWorkspace('soc_ui', 'SOC 工作区')], loading: false, error: null, refetch: vi.fn() });
+        await act(async () => { renderWithSlot('/scenes/suites'); });
+        fireEvent.click(within(screen.getByTestId('account-slot')).getByRole('button', { name: /admin/ }));
+        fireEvent.click(await screen.findByRole('menuitem', { name: 'licenceItem' }));
+        const typed = () => within(screen.getByRole('dialog', { name: 'licence' })).getByRole('textbox', { name: 'applicant' });
+        fireEvent.change(await waitFor(typed), { target: { value: 'jamon' } });
+        // Narrow, wide again, another page: the menu moves, the dialog stays as it was.
+        act(() => setWide(false));
+        expect(typed()).toHaveValue('jamon');
+        act(() => setWide(true));
+        expect(typed()).toHaveValue('jamon');
+        fireEvent.click(screen.getByRole('button', { name: 'workbench' }));
+        await waitFor(() => expect(activeProbe().textContent).toBe('/'));
+        expect(typed()).toHaveValue('jamon');
+        fireEvent.click(within(screen.getByRole('dialog', { name: 'licence' })).getByRole('button', { name: 'close' }));
+        expect(screen.queryByRole('dialog', { name: 'licence' })).not.toBeInTheDocument();
+      } finally {
+        navItems.pop();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('keeps the folded sidebar while it lists a workspace no suite ships', async () => {
+      useWebUIContractPages.mockReturnValue({ pages: [], workspaces: [sceneWorkspace('dev_ui', '开发中的场景')], loading: false, error: null, refetch: vi.fn() });
+      useSceneSuiteUpdates.mockReturnValue({ hasUnseenSuites: false, suites: [] });
+      await act(async () => { renderWithSlot('/scenes/suites'); });
+      expect(aside()).not.toHaveClass('lg:hidden');
+      expect(within(aside()).getByRole('link', { name: '开发中的场景' })).toBeInTheDocument();
+      expect(screen.getByTestId('account-slot')).toBeEmptyDOMElement();
+    });
   });
 
   it('offers the pin menu right after the tabs, and only when a scene can be pinned', () => {
