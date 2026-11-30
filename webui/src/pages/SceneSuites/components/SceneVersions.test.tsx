@@ -24,7 +24,52 @@ const CHECK: SceneUpdateCheck = {
   ],
 } as unknown as SceneUpdateCheck;
 
+const terms = () => screen.getAllByRole('term').map((term) => term.textContent);
+
 describe('SceneVersions', () => {
+  it('leaves the versions to the card: the info box lists only the source and the install path', () => {
+    render(<SceneVersions suite={SUITE} detail={{ ...DETAIL, installPath: '/srv/flocks/scenes/demo' }} check={null} onSavePrepared={vi.fn()} />);
+    expect(terms()).toEqual(['versions.source', 'versions.installPath']);
+    expect(screen.getByText('/srv/flocks/scenes/demo')).toBeInTheDocument();
+    expect(screen.getByText('versions.current v1.0.0')).toBeInTheDocument();
+    expect(screen.getByText('versions.updatableTo')).toBeInTheDocument();
+    expect(screen.getByText('versions.newVersion')).toBeInTheDocument();
+  });
+
+  it('shows the version an install would bring on the card of a scene not installed', () => {
+    const suite = { ...SUITE, installed: false, state: 'available', installedVersion: null } as unknown as HubSceneSuite;
+    render(<SceneVersions suite={suite} detail={{ ...DETAIL, suite, installedVersion: null }} check={null} onSavePrepared={vi.fn()} />);
+    expect(terms()).toEqual(['versions.source']);
+    expect(screen.getByText('versions.installable v1.1.0')).toBeInTheDocument();
+    expect(screen.queryByText(/versions\.current/)).not.toBeInTheDocument();
+  });
+
+  it('calls an installed scene up to date when the catalog has no other version', () => {
+    const suite = { ...SUITE, state: 'installed', installedVersion: '1.1.0' } as unknown as HubSceneSuite;
+    render(<SceneVersions suite={suite} detail={{ ...DETAIL, suite, installedVersion: '1.1.0' }} check={null} onSavePrepared={vi.fn()} />);
+    expect(screen.getByText('versions.current v1.1.0')).toBeInTheDocument();
+    expect(screen.getByText('versions.upToDate')).toBeInTheDocument();
+    expect(screen.queryByText(/versions\.localVersion/)).not.toBeInTheDocument();
+  });
+
+  it('keeps the catalog version on the card of an incomplete install whose catalog moved on', () => {
+    // A new version adding a required component leaves the suite partial, not updatable.
+    const suite = { ...SUITE, state: 'partial', installedVersion: '1.0.0' } as unknown as HubSceneSuite;
+    render(<SceneVersions suite={suite} detail={{ ...DETAIL, suite }} check={null} onSavePrepared={vi.fn()} />);
+    expect(screen.getByText('versions.current v1.0.0')).toBeInTheDocument();
+    expect(screen.getByText('versions.localVersion v1.1.0')).toBeInTheDocument();
+    expect(screen.queryByText('versions.upToDate')).not.toBeInTheDocument();
+  });
+
+  it('says the installed version was not recorded and still shows the catalog version', () => {
+    // Its workspace installed on its own: partial, the suite's own version never recorded.
+    const suite = { ...SUITE, version: '1.0.3', state: 'partial', installedVersion: null } as unknown as HubSceneSuite;
+    render(<SceneVersions suite={suite} detail={{ ...DETAIL, suite, localVersion: '1.0.3', installedVersion: null }} check={null} onSavePrepared={vi.fn()} />);
+    expect(screen.getByText('versions.current versions.notRecorded')).toBeInTheDocument();
+    expect(screen.getByText('versions.localVersion v1.0.3')).toBeInTheDocument();
+    expect(screen.queryByText('versions.upToDate')).not.toBeInTheDocument();
+  });
+
   it('takes a secret the new version adds in a password field and hands it apart from the plain values', async () => {
     const onSavePrepared = vi.fn().mockResolvedValue(undefined);
     render(<SceneVersions suite={SUITE} detail={DETAIL} check={CHECK} onSavePrepared={onSavePrepared} />);

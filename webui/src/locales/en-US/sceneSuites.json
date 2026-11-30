@@ -195,12 +195,11 @@
   },
   "versions": {
     "localVersion": "Local version",
-    "installedVersion": "Installed version",
     "source": "Source",
     "installPath": "Install path",
-    "notInstalled": "Not installed",
     "notRecorded": "Not recorded",
     "current": "Current version",
+    "installable": "Available version",
     "updatableTo": "Update to {{version}}",
     "newVersion": "New version",
     "upToDate": "Up to date",
@@ -229,7 +228,6 @@
       "failed": "Failed",
       "cancelled": "Cancelled"
     },
-    "noLocalResource": "The local catalog has no usable resources for this scene",
     "prepareSecretPlaceholder": "Enter the secret (kept in the secret store, used once the update succeeds)"
   },
   "workbench": {
