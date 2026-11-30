@@ -42,13 +42,19 @@ class ModelActivity:
     async def start(self, request_input: Optional[dict[str, Any]] = None) -> None:
         if self.current is not None:
             return
+        started = int(time.time() * 1000)
+        opens_request = self.request_part is None
         self.current = StepStartPart(
             sessionID=self.session_id,
             messageID=self.message_id,
-            time=PartTime(start=int(time.time() * 1000)),
+            time=PartTime(start=started),
             requestInput=request_input,
+            # The request is told by its timing from the first write: its input
+            # may not be kept (sealed agent, failed capture, a runtime's choice).
+            modelTiming=({"requestStart": started, "firstOutput": None, "lastOutput": None, "finished": False}
+                         if opens_request else None),
         )
-        if self.request_part is None:
+        if opens_request:
             self.request_part = self.current
         await self._save(self.current)
 

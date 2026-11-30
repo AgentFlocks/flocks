@@ -1729,14 +1729,17 @@ async def get_session(sessionID: str, request: Request) -> SessionDetailResponse
 @router.get("/{sessionID}/trajectory/{messageID}/requests/{partID}", summary="Read a recorded model request")
 async def get_trajectory_request(sessionID: str, messageID: str, partID: str, request: Request) -> Dict[str, Any]:
     from flocks.session.message import Message
+    from flocks.session.trajectory import sealed_agent_names
 
     current_user = require_user(request)
     session = await _get_session_by_id_unfiltered(sessionID)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
     _require_session_read_access(session, current_user)
-    message = await Message.get_with_parts(sessionID, messageID)
-    if message:
+    # One message's parts only: the full read hydrates every message of the
+    # session, each with its own recorded request, into the cache.
+    message = await Message.get_with_parts_lazy(sessionID, messageID)
+    if message and getattr(message.info, "agent", None) not in await sealed_agent_names():
         for part in message.parts:
             if part.id == partID and part.type == "step-start" and part.requestInput is not None:
                 return part.requestInput

@@ -22,7 +22,15 @@ def _timing(time: dict[str, Any], start_key: str = "start", end_key: str = "end"
     }
 
 
-def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
+async def sealed_agent_names() -> frozenset[str]:
+    """Agents whose prompt is never shown: requests recorded for them before
+    capture skipped them still hold that prompt, so they are not offered."""
+    from flocks.agent.registry import Agent
+
+    return frozenset(agent.name for agent in await Agent.list() if getattr(agent, "prompt_protected", False))
+
+
+def project_records(messages: list[MessageWithParts], sealed_agents: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
     records = []
     turn_id = None
     for message in messages:
@@ -63,7 +71,8 @@ def project_records(messages: list[MessageWithParts]) -> list[dict[str, Any]]:
                 "error": info.get("error"),
                 "input": None,
                 "requestRef": ({"messageID": info["id"], "partID": final_request["id"]}
-                               if final_request.get("requestInput") is not None else None),
+                               if final_request.get("requestInput") is not None
+                               and info.get("agent") not in sealed_agents else None),
                 "modelTiming": final_request.get("modelTiming") or (
                     {"requestStart": final_request["time"]["start"], "firstOutput": None,
                      "lastOutput": None, "finished": False}
@@ -120,7 +129,7 @@ async def read_trajectory(session_id: str, *, before: str | None = None, limit: 
         turn_id = getattr(info, "parentID", None) or current_turn or info.id
         if turn_id not in turn_numbers:
             turn_numbers[turn_id] = len(turn_numbers) + 1
-    records = project_records(messages)
+    records = project_records(messages, await sealed_agent_names())
     for record in records:
         record["turnNumber"] = turn_numbers.get(record["turnID"])
     return {

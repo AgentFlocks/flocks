@@ -5185,10 +5185,13 @@ class SessionRunner:
             from flocks.session.request_snapshot import build_request_snapshot
             request_input = None
             try:
-                request_input = build_request_snapshot(
-                    messages=messages, tools=provider_tools, options=provider_options,
-                    provider_id=self.provider_id, model_id=self.model_id,
-                )
+                # A sealed agent's prompt is never shown through the API; its
+                # requests carry that prompt, so only their timing is kept.
+                if not getattr(agent, "prompt_protected", False):
+                    request_input = build_request_snapshot(
+                        messages=messages, tools=provider_tools, options=provider_options,
+                        provider_id=self.provider_id, model_id=self.model_id,
+                    )
             except Exception as exc:
                 log.warn("trajectory.request_capture_failed", {"error_type": type(exc).__name__})
             await model_activity.start(request_input=request_input)

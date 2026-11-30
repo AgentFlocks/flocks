@@ -36,12 +36,23 @@ def build_request_snapshot(*, messages: list[Any], tools: Any, options: dict[str
                 return value[:size] + "[truncated]"
             return value
         if isinstance(value, dict):
+            # The runner's image block ({"type": "image", "mimeType", "data"}) and
+            # provider-native ones (Anthropic base64 source, Gemini inline_data)
+            # carry raw base64 with no data: prefix: keep their type only. Only
+            # message content: tool schemas, options and tool arguments keep a
+            # "data" as written.
+            binary = path[:2] == ("messages", "content") and isinstance(value.get("data"), str) and (
+                value.get("type") in ("image", "base64") or key in ("inline_data", "inlineData"))
             result = {}
             for k, v in value.items():
                 if remaining <= 0:
                     truncated = True
                     result["_truncated"] = True
                     break
+                if binary and k == "data":
+                    redacted = True
+                    result[k] = "[inline binary omitted]"
+                    continue
                 result[str(k)] = copy(v, str(k), (*path, str(k)))
             return result
         if isinstance(value, (list, tuple)):
