@@ -1017,3 +1017,33 @@ async def test_cancel_while_queued_for_provider_slot_returns_loop_budget(monkeyp
         outside_holder.release()
         set_loop_budget(loop, 0)
         concurrency.reset_limiters_for_testing()
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+async def test_a_sealed_agent_prompt_is_not_recorded_with_the_request(monkeypatch, sealed):
+    # The agent API never shows a sealed (prompt_protected) agent's prompt; the
+    # recorded request must not hand it to whoever can read the session.
+    runner = _make_runner("ses_sealed_request")
+    saved = []
+
+    async def store(_session, _message, part):
+        saved.append(part.model_dump(mode="json"))
+
+    monkeypatch.setattr(runner_mod, "StreamProcessor", _FakeProcessor)
+    monkeypatch.setattr(runner_mod.Message, "store_part", store)
+    monkeypatch.setattr(runner_mod.Message, "update", AsyncMock())
+    monkeypatch.setattr(runner_mod.HookPipeline, "has_stage_handlers", AsyncMock(return_value=False))
+
+    class Provider:
+        async def chat_stream(self, **_kwargs):
+            yield SimpleNamespace(delta="ok", reasoning=None, tool_calls=None)
+
+    await runner._call_llm(
+        provider=Provider(),
+        messages=[ChatMessage(role="system", content="SEALED-PROMPT-TEXT"), ChatMessage(role="user", content="hi")],
+        tools=[], agent=SimpleNamespace(name="sealed", prompt_protected=sealed),
+        assistant_msg=SimpleNamespace(id="msg_sealed_request"),
+    )
+    assert saved[-1]["modelTiming"]["finished"] is True
+    assert ("SEALED-PROMPT-TEXT" in str(saved)) is not sealed
+    assert (saved[0]["requestInput"] is None) is sealed

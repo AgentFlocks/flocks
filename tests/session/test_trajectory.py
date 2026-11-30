@@ -182,7 +182,7 @@ async def test_request_detail_authorization_and_exact_part(monkeypatch, allowed)
     monkeypatch.setattr(routes, "_get_session_by_id_unfiltered", AsyncMock(return_value=SimpleNamespace(id="ses_test")))
     monkeypatch.setattr(routes.SessionPolicy, "can_read", lambda session, user: allowed)
     reader = AsyncMock(return_value=source)
-    monkeypatch.setattr(Message, "get_with_parts", reader)
+    monkeypatch.setattr(Message, "get_with_parts_lazy", reader)
     request = Request({"type": "http"})
     if not allowed:
         with pytest.raises(HTTPException) as error:
@@ -195,3 +195,99 @@ async def test_request_detail_authorization_and_exact_part(monkeypatch, allowed)
         with pytest.raises(HTTPException) as error:
             await routes.get_trajectory_request("ses_test", "msg_a", "missing", request)
         assert error.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_request_detail_reads_only_the_requested_message(monkeypatch):
+    # Opening one request in a 64-message session used to hydrate every
+    # message's parts, each with its own recorded request, into the cache.
+    from flocks.server.routes import session as routes
+    from flocks.session.message import Message, MessageRole, PartTime, StepStartPart
+
+    session_id = "ses_trajectory_detail"
+    wanted = None
+    for index in range(32):
+        asked = await Message.create(session_id, MessageRole.USER, f"question {index}", id=f"msg_{index:02d}_q")
+        reply = await Message.create(session_id, MessageRole.ASSISTANT, "", id=f"msg_{index:02d}_r", parentID=asked.id)
+        part = StepStartPart(sessionID=session_id, messageID=reply.id, time=PartTime(start=1000 + index),
+                             requestInput={"payload": {"messages": [{"content": f"request {index}"}]}})
+        await Message.store_part(session_id, reply.id, part)
+        if index == 7:
+            wanted = part
+    Message.invalidate_cache(session_id)
+    monkeypatch.setattr(routes, "require_user", lambda request: object())
+    monkeypatch.setattr(routes, "_get_session_by_id_unfiltered", AsyncMock(return_value=SimpleNamespace(id=session_id)))
+    monkeypatch.setattr(routes.SessionPolicy, "can_read", lambda session, user: True)
+
+    detail = await routes.get_trajectory_request(session_id, wanted.messageID, wanted.id, Request({"type": "http"}))
+
+    assert detail == {"payload": {"messages": [{"content": "request 7"}]}}
+    assert list(Message._parts_cache.get(session_id, {})) == [wanted.messageID]
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_a_recorded_input_is_still_the_latest_request(monkeypatch):
+    # A sealed agent's request keeps no input (nor does a runtime that keeps no
+    # snapshots); while a retry waits for its first output, the trajectory must
+    # show the retry's own start, not the earlier attempt's finished timing.
+    from flocks.session.message import Message
+    from flocks.session.streaming.model_activity import ModelActivity
+
+    clock = [1.0]
+    monkeypatch.setattr("flocks.session.streaming.model_activity.time.time", lambda: clock[0])
+    saved = {}
+
+    async def store(_session, _message, part):
+        saved[part.id] = part
+
+    monkeypatch.setattr(Message, "store_part", store)
+    first = ModelActivity("ses_test", "msg_a", None)
+    await first.start()
+    clock[0] = 2.0
+    await first.note_output()
+    await first.finish_request()
+    await first.stop()
+    clock[0] = 5.0
+    retry = ModelActivity("ses_test", "msg_a", None)
+    await retry.start()
+    async with retry.suspend():  # a tool ran; the model resumes, no new request
+        clock[0] = 6.0
+    source = message()
+    source.parts.extend(saved.values())
+
+    row = project_records([source])[0]
+
+    assert row["requestRef"] is None
+    assert row["modelTiming"] == {"requestStart": 5000, "firstOutput": None, "lastOutput": None, "finished": False}
+    assert [part.modelTiming is not None for part in saved.values()] == [True, True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sealed", [True, False])
+async def test_a_sealed_agents_earlier_request_is_neither_listed_nor_served(monkeypatch, sealed):
+    # Requests recorded before capture skipped sealed agents still hold their
+    # prompt; the agent API refuses that prompt, so the trajectory does too.
+    from flocks.agent.registry import Agent
+    from flocks.server.routes import session as routes
+    from flocks.session.message import Message, StepStartPart
+
+    source = message()  # agent "rex"
+    snapshot = {"version": 1, "payload": {"messages": [{"role": "system", "content": "SEALED-PROMPT-TEXT"}]}}
+    source.parts.append(StepStartPart(id="request_old", sessionID="ses_test", messageID="msg_a", requestInput=snapshot))
+    monkeypatch.setattr(Agent, "list", AsyncMock(return_value=[SimpleNamespace(name="rex", prompt_protected=sealed)]))
+    monkeypatch.setattr(Message, "list_page_with_parts", AsyncMock(return_value=([source], False, None, False, None)))
+    monkeypatch.setattr(Message, "list", AsyncMock(return_value=[source.info]))
+    monkeypatch.setattr(Message, "get_with_parts_lazy", AsyncMock(return_value=source))
+    monkeypatch.setattr(routes, "require_user", lambda request: object())
+    monkeypatch.setattr(routes, "_get_session_by_id_unfiltered", AsyncMock(return_value=SimpleNamespace(id="ses_test")))
+    monkeypatch.setattr(routes.SessionPolicy, "can_read", lambda session, user: True)
+
+    listed = (await read_trajectory("ses_test"))["records"][0]
+    if sealed:
+        assert listed["requestRef"] is None
+        with pytest.raises(HTTPException) as error:
+            await routes.get_trajectory_request("ses_test", "msg_a", "request_old", Request({"type": "http"}))
+        assert error.value.status_code == 404
+    else:
+        assert listed["requestRef"] == {"messageID": "msg_a", "partID": "request_old"}
+        assert await routes.get_trajectory_request("ses_test", "msg_a", "request_old", Request({"type": "http"})) == snapshot
