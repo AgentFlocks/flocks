@@ -26,7 +26,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } fro
 import type { ComponentType, CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { onboardingAPI } from '@/api/onboarding';
-import { useTokenPolicyNotice } from '@/hooks/useTokenPolicyNotice';
 
 const SIDEBAR_COLLAPSED_KEY = 'flocks_layout_sidebar_collapsed';
 
@@ -52,7 +51,6 @@ function readSidebarCollapsed(): boolean {
 const OnboardingModal = lazyLayoutComponent(() => import('@/components/common/OnboardingModal'));
 const UpdateModal = lazyLayoutComponent(() => import('@/components/common/UpdateModal'), ['update']);
 const NotificationModal = lazyLayoutComponent(() => import('@/components/common/NotificationModal'), ['notification']);
-const TokenPolicyNotice = lazyLayoutComponent(() => import('@/components/common/TokenPolicyNotice'), ['notification']);
 import { DEFAULT_UPDATE_CHANNEL, checkUpdate, getCurrentRelease, noteOlderBackend, type VersionInfo } from '@/api/update';
 import { enterpriseUpgradeApi, enterpriseVersionInfo } from '@/api/enterpriseUpgrade';
 import { isServiceRefusal } from '@/utils/error';
@@ -304,7 +302,6 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   // while the dialog was open filled the cache and silently turned the forced
   // check off under it.
   const [updateCheckForced, setUpdateCheckForced] = useState(false);
-  const tokenPolicy = useTokenPolicyNotice(user?.id, onboardingOpen || updateState === 'visible');
   const handleUpdatePresented = useCallback(() => {
     if (document.visibilityState === 'visible') setUpdateState('visible');
   }, []);
@@ -651,7 +648,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const allNotifications = updateNotification
     ? [...notifications, updateNotification].sort((a, b) => a.priority - b.priority)
     : notifications;
-  const visibleNotifications = tokenPolicy.ready && !tokenPolicy.notice && backendNotificationsReady && currentReleaseReady && updateNotificationReady && !onboardingOpen && updateState === 'idle' && allNotifications.length > 0
+  const visibleNotifications = backendNotificationsReady && currentReleaseReady && updateNotificationReady && !onboardingOpen && updateState === 'idle' && allNotifications.length > 0
     ? allNotifications
     : [];
 
@@ -1322,16 +1319,13 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
       <LazyLoadErrorBoundary mode="overlay">
         <Suspense fallback={null}>
           {onboardingOpen && <OnboardingModal onClose={handleCloseOnboarding} />}
-          {tokenPolicy.notice && !onboardingOpen && updateState !== 'visible' && (
-            <TokenPolicyNotice onClose={tokenPolicy.close} onPresented={tokenPolicy.onPresented} />
-          )}
         </Suspense>
         {/* One boundary per modal. Sharing a single Suspense meant that whenever
             one of these chunks started loading, the fallback replaced the others
             -- so a notification arriving while the update dialog was open blanked
             the dialog out from under the reader. */}
         <Suspense fallback={null}>
-          {updateState !== 'idle' && (updateState === 'visible' || (tokenPolicy.ready && !tokenPolicy.notice && !onboardingOpen)) && (
+          {updateState !== 'idle' && (updateState === 'visible' || !onboardingOpen) && (
             <UpdateModal
               initialInfo={updateInfo}
               forceInitialCheck={updateCheckForced || updateInfo === null}
