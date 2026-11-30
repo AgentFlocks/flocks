@@ -28,6 +28,8 @@ export interface SandboxSetup {
 export interface SandboxConfig {
   /** `sandbox.mode` is on: tools run in a Docker container. */
   enabled: boolean;
+  /** Whether to show this preference. Omitted by earlier servers. */
+  visible?: boolean;
   /** Whether this server's Docker can run the sandbox, and Docker's own line when it cannot. */
   engine: {
     state: SandboxEngineState;

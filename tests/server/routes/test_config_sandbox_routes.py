@@ -8,6 +8,7 @@ import socket
 import stat
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import status
@@ -103,6 +104,7 @@ async def test_get_reports_mode_and_docker_status(client: AsyncClient, config_fi
     assert resp.status_code == status.HTTP_200_OK, resp.text
     assert resp.json() == {
         "enabled": False,
+        "visible": True,
         "engine": {"state": "not_installed", "version": None, "detail": None},
         "image": "python:slim",
         "imageState": "unknown",
@@ -115,6 +117,57 @@ async def test_get_reports_mode_and_docker_status(client: AsyncClient, config_fi
     # Looking changes nothing and prepares nothing.
     assert _steps(docker_stub) == ["probe"]
     assert config_file._read_raw()["sandbox"]["mode"] == "off"
+
+
+@pytest.mark.parametrize(
+    ("platform", "deployment", "visible"),
+    [
+        ("linux", "managed", True),
+        ("win32", "managed", False),
+        ("darwin", "managed", False),
+        ("win32", "source", True),
+        ("darwin", "source", True),
+    ],
+)
+async def test_sandbox_preference_visibility_depends_on_the_managed_server_platform(
+    client: AsyncClient, config_file, docker_stub, monkeypatch, platform, deployment, visible
+):
+    from flocks.server.routes import config as config_routes
+    from flocks.updater import deploy
+
+    monkeypatch.setattr(config_routes, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(deploy, "detect_deploy_mode", lambda: deployment)
+
+    resp = await client.get("/api/config/sandbox")
+
+    assert resp.status_code == status.HTTP_200_OK, resp.text
+    assert resp.json()["visible"] is visible
+    assert resp.json()["engine"]["state"] == engine.ENGINE_READY
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+async def test_a_managed_server_off_linux_keeps_showing_sandbox_mode_while_it_is_on(
+    client: AsyncClient, config_file, docker_stub, monkeypatch, platform
+):
+    """Turned on there before (or carried over in flocks.json), it is still in effect: with Docker
+    gone every bash/read/write is refused, and the switch is the one place it is seen and turned off."""
+    from flocks.server.routes import config as config_routes
+    from flocks.updater import deploy
+
+    data = config_file._read_raw()
+    data["sandbox"]["mode"] = "on"
+    config_file._write_raw(data)
+    monkeypatch.setattr(config_routes, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(deploy, "detect_deploy_mode", lambda: "managed")
+    docker_stub["probe"] = SandboxEngineStatus(state=engine.ENGINE_NOT_RUNNING, image="python:slim")
+
+    resp = await client.get("/api/config/sandbox")
+    assert resp.status_code == status.HTTP_200_OK, resp.text
+    assert (resp.json()["enabled"], resp.json()["visible"]) == (True, True)
+
+    resp = await client.patch("/api/config/sandbox", json={"enabled": False})
+    assert resp.status_code == status.HTTP_200_OK, resp.text
+    assert (resp.json()["enabled"], resp.json()["visible"]) == (False, False)
 
 
 async def test_enabling_checks_that_a_sandbox_runs_then_writes_only_the_mode(

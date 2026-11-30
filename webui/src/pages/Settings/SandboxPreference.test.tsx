@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import SandboxPreference from './SandboxPreference';
 import { ToastProvider } from '@/components/common/Toast';
@@ -46,6 +46,7 @@ function renderPreference() {
 }
 
 const theSwitch = () => screen.getByRole('switch', { name: 'sandboxMode' });
+const querySwitch = () => screen.queryByRole('switch', { name: 'sandboxMode' });
 
 describe('SandboxPreference', () => {
   beforeEach(() => {
@@ -58,9 +59,7 @@ describe('SandboxPreference', () => {
     sandboxConfigApi.update.mockResolvedValue(sandbox({ enabled: true }));
     renderPreference();
 
-    // Not usable until the server has answered.
-    expect(theSwitch()).toBeDisabled();
-    expect(screen.getByText('sandboxChecking')).toBeInTheDocument();
+    expect(querySwitch()).not.toBeInTheDocument();
 
     expect(await screen.findByText('sandboxReady {"version":"29.10.1","image":"python:slim"}')).toBeInTheDocument();
     expect(theSwitch()).toBeEnabled();
@@ -71,6 +70,16 @@ describe('SandboxPreference', () => {
     await waitFor(() => expect(theSwitch()).toHaveAttribute('aria-checked', 'true'));
     expect(sandboxConfigApi.update).toHaveBeenCalledWith(true);
     expect(await screen.findByText('sandboxEnabled')).toBeInTheDocument();
+  });
+
+  it('keeps the whole preference hidden when the server marks it invisible', async () => {
+    let finish: (value: SandboxConfig) => void = () => {};
+    sandboxConfigApi.get.mockReturnValue(new Promise<SandboxConfig>((resolve) => { finish = resolve; }));
+    const { container } = renderPreference();
+
+    expect(querySwitch()).not.toBeInTheDocument();
+    await act(async () => finish(sandbox({ visible: false, enabled: true })));
+    expect(container).toBeEmptyDOMElement();
   });
 
   it('says the first enabling takes a while, while the image is loaded', async () => {
@@ -268,7 +277,9 @@ describe('SandboxPreference', () => {
     renderPreference();
 
     expect(await screen.findByText('sandboxLoadFailed 配置服务暂时不可用')).toBeInTheDocument();
-    expect(theSwitch()).toBeDisabled();
+    // In its row, under its title, like every other preference; only the switch is left out.
+    expect(screen.getByRole('heading', { name: 'sandboxMode' })).toBeInTheDocument();
+    expect(querySwitch()).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: 'sandboxRecheck' }));
 
