@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 SceneOrigin = Literal["builtin", "custom"]
@@ -191,6 +191,15 @@ class SceneGroups(BaseModel):
 
     groups: list[SceneGroup] = Field(default_factory=list)
     members: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("groups")
+    @classmethod
+    def _each_group_once(cls, groups: list[SceneGroup]) -> list[SceneGroup]:
+        # The order route once stored a group named twice in an order as two copies: it reads once.
+        once: dict[str, SceneGroup] = {}
+        for group in groups:
+            once.setdefault(group.id, group)
+        return list(once.values())
 
 
 class ScenePins(BaseModel):

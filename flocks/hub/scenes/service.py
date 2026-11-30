@@ -1984,6 +1984,10 @@ async def rename_group(user: Any, group_id: str, name: str) -> GroupsView:
 
 
 async def reorder_groups(user: Any, group_ids: list[str]) -> GroupsView:
+    # Each group is named once: a repeat would be stored as a second copy of the group.
+    if len(set(group_ids)) != len(group_ids):
+        raise SceneError(422, "分组顺序里有重复的分组", "scene_group_order_invalid")
+
     def change(groups: SceneGroups) -> SceneGroups:
         by_id = {group.id: group for group in groups.groups}
         ordered = [by_id[group_id] for group_id in group_ids if group_id in by_id]
