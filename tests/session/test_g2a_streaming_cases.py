@@ -431,9 +431,10 @@ async def test_sandbox_meta_only_for_sandboxed_tools():
     runtime.tool_policy_metadata = {"mode": "sandbox"}
     proc._sandbox_runtime_cache = runtime
     proc._sandbox_config_cache = MagicMock()
-    grep_meta = await proc._resolve_sandbox_meta("grep")
-    assert grep_meta["blocked"] is False
-    assert grep_meta["extra"] == {"sandbox_tool_policy": {"mode": "sandbox"}}
+    # grep works on files: it gets the sandbox like bash (B02, 2026-11-30); a web search does not.
+    search_meta = await proc._resolve_sandbox_meta("websearch")
+    assert search_meta["blocked"] is False
+    assert search_meta["extra"] == {"sandbox_tool_policy": {"mode": "sandbox"}}
     sandbox_ctx = MagicMock()
     sandbox_ctx.container_name = "c1"
     sandbox_ctx.workspace_dir = "/ws"
@@ -447,6 +448,8 @@ async def test_sandbox_meta_only_for_sandboxed_tools():
     assert bash_meta["extra"]["sandbox_tool_policy"] == {"mode": "sandbox"}
     assert bash_meta["extra"]["sandbox"]["container_name"] == "c1"
     assert bash_meta["extra"]["sandbox"]["workspace_dir"] == "/ws"
+    grep_meta = await proc._resolve_sandbox_meta("grep")
+    assert grep_meta["extra"]["sandbox"]["workspace_dir"] == "/ws"
 
 
 # ---------------------------------------------------------------------------

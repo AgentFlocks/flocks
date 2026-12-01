@@ -447,3 +447,15 @@ async def resolve_tool_path(
         worktree=resolved_worktree,
         sandbox_root=normalize_user_path(sandbox_root) if sandbox_root else None,
     )
+
+
+async def sandbox_held_path(ctx: Optional[ToolContext], path: str) -> str:
+    """*path* as a tool may open it: inside the sandbox's workspace when the call runs in one.
+
+    Raises ``ValueError`` (from :func:`resolve_tool_path`) for a path outside
+    the workspace; without a sandbox the path is returned unchanged.
+    """
+    sandbox = ctx.extra.get("sandbox") if ctx is not None and ctx.extra else None
+    if not (isinstance(sandbox, dict) and sandbox.get("workspace_dir")):
+        return path
+    return (await resolve_tool_path(ctx, path)).resolved_path

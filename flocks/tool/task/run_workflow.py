@@ -30,6 +30,7 @@ from flocks.workflow.execution_store import (
     resolve_execution_outcome,
 )
 from flocks.workflow.fs_store import read_workflow_from_fs, resolve_workflow_id_from_source
+from flocks.tool.path_utils import sandbox_held_path
 from flocks.tool.truncation import truncate_output
 
 
@@ -504,7 +505,10 @@ async def run_workflow_tool(
             # json.loads decoded a JSON-encoded string, e.g. the AI double-encoded the
             # path: workflow='"/path/to/workflow.json"' → parsed='/path/to/workflow.json'.
             # Use the decoded string (no surrounding quotes) as the file path.
-            p = Path(parsed).expanduser()
+            try:
+                p = Path(await sandbox_held_path(ctx, parsed)).expanduser()
+            except ValueError as exc:
+                return ToolResult(success=False, error=str(exc))
             if p.exists() and p.is_file():
                 workflow_source = p
             else:
@@ -536,7 +540,10 @@ async def run_workflow_tool(
                 workflow_source["id"] = registered_workflow_id
                 raw = registered_workflow_id
             else:
-                p = Path(raw).expanduser()
+                try:
+                    p = Path(await sandbox_held_path(ctx, raw)).expanduser()
+                except ValueError as exc:
+                    return ToolResult(success=False, error=str(exc))
                 if p.exists() and p.is_file():
                     workflow_source = p
                 else:

@@ -1570,10 +1570,9 @@ class StreamProcessor:
         """
         result: Dict[str, Any] = {"blocked": False, "error": None, "extra": {}}
         try:
-            from flocks.sandbox.context import resolve_sandbox_context
             from flocks.sandbox.config import resolve_sandbox_config_for_agent
             from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
-            from flocks.sandbox.types import BashSandboxConfig
+            from flocks.sandbox.tool_context import tool_sandbox_meta
 
             if self._sandbox_runtime_cache is None:
                 config_data = await self._load_config_data()
@@ -1600,18 +1599,13 @@ class StreamProcessor:
                     agent_id=self.agent.name,
                 )
 
-            # Sandbox metadata is needed for sandbox-aware tools, including workflow
-            # entrypoint so workflow runtime can execute python nodes in sandbox.
-            if tool_name not in {"bash", "read", "write", "edit", "run_workflow"}:
-                return result
-
-            # Sandbox mode is on for this call. Without a sandbox in its
-            # context the tool would do its work on the server itself, so a
-            # sandbox that cannot be prepared (Docker stopped, the image
-            # missing on an offline machine) refuses the call instead. The
-            # failure is not cached: the next call tries again.
-            try:
+            # Which tools get the sandbox, and refusing the call when none can
+            # be prepared, is shared with the tool HTTP route. A failure is
+            # not cached: the next call tries again.
+            async def sandbox_context():
                 if not self._sandbox_context_resolved:
+                    from flocks.sandbox.context import resolve_sandbox_context
+
                     config_data = await self._load_config_data()
                     self._sandbox_context_cache = await resolve_sandbox_context(
                         config_data=config_data,
@@ -1621,41 +1615,14 @@ class StreamProcessor:
                         workspace_dir=self._workspace_dir,
                     )
                     self._sandbox_context_resolved = True
-                sandbox_ctx = self._sandbox_context_cache
-                failure = None if sandbox_ctx else "no sandbox was prepared"
-            except Exception as e:
-                log.warn("stream.sandbox.unavailable", {"tool": tool_name, "error": str(e)})
-                sandbox_ctx = None
-                from flocks.sandbox.engine import docker_reason
+                return self._sandbox_context_cache
 
-                failure = docker_reason(str(e)) or type(e).__name__
-            if not sandbox_ctx:
-                result["blocked"] = True
-                result["error"] = (
-                    "Sandbox mode is on, but the sandbox could not be prepared; "
-                    f"the tool was not run on the host. ({failure})"
-                )
-                return result
-
-            sandbox = BashSandboxConfig(
-                container_name=sandbox_ctx.container_name,
-                workspace_dir=sandbox_ctx.workspace_dir,
-                container_workdir=sandbox_ctx.container_workdir,
-                env=sandbox_ctx.docker.env,
+            return await tool_sandbox_meta(
+                tool_name,
+                runtime=runtime,
+                sandbox_config=self._sandbox_config_cache,
+                sandbox_context=sandbox_context,
             )
-            result["extra"]["sandbox"] = {
-                **sandbox.model_dump(exclude_none=True),
-                "workspace_access": sandbox_ctx.workspace_access,
-                "agent_workspace_dir": sandbox_ctx.agent_workspace_dir,
-            }
-            elevated_cfg = getattr(self._sandbox_config_cache, "elevated", None)
-            if elevated_cfg and elevated_cfg.enabled:
-                elevated_tools = elevated_cfg.tools or ["bash"]
-                result["extra"]["sandbox_elevated"] = {
-                    "enabled": True,
-                    "tools": elevated_tools,
-                }
-            return result
         except Exception as e:
             log.warn("stream.sandbox.resolve_failed", {"tool": tool_name, "error": str(e)})
             return result

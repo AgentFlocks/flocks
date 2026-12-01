@@ -1122,3 +1122,27 @@ def _build_base_permissions(user_perms, cli_overrides):
         },
     })
     return merge(defaults, user_perms, cli_overrides)
+
+
+# Agents a tool reaches host paths as by name alone, whatever their current
+# definition says (flocks.tool.path_utils: self-improve's user skill root).
+_HOST_PATH_AGENTS = frozenset({"self-improve"})
+
+
+async def may_act_as(agent_name: str, user: Any) -> bool:
+    """Whether the HTTP caller *user* may have tools run as agent *agent_name*.
+
+    A hidden agent is the system's own, and self-improve reaches host paths
+    from a sandbox that no other agent does (by name: also once disabled or
+    made visible). Only an admin may run tools as one, or an in-process caller
+    without an HTTP user. A session can carry such an agent (the agent test
+    entry creates one for any agent), so a caller's write access to the
+    session is not enough.
+    """
+    if user is None or getattr(user, "role", None) == "admin":
+        return True
+    name = str(agent_name or "").strip()
+    if name in _HOST_PATH_AGENTS:
+        return False
+    info = await Agent.get(name)
+    return not (info is not None and info.hidden)
