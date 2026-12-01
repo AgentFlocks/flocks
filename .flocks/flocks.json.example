@@ -2,6 +2,7 @@
   "provider": {},
   "default_models": {
     "default_parameters": {
+      "enable_thinking": true,
       "reasoning_effort": "high"
     }
   },

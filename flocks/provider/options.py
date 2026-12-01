@@ -94,27 +94,37 @@ _PROBED_REASONING_EFFORT: ContextVar[Optional[str]] = ContextVar(
 )
 
 
-def _resolve_reasoning_effort(provider_id: str, model_id: str) -> Optional[str]:
-    """Read the effective reasoning effort from flocks.json."""
-    probed = _PROBED_REASONING_EFFORT.get()
-    if probed is not None:
-        return probed
+def _effective_default_parameters(provider_id: str, model_id: str) -> Dict[str, Any]:
+    """Read model default parameters with their inherited global values."""
     try:
         from flocks.provider.model_manager import get_model_manager
 
-        default_parameters = get_model_manager().get_effective_default_parameters(
+        return get_model_manager().get_effective_default_parameters(
             provider_id,
             model_id,
         )
-        value = default_parameters.get("reasoning_effort")
-        return value.strip().lower() if isinstance(value, str) else None
     except Exception as exc:
-        log.debug("options.reasoning_effort_setting_lookup_failed", {
+        log.debug("options.default_parameters_lookup_failed", {
             "provider_id": provider_id,
             "model_id": model_id,
             "error": str(exc),
         })
-        return None
+        return {}
+
+
+def _resolve_reasoning_effort(
+    provider_id: str,
+    model_id: str,
+    default_parameters: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Read the effective reasoning effort from flocks.json."""
+    probed = _PROBED_REASONING_EFFORT.get()
+    if probed is not None:
+        return probed
+    if default_parameters is None:
+        default_parameters = _effective_default_parameters(provider_id, model_id)
+    value = default_parameters.get("reasoning_effort")
+    return value.strip().lower() if isinstance(value, str) else None
 
 
 def _get_reasoning_effort_map(
@@ -666,10 +676,17 @@ def build_provider_options(
         if reasoning_enabled is not None
         else _resolve_reasoning_enabled(provider_id, model_id)
     )
+    default_parameters = None
+    if reasoning_enabled is None:
+        default_parameters = _effective_default_parameters(provider_id, model_id)
+        # An inherited true follows the adapter's automatic reasoning path.
+        # Only an explicit opt-in sends enable_thinking to an unknown gateway.
+        if _coerce_optional_bool(default_parameters.get("enable_thinking")) is False:
+            reasoning_enabled = False
     reasoning_effort = (
         reasoning_effort.strip().lower()
         if isinstance(reasoning_effort, str)
-        else _resolve_reasoning_effort(provider_id, model_id)
+        else _resolve_reasoning_effort(provider_id, model_id, default_parameters)
     )
     configured_extra_body = _resolve_default_extra_body(provider_id, model_id)
     interleaved_enabled = interleaved_capability is not None

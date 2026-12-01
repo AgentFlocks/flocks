@@ -25,6 +25,7 @@ _FALLBACK_CONFIG_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "flocks.json": {
         "default_models": {
             "default_parameters": {
+                "enable_thinking": True,
                 "reasoning_effort": "high",
             },
         },
