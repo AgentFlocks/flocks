@@ -267,8 +267,7 @@ export function opensInTab(suite: HubSceneSuite): boolean {
 }
 
 /**
- * Which icons the card's footer offers (the table has neither uninstall nor delete: they are
- * card actions). A custom scene that is not installed offers 删除 where an installed one offers 卸载.
+ * Which icons the card and list row offer. An uninstalled custom scene can offer 删除.
  */
 export function cardIcons(
   suite: HubSceneSuite,

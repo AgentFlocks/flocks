@@ -176,6 +176,7 @@ function order(): string[] {
 describe('SceneSuitesPage', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    window.localStorage.removeItem('flocks:plugin-view:scene-suites');
     __resetSceneSuiteUpdatesForTesting();
     extensionRegistry.slots = [];
     __resetExtensionSlotCacheForTesting();
@@ -326,7 +327,8 @@ describe('SceneSuitesPage', () => {
     expect(toast.success).toHaveBeenCalledWith('toast.installed');
   });
 
-  it('uninstalls only after the confirmation', async () => {
+  it.each(['cards', 'list'])('uninstalls only after the confirmation in %s view', async (view) => {
+    window.localStorage.setItem('flocks:plugin-view:scene-suites', view);
     renderPage();
     await screen.findByText('device-inspection-名称');
     confirm.mockResolvedValueOnce(false);
@@ -345,7 +347,8 @@ describe('SceneSuitesPage', () => {
       hubAPI.sceneSuites.mockResolvedValue({ data: [DELETABLE, DELETABLE_AVAILABLE, INSTALLED, CUSTOM_NEW] });
     });
 
-    async function openUninstall(): Promise<HTMLElement> {
+    async function openUninstall(view = 'cards'): Promise<HTMLElement> {
+      window.localStorage.setItem('flocks:plugin-view:scene-suites', view);
       renderPage();
       await screen.findByText('custom-old-名称');
       await userEvent.click(within(card('custom-old')).getByRole('button', { name: 'actions.uninstall' }));
@@ -364,8 +367,9 @@ describe('SceneSuitesPage', () => {
       expect(toast.success).toHaveBeenCalledWith('toast.uninstalled');
     });
 
-    it('卸载并删除 uninstalls first, then deletes', async () => {
-      const dialog = await openUninstall();
+    it.each(['cards', 'list'])('卸载并删除 uninstalls first, then deletes in %s view', async (view) => {
+      const dialog = await openUninstall(view);
+      expect(screen.getByTestId('location')).toHaveTextContent(/^\/scenes\/suites$/);
       await userEvent.click(within(dialog).getByRole('radio', { name: /confirm\.uninstallAndDelete/ }));
       await userEvent.click(within(dialog).getByRole('button', { name: 'confirm.uninstallAndDeleteConfirm' }));
       await waitFor(() => expect(sceneSuitesAPI.remove).toHaveBeenCalledWith('custom-old'));
@@ -429,7 +433,8 @@ describe('SceneSuitesPage', () => {
       expect(hubAPI.uninstall).toHaveBeenCalledTimes(1);
     });
 
-    it('deletes a custom scene that is not installed from its card, after a confirmation', async () => {
+    it.each(['cards', 'list'])('deletes an uninstalled custom scene after a confirmation in %s view', async (view) => {
+      window.localStorage.setItem('flocks:plugin-view:scene-suites', view);
       renderPage();
       await screen.findByText('custom-available-名称');
       // Not installed: 删除 where an installed scene has 卸载.
@@ -549,33 +554,36 @@ describe('SceneSuitesPage', () => {
     expect(await screen.findByRole('button', { name: '日常运营' })).toBeInTheDocument();
   });
 
-  it('lists scenes in a table without the uninstall action', async () => {
+  it('offers list removal actions according to the scene state and maintenance permission', async () => {
     window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
+    const deletable = { ...CUSTOM_AVAILABLE, deletable: true };
+    const readOnly = { ...INSTALLED, canMaintain: false };
+    hubAPI.sceneSuites.mockResolvedValue({ data: [deletable, readOnly, CUSTOM_OLD, AVAILABLE, LOCKED, SOON] });
     renderPage();
     const table = await screen.findByRole('table');
-    expect(within(table).getAllByRole('row').length).toBe(ALL.length + 1);
-    expect(within(table).queryByRole('button', { name: 'actions.uninstall' })).toBeNull();
-    window.localStorage.removeItem('flocks:plugin-view:scene-suites');
+    expect(within(table).getAllByRole('row')).toHaveLength(7);
+    expect(within(card(CUSTOM_OLD.id)).getByRole('button', { name: 'actions.uninstall' })).toBeEnabled();
+    expect(within(card(deletable.id)).getByRole('button', { name: 'actions.delete' })).toBeEnabled();
+    expect(within(card(readOnly.id)).getByRole('button', { name: 'actions.uninstall' })).toBeDisabled();
+    for (const suite of [AVAILABLE, LOCKED, SOON]) {
+      expect(within(card(suite.id)).queryByRole('button', { name: /actions\.(uninstall|delete)/ })).toBeNull();
+    }
   });
 
-  it('keeps the table in its box: the name column gives way, the actions stay at the right edge', async () => {
+  it('reflows list rows on narrow screens while keeping the desktop table and its actions', async () => {
     window.localStorage.setItem('flocks:plugin-view:scene-suites', 'list');
     try {
       renderPage();
       const table = await screen.findByRole('table');
-      // The name column takes what the other columns leave: a long description is cut short instead of
-      // widening the table past its box (and the actions out of sight).
-      expect(table.querySelector('tr[data-suite-id] td:nth-child(2)')).toHaveClass('max-w-0');
-      // A narrow window scrolls the table sideways, the actions staying at the right edge; a wide one fits it
-      // to its box, whatever the box (no floor at lg).
-      expect(table).toHaveClass('min-w-[720px]', 'lg:min-w-0');
-      expect(within(table).getByRole('columnheader', { name: 'table.actions' })).toHaveClass('sticky', 'right-0');
-      for (const cell of Array.from(table.querySelectorAll('tr[data-suite-id] td:last-child'))) {
-        expect(cell).toHaveClass('sticky', 'right-0', 'bg-white');
-      }
-      // Hovered, a row that opens keeps one colour across, the fixed cell too, in the dark theme as well.
-      expect(table.querySelector('tr[data-suite-id="device-inspection"] td:last-child'))
-        .toHaveClass('group-hover:bg-gray-50', 'dark:group-hover:bg-[var(--flocks-dark-surface-raised)]');
+      const row = table.querySelector<HTMLElement>('tr[data-suite-id="device-inspection"]')!;
+      const [, name, , enabled, actions] = within(row).getAllByRole('cell');
+      expect(table).toHaveClass('block', 'lg:table');
+      expect(row).toHaveClass('grid', 'lg:table-row');
+      expect(name).toHaveClass('col-span-2', 'lg:max-w-0');
+      expect(enabled).toHaveClass('col-start-1', 'row-start-3');
+      expect(actions).toHaveClass('col-start-2', 'row-start-3', 'lg:sticky', 'lg:right-0');
+      expect(within(actions).getByRole('button', { name: 'actions.editConfig' }).parentElement).toHaveClass('flex-wrap', 'lg:flex-nowrap');
+      expect(within(enabled).getByRole('switch')).toBeInTheDocument();
     } finally {
       window.localStorage.removeItem('flocks:plugin-view:scene-suites');
     }
