@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Brain, Cog, TestTube, Trash2, Search,
-  Zap, Eye, Wrench, MessageSquare,
+  Zap, Eye, EyeOff, Wrench, MessageSquare,
   Link2, Link2Off, DollarSign, Cpu,
   Plus, ToggleLeft, ToggleRight,
   ChevronDown, Check, AlertCircle, Loader2,
@@ -641,7 +641,9 @@ export default function ModelPage() {
                     await handleSelectProvider(provider);
                     if (selectedProviderRef.current?.id === provider.id) {
                       try {
-                        const res = await providerAPI.getCredentials(provider.id);
+                        const res = await (isThreatBookLLMProviderId(provider.id)
+                          ? providerAPI.getCredentials(provider.id)
+                          : providerAPI.revealCredentials(provider.id));
                         if (selectedProviderRef.current?.id === provider.id) {
                           setCredentials(res.data);
                           setShowConfigDialog(true);
@@ -1352,6 +1354,7 @@ function AddProviderDialog({ connectedIds, onClose, onAdded }: {
   const [showProviderPicker, setShowProviderPicker] = useState(true);
 
   // Shared form fields
+  const [showApiKey, setShowApiKey] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [baseUrl, setBaseUrl] = useState('');
@@ -1746,7 +1749,7 @@ function AddProviderDialog({ connectedIds, onClose, onAdded }: {
                   </label>
                   <div className="relative">
                     <input
-                      type="password"
+                      type={!isThreatBookLLMProviderId(selectedCatalogId) && showApiKey ? 'text' : 'password'}
                       autoComplete="new-password"
                       value={apiKey}
                       onChange={e => setApiKey(e.target.value)}
@@ -1757,6 +1760,9 @@ function AddProviderDialog({ connectedIds, onClose, onAdded }: {
                           : (credentialFields.find(f => f.name === 'api_key')?.placeholder || 'sk-...')
                       }
                     />
+                    {!isThreatBookLLMProviderId(selectedCatalogId) && <button type="button" onClick={() => setShowApiKey(value => !value)} title={t(showApiKey ? 'form.hide' : 'form.show')} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400">
+                      {showApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>}
                   </div>
                   {isThreatBookLLMProviderId(selectedCatalogId) && (
                     <a
@@ -2352,8 +2358,17 @@ function ConfigureProviderDialog({ provider, existingCredentials, loadingModels,
 }) {
   const { t } = useTranslation('model');
   const toast = useToast();
-  // Saved keys never enter the form; an empty draft preserves the current key.
-  const [apiKey, setApiKey] = useState('');
+  const maskedKeyOnly = isThreatBookLLMProviderId(provider.id);
+  const savedKeyDisplay = maskedKeyOnly
+    ? existingCredentials?.api_key_masked ?? ''
+    : existingCredentials?.api_key ?? '';
+  const [apiKey, setApiKey] = useState(savedKeyDisplay);
+  const [showKey, setShowKey] = useState(false);
+  const showingSavedMask = maskedKeyOnly && apiKey === savedKeyDisplay;
+  // Neither the saved display mask nor an unchanged revealed key is a replacement.
+  const invalidMaskDraft = maskedKeyOnly && !showingSavedMask && apiKey.includes('****');
+  const replacementKey = apiKey !== savedKeyDisplay && apiKey.trim()
+    && !invalidMaskDraft ? apiKey.trim() : undefined;
   const [baseUrl, setBaseUrl] = useState(existingCredentials?.base_url ?? '');
   const tlsConfigurable = !!existingCredentials?.tls_configurable;
   const [savedTls] = useState(() => savedProviderTls(existingCredentials));
@@ -2367,12 +2382,13 @@ function ConfigureProviderDialog({ provider, existingCredentials, loadingModels,
   const custom = provider.id === 'openai-compatible' || provider.id.startsWith('custom-');
   // Unsaved SSL changes go with the checks below and with the save.
   const credentials = {
-    api_key: apiKey.trim() || undefined,
+    api_key: replacementKey,
     base_url: baseUrl.trim() || undefined,
     ...(tlsConfigurable ? tlsRequestFields(tls, savedTls) : {}),
   };
   const save = async () => {
     if (lock.current || !ready || loadingModels) return;
+    if (invalidMaskDraft) { setSaveError(t('form.apiKeyReplaceFull')); return; }
     if (!apiKey.trim() && !existingCredentials?.has_credential && !providerAllowsEmptyApiKey(provider.id)) { setSaveError(t('discovery.codes.missing_credentials')); return; }
     if ((custom || isAzureProviderId(provider.id)) && !baseUrl.trim()) { setSaveError(t('form.baseUrlRequired')); return; }
     lock.current = true; setSaving(true); setSaveError(null);
@@ -2396,7 +2412,18 @@ function ConfigureProviderDialog({ provider, existingCredentials, loadingModels,
     <div className="space-y-6">
       <div className="space-y-4">
         {custom && <label className="block space-y-1.5 text-sm font-medium text-gray-700">{t('configuration.providerName')}<input value={name} disabled={saving} onChange={e => setName(e.target.value)} className="w-full rounded-lg border border-gray-300 px-3 py-2.5 font-normal" /></label>}
-        <div><label className="mb-1.5 block text-sm font-medium text-gray-700" htmlFor="provider-api-key">API Key</label><div className="relative"><input id="provider-api-key" type="password" autoComplete="new-password" value={apiKey} disabled={saving} onChange={e => setApiKey(e.target.value)} placeholder={existingCredentials?.api_key_masked || (existingCredentials?.has_credential ? t('form.apiKeyKeepExisting') : 'sk-...')} className="w-full rounded-lg border border-gray-300 px-3 py-2.5 pr-10 text-sm" /></div>{existingCredentials?.has_credential && <p className="mt-1.5 text-xs text-gray-500">{t('form.apiKeyKeepExisting')}</p>}</div>
+        <div>
+          <label className="mb-1.5 block text-sm font-medium text-gray-700" htmlFor="provider-api-key">API Key</label>
+          <div className="relative">
+            <input id="provider-api-key" type={showingSavedMask || (!maskedKeyOnly && showKey) ? 'text' : 'password'} autoComplete="new-password"
+              value={apiKey} disabled={saving} onFocus={e => { if (showingSavedMask) e.target.select(); }}
+              onChange={e => setApiKey(e.target.value)} placeholder="sk-..."
+              className="w-full rounded-lg border border-gray-300 px-3 py-2.5 pr-10 text-sm text-gray-800" />
+            {!maskedKeyOnly && <button type="button" onClick={() => setShowKey(value => !value)} title={t(showKey ? 'form.hide' : 'form.show')} className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400">
+              {showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+            </button>}
+          </div>
+        </div>
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
             <label htmlFor="provider-base-url" className="text-sm font-medium text-gray-700">{t('configuration.proxyUrl')}<span className="ml-1 font-normal text-gray-400">{custom || isAzureProviderId(provider.id) ? '*' : t('form.baseUrlOptional')}</span></label>
@@ -2405,9 +2432,9 @@ function ConfigureProviderDialog({ provider, existingCredentials, loadingModels,
           <input id="provider-base-url" aria-describedby={provider.id === 'threatbook-io-llm' ? 'provider-node-notice' : undefined} value={baseUrl} disabled={saving} onChange={e => setBaseUrl(e.target.value)} placeholder="https://api.example.com/v1" className="w-full rounded-lg border border-gray-300 px-3 py-2.5 text-sm font-normal" />
         </div>
         {tlsConfigurable && <ProviderTlsSettings value={tls} onChange={setTls} disabled={saving} />}
-        <ProviderKeyCheck providerId={provider.id} credentials={credentials} disabled={saving} />
+        <ProviderKeyCheck providerId={provider.id} credentials={credentials} disabled={saving || invalidMaskDraft} />
       </div>
-      <ModelDiscovery providerId={provider.id} mode="stage" existingModelIds={models.map(model => model.id)} credentials={credentials} disabled={saving} onInventoryChange={setInventory} onReadyChange={setReady} onAddModel={onAddModel} />
+      <ModelDiscovery providerId={provider.id} mode="stage" existingModelIds={models.map(model => model.id)} credentials={credentials} disabled={saving || invalidMaskDraft} onInventoryChange={setInventory} onReadyChange={setReady} onAddModel={onAddModel} />
       {saveError && <p role="alert" className="text-xs text-red-600">{saveError}</p>}
     </div>
   </EntitySheet>;
