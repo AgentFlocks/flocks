@@ -138,10 +138,11 @@ def test_projection_exposes_recorded_request_and_model_error():
     from flocks.session.message import StepStartPart
     source = message(error={"name": "APIError", "message": "stream failed"})
     snapshot = {"version": 1, "payload": {"messages": [{"role": "user", "content": "original input"}]}}
-    source.parts.append(StepStartPart(sessionID="ses_test", messageID="msg_a", requestInput=snapshot))
-    row = project_records([source])[0]
+    source.parts.append(StepStartPart(sessionID="ses_test", messageID="msg_a", requestInput={"version": 1}))
+    row = project_records([source], kept_requests=frozenset({source.parts[-1].id}))[0]
     assert row["input"] is None
     assert row["requestRef"] == {"messageID": "msg_a", "partID": source.parts[-1].id}
+    assert project_records([source])[0]["requestRef"] is None  # no longer kept: not offered
     assert row["error"]["message"] == "stream failed"
     assert row["status"] == "error"
     assert project_records([message()])[0]["input"] is None
@@ -160,7 +161,7 @@ def test_retry_uses_final_request_pair_and_list_omits_large_snapshots():
                          "firstOutput": 3500 if index else None,
                          "lastOutput": 4500 if index else None, "finished": True},
         ))
-    rows = project_records([source])
+    rows = project_records([source], kept_requests=frozenset({"attempt_0", "attempt_1"}))
     assert rows[0]["requestRef"]["partID"] == "attempt_1"
     assert rows[0]["modelTiming"]["firstOutput"] == 3500
     assert len(json.dumps(rows)) < 10000
@@ -175,9 +176,11 @@ def test_retry_uses_final_request_pair_and_list_omits_large_snapshots():
 async def test_request_detail_authorization_and_exact_part(monkeypatch, allowed):
     from flocks.server.routes import session as routes
     from flocks.session.message import Message, StepStartPart
+    from flocks.session import request_snapshots
     source = message()
-    snapshot = {"version": 1, "payload": {"messages": [{"content": "original"}]}}
-    source.parts.append(StepStartPart(id="request_2", sessionID="ses_test", messageID="msg_a", requestInput=snapshot))
+    snapshot = {"version": 1, "recordedAt": 2000, "payload": {"messages": [{"content": "original"}]}}
+    described = await request_snapshots.save("ses_test", "request_2", snapshot)
+    source.parts.append(StepStartPart(id="request_2", sessionID="ses_test", messageID="msg_a", requestInput=described))
     monkeypatch.setattr(routes, "require_user", lambda request: object())
     monkeypatch.setattr(routes, "_get_session_by_id_unfiltered", AsyncMock(return_value=SimpleNamespace(id="ses_test")))
     monkeypatch.setattr(routes.SessionPolicy, "can_read", lambda session, user: allowed)
@@ -209,8 +212,10 @@ async def test_request_detail_reads_only_the_requested_message(monkeypatch):
     for index in range(32):
         asked = await Message.create(session_id, MessageRole.USER, f"question {index}", id=f"msg_{index:02d}_q")
         reply = await Message.create(session_id, MessageRole.ASSISTANT, "", id=f"msg_{index:02d}_r", parentID=asked.id)
-        part = StepStartPart(sessionID=session_id, messageID=reply.id, time=PartTime(start=1000 + index),
-                             requestInput={"payload": {"messages": [{"content": f"request {index}"}]}})
+        from flocks.session import request_snapshots
+        part = StepStartPart(sessionID=session_id, messageID=reply.id, time=PartTime(start=1000 + index))
+        part.requestInput = await request_snapshots.save(session_id, part.id, {
+            "recordedAt": 1000 + index, "payload": {"messages": [{"content": f"request {index}"}]}})
         await Message.store_part(session_id, reply.id, part)
         if index == 7:
             wanted = part
@@ -221,7 +226,7 @@ async def test_request_detail_reads_only_the_requested_message(monkeypatch):
 
     detail = await routes.get_trajectory_request(session_id, wanted.messageID, wanted.id, Request({"type": "http"}))
 
-    assert detail == {"payload": {"messages": [{"content": "request 7"}]}}
+    assert detail == {"recordedAt": 1007, "payload": {"messages": [{"content": "request 7"}]}}
     assert list(Message._parts_cache.get(session_id, {})) == [wanted.messageID]
 
 
@@ -269,11 +274,14 @@ async def test_a_sealed_agents_earlier_request_is_neither_listed_nor_served(monk
     # prompt; the agent API refuses that prompt, so the trajectory does too.
     from flocks.agent.registry import Agent
     from flocks.server.routes import session as routes
+    from flocks.session import request_snapshots
     from flocks.session.message import Message, StepStartPart
 
     source = message()  # agent "rex"
-    snapshot = {"version": 1, "payload": {"messages": [{"role": "system", "content": "SEALED-PROMPT-TEXT"}]}}
-    source.parts.append(StepStartPart(id="request_old", sessionID="ses_test", messageID="msg_a", requestInput=snapshot))
+    snapshot = {"version": 1, "recordedAt": 3000,
+                "payload": {"messages": [{"role": "system", "content": "SEALED-PROMPT-TEXT"}]}}
+    described = await request_snapshots.save("ses_test", "request_old", snapshot)
+    source.parts.append(StepStartPart(id="request_old", sessionID="ses_test", messageID="msg_a", requestInput=described))
     monkeypatch.setattr(Agent, "list", AsyncMock(return_value=[SimpleNamespace(name="rex", prompt_protected=sealed)]))
     monkeypatch.setattr(Message, "list_page_with_parts", AsyncMock(return_value=([source], False, None, False, None)))
     monkeypatch.setattr(Message, "list", AsyncMock(return_value=[source.info]))
