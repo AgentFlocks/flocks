@@ -4101,9 +4101,12 @@ async def _run_existing_user_message(
             created_ms = result_time.get("created", created_ms)
 
     if result.action == "error":
-        log.error("session.message.loop_failed", {"sessionID": sessionID, "error": result.error})
+        log.error("session.message.loop_failed", {"sessionID": session_id, "error": result.error})
         finish_reason = "error"
-        if not assistant_message_id:
+        # The loop can fail after a reply it finished (a goal step, a queued
+        # message taken after it): that reply keeps its finish, the failure
+        # gets a completion of its own.
+        if not assistant_message_id or not getattr(result.last_message, "error", None):
             assistant_message_id = Identifier.create("message")
 
     if not assistant_message_id:
@@ -5287,7 +5290,10 @@ async def _process_session_message_impl(
     if result.action == "error":
         log.error("session.message.loop_failed", {"sessionID": sessionID, "error": result.error})
         finish_reason = "error"
-        if not assistant_message_id:
+        # The loop can fail after a reply it finished (a goal step, a queued
+        # message taken after it): that reply keeps its finish, the failure
+        # gets a completion of its own.
+        if not assistant_message_id or not getattr(result.last_message, "error", None):
             assistant_message_id = Identifier.create("message")
     
     if not assistant_message_id:
