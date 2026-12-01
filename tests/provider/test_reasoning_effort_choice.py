@@ -67,6 +67,32 @@ def test_without_a_global_default_requests_use_high(write_config):
     assert request_effort() == "high"
 
 
+def test_model_can_disable_thinking_when_enabled_by_default(write_config):
+    write_config({
+        "default_models": {"default_parameters": {"enable_thinking": True}},
+        "model_settings": {"openai/gpt-5.4": {"default_parameters": {"enable_thinking": False}}},
+    })
+    assert request_effort() is None
+
+
+def test_model_thinking_override_wins_over_global_disable(write_config):
+    write_config({"default_models": {"default_parameters": {"enable_thinking": False}}})
+    assert request_effort() is None
+
+    write_config({
+        "default_models": {"default_parameters": {"enable_thinking": False}},
+        "model_settings": {"openai/gpt-5.4": {"default_parameters": {"enable_thinking": True}}},
+    })
+    assert request_effort() == "high"
+
+
+def test_default_thinking_respects_unknown_compatible_gateways(write_config):
+    write_config({"default_models": {"default_parameters": {"enable_thinking": True}}})
+    assert provider_options.build_provider_options(
+        "openai-compatible", "custom-chat", resolve_max_tokens=False,
+    ) == {}
+
+
 def test_a_global_default_the_model_lacks_shows_the_level_requests_use(write_config):
     write_config({"default_models": {"default_parameters": {"reasoning_effort": "max"}}})
     choice = describe()
