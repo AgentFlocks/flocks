@@ -1912,6 +1912,8 @@ class ProviderCredentialResponse(BaseModel):
 
 def _load_llm_provider_credentials(
     provider_id: str,
+    *,
+    reveal_api_key: bool = False,
 ) -> ProviderCredentialResponse:
     from flocks.security import get_secret_manager
 
@@ -1941,7 +1943,7 @@ def _load_llm_provider_credentials(
 
     return ProviderCredentialResponse(
         secret_id=secret_id if api_key else None,
-        api_key=None,
+        api_key=(ui_api_key if reveal_api_key and provider_id not in {"threatbook-cn-llm", "threatbook-io-llm"} else None),
         api_key_masked=(
             f"{ui_api_key[:4]}****{ui_api_key[-4:]}"
             if ui_api_key and len(ui_api_key) > 8
@@ -2039,9 +2041,8 @@ async def get_provider_credentials(
 @router.post(
     "/{provider_id}/credentials/reveal",
     response_model=ProviderCredentialResponse,
-    deprecated=True,
-    summary="Get provider credentials (masked, legacy endpoint)",
-    description="Compatibility endpoint. Saved LLM API keys are never returned in plaintext.",
+    summary="Reveal provider credentials",
+    description="Reveal non-ThreatBook LLM credentials to an administrator; ThreatBook keys remain masked.",
 )
 async def reveal_provider_credentials(
     provider_id: str,
@@ -2051,7 +2052,36 @@ async def reveal_provider_credentials(
 ):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
-    return await get_provider_credentials(provider_id, admin)
+
+    if provider_id in {"threatbook-cn-llm", "threatbook-io-llm"}:
+        return await get_provider_credentials(provider_id, admin)
+
+    try:
+        credentials = _load_llm_provider_credentials(provider_id, reveal_api_key=True)
+        try:
+            await emit_audit_event(
+                "provider.credentials_reveal",
+                {
+                    "action": "credentials_reveal",
+                    "actor_id": admin.id,
+                    "actor_name": admin.username,
+                    "user_id": admin.id,
+                    "username": admin.username,
+                    "provider_id": provider_id,
+                    "secret_id": credentials.secret_id,
+                    "ip": get_request_ip(request),
+                    "user_agent": get_request_user_agent(request),
+                },
+            )
+        except Exception as audit_error:
+            log.warn(
+                "provider.credentials.reveal.audit_failed",
+                {"provider_id": provider_id, "error": str(audit_error)},
+            )
+        return credentials
+    except Exception as e:
+        log.error("provider.credentials.reveal.error", {"provider_id": provider_id, "error": str(e)})
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post(
