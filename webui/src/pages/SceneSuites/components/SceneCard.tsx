@@ -94,7 +94,7 @@ export function SceneVersion({ suite, onVersion }: { suite: HubSceneSuite; onVer
   );
 }
 
-export function PrimaryButton({ suite, action, onPrimary }: {
+function PrimaryButton({ suite, action, onPrimary }: {
   suite: HubSceneSuite;
   action: PrimaryAction;
   onPrimary: (action: PrimaryAction, suite: HubSceneSuite) => void;
@@ -134,7 +134,7 @@ export function PrimaryButton({ suite, action, onPrimary }: {
   );
 }
 
-export function IconAction({ label, disabled, onClick, children }: {
+function IconAction({ label, disabled, onClick, children }: {
   label: string;
   disabled?: boolean;
   onClick: () => void;
@@ -160,7 +160,7 @@ export function IconAction({ label, disabled, onClick, children }: {
  * the browser's own ways to open one work as well; a click on it is not one on the card or row
  * around it.
  */
-export function OpenInTabAction({ href, name }: { href: string; name: string }) {
+function OpenInTabAction({ href, name }: { href: string; name: string }) {
   const { t } = useTranslation('sceneSuites');
   // Names the scene for a screen reader, and starts with the words on the button.
   const label = t('actions.openStandalone', { name });
@@ -210,6 +210,56 @@ export function SceneSwitch({ suite, running, busy, onToggle }: {
   );
 }
 
+export function SceneItemActions({ suite, running, handlers, openInTabHref, name }: {
+  suite: HubSceneSuite;
+  running: RunningOperation | null;
+  handlers: SceneItemHandlers;
+  openInTabHref?: string;
+  name: string;
+}) {
+  const { t } = useTranslation('sceneSuites');
+  const icons = cardIcons(suite, running);
+  const removalDisabled = running?.status === 'running' || !suite.canMaintain;
+  return (
+    <>
+      {icons.uninstall && (
+        <IconAction
+          label={t('actions.uninstall')}
+          disabled={removalDisabled}
+          onClick={() => handlers.onUninstall(suite)}
+        >
+          <Trash2 className="h-4 w-4" aria-hidden="true" />
+        </IconAction>
+      )}
+      {icons.remove && (
+        <IconAction
+          label={t('actions.delete')}
+          disabled={removalDisabled}
+          onClick={() => handlers.onDelete(suite)}
+        >
+          <Trash2 className="h-4 w-4" aria-hidden="true" />
+        </IconAction>
+      )}
+      {icons.group && (
+        <IconAction label={t('actions.group')} onClick={() => handlers.onGroup(suite)}>
+          <FolderInput className="h-4 w-4" aria-hidden="true" />
+        </IconAction>
+      )}
+      {icons.edit && (
+        <IconAction
+          label={t('actions.editConfig')}
+          disabled={!suite.canMaintain}
+          onClick={() => handlers.onOpen(suite, 'workbench')}
+        >
+          <Pencil className="h-4 w-4" aria-hidden="true" />
+        </IconAction>
+      )}
+      <PrimaryButton suite={suite} action={primaryAction(suite, running)} onPrimary={handlers.onPrimary} />
+      {openInTabHref && <OpenInTabAction href={openInTabHref} name={name} />}
+    </>
+  );
+}
+
 export default function SceneCard({ suite, running, busy, zh, handlers, openInTabHref, draggable, onDragStart }: {
   suite: HubSceneSuite;
   running: RunningOperation | null;
@@ -224,9 +274,6 @@ export default function SceneCard({ suite, running, busy, zh, handlers, openInTa
   const { t } = useTranslation('sceneSuites');
   const soon = isComingSoon(suite);
   const opens = canOpenDetail(suite);
-  const action = primaryAction(suite, running);
-  const icons = cardIcons(suite, running);
-  const operationRunning = running?.status === 'running';
   const name = displayName(suite, zh);
 
   const open = () => { if (opens) handlers.onOpen(suite); };
@@ -237,7 +284,7 @@ export default function SceneCard({ suite, running, busy, zh, handlers, openInTa
       event.preventDefault();
       open();
     }
-    if (event.altKey && (event.key === 'm' || event.key === 'M') && icons.group) {
+    if (event.altKey && (event.key === 'm' || event.key === 'M')) {
       event.preventDefault();
       handlers.onGroup(suite);
     }
@@ -277,40 +324,7 @@ export default function SceneCard({ suite, running, busy, zh, handlers, openInTa
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-100 px-4 py-2.5">
           <SceneSwitch suite={suite} running={running} busy={busy} onToggle={handlers.onToggle} />
           <div className="ml-auto flex flex-wrap items-center justify-end gap-1">
-            {icons.uninstall && (
-              <IconAction
-                label={t('actions.uninstall')}
-                disabled={operationRunning || !suite.canMaintain}
-                onClick={() => handlers.onUninstall(suite)}
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-              </IconAction>
-            )}
-            {icons.remove && (
-              <IconAction
-                label={t('actions.delete')}
-                disabled={operationRunning || !suite.canMaintain}
-                onClick={() => handlers.onDelete(suite)}
-              >
-                <Trash2 className="h-4 w-4" aria-hidden="true" />
-              </IconAction>
-            )}
-            {icons.group && (
-              <IconAction label={t('actions.group')} onClick={() => handlers.onGroup(suite)}>
-                <FolderInput className="h-4 w-4" aria-hidden="true" />
-              </IconAction>
-            )}
-            {icons.edit && (
-              <IconAction
-                label={t('actions.editConfig')}
-                disabled={!suite.canMaintain}
-                onClick={() => handlers.onOpen(suite, 'workbench')}
-              >
-                <Pencil className="h-4 w-4" aria-hidden="true" />
-              </IconAction>
-            )}
-            <PrimaryButton suite={suite} action={action} onPrimary={handlers.onPrimary} />
-            {openInTabHref && <OpenInTabAction href={openInTabHref} name={name} />}
+            <SceneItemActions suite={suite} running={running} handlers={handlers} openInTabHref={openInTabHref} name={name} />
           </div>
         </div>
       )}
