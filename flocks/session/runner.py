@@ -1349,7 +1349,8 @@ class SessionRunner:
             if data:
                 # A directory upload may contain identically named images.
                 # Keep its relative path beside the image in the model input.
-                if filename and "/" in filename:
+                # Browser paths use '/', but other clients may send Windows '\\'.
+                if filename and ("/" in filename or "\\" in filename):
                     label = f"[Attached image: {filename}]"
                     blocks.append({"type": "text", "text": label})
                     text_fallbacks.append(label)
