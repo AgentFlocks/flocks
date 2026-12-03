@@ -7,7 +7,8 @@ SecretManager (mode 0600) and the SQL ``fields`` column holds an opaque
 """
 from __future__ import annotations
 
-from typing import Dict, FrozenSet, Optional, Tuple
+import re
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from flocks.tool.schema.api_service_schema import _extract_secret_id as _parse_placeholder
 from flocks.utils.log import Log
@@ -175,6 +176,52 @@ def mask_for_display(db_fields: Dict[str, str]) -> Tuple[Dict[str, str], Dict[st
             has_value[key] = bool(display[key])
 
     return display, has_value
+
+
+def unreadable_secret_fields(db_fields: Dict[str, str], resolved: Dict[str, str]) -> List[str]:
+    """Saved secret fields this node cannot read, sorted.
+
+    *db_fields* is the stored row, *resolved* the values a call or test will
+    use (:func:`resolve_for_runtime`, plus any unsaved form values).  The row
+    is shared by every node through the database, but a secret lives only in
+    the ``.secret.json`` of the node that saved it: on the other node of a
+    two-node deployment, or once that file is lost, the placeholder resolves
+    to nothing and the device would be called without its password or key.
+    """
+    return sorted(
+        key
+        for key, raw in db_fields.items()
+        if _parse_placeholder(raw) is not None and not resolved.get(key)
+    )
+
+
+# The shape of SecretManager.mask's preview of a secret: ``***``, or the first
+# two characters (``sk-``/``pk-`` for such keys), ``***`` and the last four
+# (``Pa***word``).
+_MASKED_PREVIEW = re.compile(r"\*\*\*|(?:[sp]k-|.{2})\*\*\*.{4}", re.DOTALL)
+
+
+def is_unreadable_secret_draft(raw: Any, draft: str) -> bool:
+    """Whether *draft*, a form value for a field saved as *raw*, leaves a
+    secret this node cannot read still unread.
+
+    The device pages show a saved secret as its masked preview.  A form
+    filled on the node that saved it, then tested on the other node of two,
+    sends that preview (``Pa***word``) or nothing typed: neither is a value to
+    test with.
+    """
+    return _parse_placeholder(raw) is not None and (
+        not draft.strip() or _MASKED_PREVIEW.fullmatch(draft) is not None
+    )
+
+
+def unreadable_secrets_message(device_name: str, keys: List[str]) -> str:
+    """What to do about :func:`unreadable_secret_fields`, for the user."""
+    return (
+        f"本机读不到设备「{device_name}」已保存的 {'、'.join(keys)}：设备的密码、密钥只存在保存它的那台机器上"
+        "（config/.secret.json），不随数据库同步。双机部署时，在本机重新填写并保存，"
+        "或把另一台的 config/.secret.json 同步到本机。"
+    )
 
 
 def resolve_for_runtime(db_fields: Dict[str, str]) -> Dict[str, str]:

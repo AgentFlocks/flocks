@@ -20,6 +20,7 @@ import urllib3
 from flocks.browser import helpers
 from flocks.browser.admin import ensure_daemon
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import requests_session
 from flocks.tool.registry import ToolContext, ToolResult
 
 _PLUGIN_DIR = str(Path(__file__).resolve().parent)
@@ -75,6 +76,7 @@ class RuntimeConfig:
         captcha_selector: str,
         agreement_selector: str,
         submit_selector: str,
+        verify_ssl: bool = False,
     ) -> None:
         self.base_url = base_url
         self.auth_state_path = auth_state_path
@@ -90,6 +92,8 @@ class RuntimeConfig:
         self.captcha_selector = captcha_selector
         self.agreement_selector = agreement_selector
         self.submit_selector = submit_selector
+        # The device's 「校验 SSL 证书」.
+        self.verify_ssl = verify_ssl
 
 
 # ── Config / secret helpers ──────────────────────────────────────────────────
@@ -317,6 +321,7 @@ def _resolve_runtime_config(params: dict[str, Any]) -> RuntimeConfig:
         captcha_selector=str(raw.get("captcha_selector") or ""),
         agreement_selector=str(raw.get("agreement_selector") or ""),
         submit_selector=str(raw.get("submit_selector") or ""),
+        verify_ssl=_coerce_bool(raw.get("verify_ssl"), default=False),
     )
 
 
@@ -1248,8 +1253,7 @@ _http_login_module.register_browser_login_fallback(_http_auth_browser_fallback)
 
 
 def _dashboard_session(cfg: RuntimeConfig, state: dict[str, Any]) -> requests.Session:
-    session = requests.Session()
-    session.verify = False
+    session = requests_session(cfg.verify_ssl)
     host = urlparse(cfg.base_url).hostname or ""
     for cookie in state["cookies"]:
         if not isinstance(cookie, dict) or not cookie.get("name"):

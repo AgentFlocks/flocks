@@ -1699,16 +1699,19 @@ class ToolRegistry:
                 })
 
         if device_id:
-            from flocks.tool.credential_context import activate_device_credentials
-            async with activate_device_credentials(device_id) as activated:
-                if not activated:
-                    return ToolResult(
-                        success=False,
-                        error=f"设备 {device_id!r} 未找到或已禁用，请通过 device_manage(action='list') 确认 device_id 是否正确。",
-                    )
-                from flocks.session.ownership import require_execution_allowed
-                require_execution_allowed(ctx.session_id)
-                result = await tool.execute(ctx, **kwargs)
+            from flocks.tool.credential_context import DeviceSecretsUnreadable, activate_device_credentials
+            try:
+                async with activate_device_credentials(device_id) as activated:
+                    if not activated:
+                        return ToolResult(
+                            success=False,
+                            error=f"设备 {device_id!r} 未找到或已禁用，请通过 device_manage(action='list') 确认 device_id 是否正确。",
+                        )
+                    from flocks.session.ownership import require_execution_allowed
+                    require_execution_allowed(ctx.session_id)
+                    result = await tool.execute(ctx, **kwargs)
+            except DeviceSecretsUnreadable as exc:
+                return ToolResult(success=False, error=str(exc))
         else:
             from flocks.session.ownership import require_execution_allowed
             require_execution_allowed(ctx.session_id)

@@ -15,6 +15,7 @@ import requests
 
 from flocks.config.config_writer import ConfigWriter
 from flocks.security import get_secret_manager
+from flocks.tool.device.tls import requests_session
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -367,7 +368,7 @@ def _result(action: str, response: requests.Response) -> ToolResult:
 class ATrustClient:
     def __init__(self, config: RuntimeConfig) -> None:
         self.config = config
-        self.session = requests.Session()
+        self.session = requests_session(config.verify_ssl)
 
     def request(
         self,

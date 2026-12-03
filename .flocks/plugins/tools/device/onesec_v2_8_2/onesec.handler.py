@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -1388,7 +1389,7 @@ async def _call_onesec_api(method: str, path: str, payload: Optional[dict[str, A
                     url,
                     params={**auth_params, **(payload or {})},
                     headers=request_headers,
-                    ssl=verify_ssl,
+                    ssl=aiohttp_ssl(verify_ssl),
                 ) as resp:
                     if resp.status >= 400:
                         text = await resp.text()
@@ -1400,7 +1401,7 @@ async def _call_onesec_api(method: str, path: str, payload: Optional[dict[str, A
                     params=auth_params,
                     json=payload or {},
                     headers=request_headers,
-                    ssl=verify_ssl,
+                    ssl=aiohttp_ssl(verify_ssl),
                 ) as resp:
                     if resp.status >= 400:
                         text = await resp.text()

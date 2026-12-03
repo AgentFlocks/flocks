@@ -11,6 +11,7 @@ import requests
 
 from flocks.config.config_writer import ConfigWriter
 from flocks.security import get_secret_manager
+from flocks.tool.device.tls import requests_session
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -158,13 +159,14 @@ class MuyunClient:
         }
         if self.config.org_id:
             headers["X-CW-OID"] = self.config.org_id
-        response = requests.post(
-            self.rpc_url,
-            json=body,
-            headers=headers,
-            timeout=self.config.timeout,
-            verify=self.config.verify_ssl,
-        )
+        with requests_session(self.config.verify_ssl) as session:
+            response = session.post(
+                self.rpc_url,
+                json=body,
+                headers=headers,
+                timeout=self.config.timeout,
+                verify=self.config.verify_ssl,
+            )
         return _json_rpc_response(response)
 
 

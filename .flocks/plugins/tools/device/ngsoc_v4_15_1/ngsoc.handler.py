@@ -25,12 +25,12 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import ssl
 from typing import Any, Optional
 
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -214,12 +214,7 @@ def _resolve_runtime_config() -> NGSOCRuntimeConfig:
 
 
 def _ssl_context(verify_ssl: bool) -> Any:
-    if verify_ssl:
-        return None
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    return aiohttp_ssl(verify_ssl)
 
 
 # ---------------------------------------------------------------------------

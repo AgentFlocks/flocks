@@ -5,7 +5,6 @@ import base64
 import hashlib
 import json
 import os
-import ssl
 import time
 from email.utils import parsedate_to_datetime
 from http.cookies import Morsel, SimpleCookie
@@ -15,6 +14,7 @@ import aiohttp
 from yarl import URL
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -291,12 +291,7 @@ def _rsa_oaep_encrypt(pem_pubkey: str, plain: str, oaep_hash: str) -> str:
 
 
 def _ssl_context(verify_ssl: bool) -> Any:
-    if verify_ssl:
-        return None
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    return aiohttp_ssl(verify_ssl)
 
 
 # ---------------------------------------------------------------------------

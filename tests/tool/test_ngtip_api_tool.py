@@ -1,3 +1,4 @@
+import ssl
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -110,7 +111,9 @@ async def test_ngtip_query_uses_ssl_false_by_default():
     assert method == "GET"
     assert url == "https://ngtip-query.local:8090/tip_api/v5/ip"
     assert kwargs["params"] == {"apikey": "query-key", "resource": "8.8.8.8"}
-    assert kwargs["ssl"] is False
+    # Checks off, through the context that also takes the older handshakes.
+    assert isinstance(kwargs["ssl"], ssl.SSLContext)
+    assert kwargs["ssl"].verify_mode == ssl.CERT_NONE and not kwargs["ssl"].check_hostname
 
 
 @pytest.mark.asyncio
