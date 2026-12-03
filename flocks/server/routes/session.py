@@ -1963,17 +1963,28 @@ async def get_session_context_file(sessionID: str, resourceID: str, request: Req
 @router.get("/{sessionID}/context/files/{resourceID}/content", summary="Read Session Context text file")
 async def read_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _max_read_bytes, _read_text_preview_sync
+    from flocks.session.files import read_session_upload_text_preview
     from flocks.workspace.manager import WorkspaceManager
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
-    if not WorkspaceManager.is_text_file(resource.path):
-        raise HTTPException(status_code=415, detail="File type is not supported for text preview")
     max_bytes = _max_read_bytes()
-    content, truncated = await asyncio.to_thread(
-        _read_text_preview_sync,
-        resource.path,
-        max_bytes,
-    )
+    if resource.origin == "user_upload":
+        try:
+            content, truncated = await asyncio.to_thread(
+                read_session_upload_text_preview, resource.path, max_bytes,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=415, detail=str(exc)) from exc
+    else:
+        if not WorkspaceManager.is_text_file(resource.path):
+            raise HTTPException(status_code=415, detail="File type is not supported for text preview")
+        content, truncated = await asyncio.to_thread(
+            _read_text_preview_sync,
+            resource.path,
+            max_bytes,
+        )
     return {
         "resourceID": resource.resource_id,
         "content": content,
@@ -1986,8 +1997,13 @@ async def read_session_context_file(sessionID: str, resourceID: str, request: Re
 @router.get("/{sessionID}/context/files/{resourceID}/preview", summary="Preview Session Context file")
 async def preview_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _inline_preview_response
+    from flocks.session.utils.attachment_content import classify_chat_attachment
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
+    if resource.origin == "user_upload":
+        media_type, _is_text = await asyncio.to_thread(classify_chat_attachment, resource.path)
+        if media_type == "application/pdf":
+            return _inline_preview_response(resource.path, media_type=media_type)
     return _inline_preview_response(resource.path)
 
 

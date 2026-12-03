@@ -92,11 +92,9 @@ import { copyText } from '@/utils/clipboard';
 import { sessionPath } from '@/utils/sessionUrl';
 import { createMessageId } from '@/utils/messageId';
 import {
-  FILE_INPUT_ACCEPT_IMAGES,
   batchCompressOptions,
   buildPromptParts,
   compressImageFile,
-  getFileExtension,
   isImageFile,
   readFileAsDataUrl,
   type FilePartData,
@@ -374,11 +372,6 @@ export interface SessionChatProps {
    * true = allow images; false = block images with a UI warning; null/undefined = allow (unknown).
    */
   supportsVision?: boolean | null;
-  /**
-   * Attach files of any type, not only documents and images (reverse-engineering
-   * samples once the REA plugin is installed; the server applies the same rule).
-   */
-  allowAnyUpload?: boolean;
   /**
    * Files the host takes itself before they become attachments (dropped on the message box,
    * picked from its file picker or pasted): returns the ones left for the tray.
@@ -1635,17 +1628,6 @@ const SCROLL_BOTTOM_THRESHOLD_PX = 80;
 const FALLBACK_POLL_MS = 5_000;
 const PENDING_QUESTION_RECONCILE_MS = 2_000;
 const WORKSPACE_UPLOAD_DEST = 'uploads';
-const FILE_INPUT_ACCEPT_DOCS = '.txt,.md,.json,.yaml,.yml,.xml,.csv,.pdf,.doc,.docx,.html,.htm,.ppt,.pptx,.xls,.xlsx,.zip';
-const FILE_INPUT_ACCEPT_ALL = `${FILE_INPUT_ACCEPT_DOCS},${FILE_INPUT_ACCEPT_IMAGES}`;
-const ALLOWED_UPLOAD_EXTENSIONS = new Set([
-  'txt', 'md', 'json', 'yaml', 'yml', 'xml', 'csv', 'pdf', 'doc', 'docx',
-  'html', 'htm', 'ppt', 'pptx', 'xls', 'xlsx', 'zip',
-]);
-
-function isAllowedUploadFile(file: File): boolean {
-  return ALLOWED_UPLOAD_EXTENSIONS.has(getFileExtension(file.name));
-}
-
 function getGoalBannerKey(goal: GoalBannerState | null): string {
   return goal ? `${goal.status}:${goal.objective}` : '';
 }
@@ -2015,7 +1997,6 @@ export default function SessionChat({
   onOpenContextFile,
   onOpenContext,
   supportsVision,
-  allowAnyUpload = false,
   interceptFiles,
   composerPrefill,
   onComposerPrefillApplied,
@@ -3731,9 +3712,8 @@ export default function SessionChat({
     const relativePath = (file: File) => relativePaths.get(file) || file.webkitRelativePath || undefined;
     const files = interceptFilesRef.current ? interceptFilesRef.current(picked) : picked;
     if (files.length === 0) return;
-    const validDocEntries: Array<{ id: string; file: File }> = [];
+    const fileEntries: Array<{ id: string; file: File }> = [];
     const validImageFiles: Array<{ id: string; file: File }> = [];
-    const invalidAttachments: ComposerAttachment[] = [];
     let imageRejectedToastShown = false;
 
     files.forEach((file, index) => {
@@ -3752,29 +3732,15 @@ export default function SessionChat({
         return;
       }
 
-      if (!allowAnyUpload && !isAllowedUploadFile(file)) {
-        invalidAttachments.push({
-          id,
-          file,
-          name: relativePath(file) || file.name,
-          relativePath: relativePath(file),
-          status: 'error',
-          error: t('chat.upload.invalidType'),
-        });
-        return;
-      }
-      validDocEntries.push({ id, file });
+      fileEntries.push({ id, file });
     });
 
-    if (invalidAttachments.length > 0) {
-      setAttachments((prev) => [...prev, ...invalidAttachments]);
-    }
-
-    // Handle document uploads (server upload)
-    if (validDocEntries.length > 0) {
+    // Ordinary attachments are stored by the server. Their contents determine
+    // how they can be read; an extension is not required to attach a file.
+    if (fileEntries.length > 0) {
       setAttachments((prev) => [
         ...prev,
-        ...validDocEntries.map(({ id, file }) => ({
+        ...fileEntries.map(({ id, file }) => ({
           id,
           file,
           name: relativePath(file) || file.name,
@@ -3782,7 +3748,7 @@ export default function SessionChat({
           status: 'uploading' as const,
         })),
       ]);
-      void uploadSelectedFiles(validDocEntries);
+      void uploadSelectedFiles(fileEntries);
     }
 
     // Handle image files (read as base64, no server upload)
@@ -3821,7 +3787,7 @@ export default function SessionChat({
           });
       });
     }
-  }, [t, toast, uploadSelectedFiles, supportsVision, setAttachments, allowAnyUpload]);
+  }, [t, toast, uploadSelectedFiles, supportsVision, setAttachments]);
 
   const handleFileSelection = useCallback((fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -5358,7 +5324,6 @@ export default function SessionChat({
               ref={fileInputRef}
               type="file"
               className="hidden"
-              accept={allowAnyUpload ? undefined : FILE_INPUT_ACCEPT_ALL}
               multiple
               onChange={(event) => {
                 handleFileSelection(event.target.files);

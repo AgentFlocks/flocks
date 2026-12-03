@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from flocks.config.config import Config
+from flocks.session.utils.attachment_content import classify_chat_attachment, decode_attachment_text
 from flocks.session.utils.file_extractor import file_url_to_path
 from flocks.utils.log import Log
 from flocks.utils.http_file_read_guard import assert_http_private_path_access, http_private_path_is_blocked
@@ -730,13 +731,42 @@ def _message_created_at(message: Any) -> int | None:
         return None
 
 
-def _preview_info(path: Path, mime_type: str, *, exists: bool) -> tuple[bool, bool, str]:
-    is_text = exists and WorkspaceManager.is_text_file(path)
+def _preview_info(path: Path, mime_type: str, *, exists: bool, origin: str) -> tuple[bool, bool, str]:
+    if exists and origin == "user_upload":
+        try:
+            _detected_mime, is_text = classify_chat_attachment(path)
+        except OSError:
+            is_text = False
+    else:
+        is_text = exists and WorkspaceManager.is_text_file(path)
     if is_text:
         return True, True, "text"
     if mime_type in _INLINE_PREVIEW_MIME_TYPES:
         return True, False, "inline"
     return False, False, "unsupported"
+
+
+def read_session_upload_text_preview(path: Path, max_bytes: int) -> tuple[str, bool]:
+    """Read a bounded, strictly decoded preview of a user-uploaded attachment.
+
+    Workspace files and agent outputs keep their existing preview policy.
+    Upload classification is checked independently of the requested preview
+    size, so a short preview cannot turn a binary header into apparent text.
+    """
+    assert_http_private_path_access(path)
+    if not classify_chat_attachment(path)[1]:
+        raise ValueError("File type is not supported for text preview")
+    with path.open("rb") as stream:
+        data = stream.read(max_bytes + 1)
+    truncated = len(data) > max_bytes
+    content = decode_attachment_text(data[:max_bytes], final=not truncated)
+    if content is None:
+        # A tiny preview may cut the encoding BOM itself; return no partial
+        # character. Classification above already checked the complete BOM.
+        if truncated and max_bytes < 4:
+            return "", True
+        raise ValueError("File contents are not supported for text preview")
+    return content, truncated
 
 
 def _resource_descriptor(
@@ -772,7 +802,7 @@ def _resource_descriptor(
             )
         )
         status = "changed" if changed else "ready"
-    can_preview, is_text, preview_status = _preview_info(path, mime_type, exists=exists)
+    can_preview, is_text, preview_status = _preview_info(path, mime_type, exists=exists, origin=origin)
     file_key = hashlib.sha256(f"{origin}:{os.path.normcase(str(path))}".encode("utf-8")).hexdigest()
     return {
         "resourceID": resource_id,
