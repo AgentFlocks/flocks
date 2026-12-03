@@ -2008,6 +2008,7 @@ async def add_session_context_folder(
     from flocks.server.routes.event import publish_event
     from flocks.session.files import (
         context_folder_entries_from_metadata,
+        context_outputs_root,
         validate_context_folder,
     )
     from flocks.utils.id import Identifier
@@ -2015,7 +2016,7 @@ async def add_session_context_folder(
     session, current_user = await _load_context_session(sessionID, request, write=True)
     _require_context_root_owner(session, current_user)
     try:
-        normalized_path = validate_context_folder(payload.path)
+        normalized_path = validate_context_folder(payload.path, outputs_root=context_outputs_root(session))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
