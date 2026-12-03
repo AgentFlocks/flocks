@@ -91,6 +91,61 @@ def _session_uploads_dir(session_id: str) -> Path:
     return session_uploads_dir(session_id)
 
 
+def _validated_data_url_image_mime(data_url: str, mime_hint: str) -> str:
+    """Validate visual attachments before materialization and use their real MIME."""
+    if not isinstance(mime_hint, str):
+        raise HTTPException(status_code=400, detail="Image attachment requires a MIME type")
+    if not mime_hint.partition(";")[0].strip().lower().startswith("image/"):
+        return mime_hint
+
+    import base64
+    import io
+    import warnings
+    from PIL import Image
+    from flocks.server.routes.workspace import _max_upload_bytes
+
+    header, separator, encoded = data_url.partition(",")
+    if not separator or not encoded or not header.lower().endswith(";base64"):
+        raise HTTPException(status_code=400, detail="Image attachment requires a base64 data URL")
+    max_bytes = _max_upload_bytes()
+    if len(encoded) > ((max_bytes + 2) // 3) * 4:
+        raise HTTPException(status_code=413, detail="Image attachment exceeds the upload size limit")
+    try:
+        raw_bytes = base64.b64decode(encoded, validate=True)
+        if len(raw_bytes) > max_bytes:
+            raise HTTPException(status_code=413, detail="Image attachment exceeds the upload size limit")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw_bytes)) as image:
+                actual_mime = {
+                    "PNG": "image/png", "JPEG": "image/jpeg", "GIF": "image/gif",
+                    "WEBP": "image/webp", "BMP": "image/bmp",
+                }.get(image.format)
+                if actual_mime is None:
+                    raise ValueError("Unsupported image format")
+                image.verify()
+        return actual_mime
+    except HTTPException:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise HTTPException(status_code=413, detail="Image attachment dimensions exceed the safety limit") from exc
+    except (ValueError, OSError, SyntaxError) as exc:
+        raise HTTPException(status_code=400, detail="Image attachment is not a valid supported image") from exc
+
+
+def _validated_data_url_parts(parts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Validate all visual data URLs before any message or file is persisted."""
+    prepared = []
+    for part in parts:
+        next_part = dict(part)
+        url = next_part.get("url")
+        if (next_part.get("type") == "file" and not str(next_part.get("uploadID") or "").strip()
+                and isinstance(url, str) and url.startswith("data:")):
+            next_part["mime"] = _validated_data_url_image_mime(url, next_part.get("mime") or "")
+        prepared.append(next_part)
+    return prepared
+
+
 def _materialize_data_url_part(
     session_id: str,
     data_url: str,
@@ -4866,6 +4921,7 @@ async def _process_session_message_impl(
     duplicated loop/streaming/tool logic. SSE events flow through
     the event_publish_callback → StreamProcessor pipeline.
     """
+    request = request.model_copy(update={"parts": _validated_data_url_parts(request.parts or [])})
     from flocks.session.message import Message, MessageRole
     from flocks.session.lifecycle.revert import SessionRevert
     from flocks.server.routes.event import publish_event
@@ -5083,7 +5139,7 @@ async def _process_session_message_impl(
                 })
                 continue
             # Materialize ``data:`` URLs to disk before persisting the part.
-            if url.startswith("data:"):
+            if not upload_id and url.startswith("data:"):
                 url = _materialize_data_url_part(
                     sessionID,
                     url,
@@ -5094,7 +5150,7 @@ async def _process_session_message_impl(
                 await _store_materialized_part(url)
             file_part_id = raw_part.get("id") or upload_id or Identifier.create("part")
             async def persist_file_part():
-                nonlocal url, source
+                nonlocal url, source, mime
                 from flocks.session.files import (
                     bind_staged_chat_upload,
                     move_stored_upload,
@@ -5109,6 +5165,10 @@ async def _process_session_message_impl(
                     if upload_id:
                         await restore_chat_upload_source(sessionID, uploader_user_id or "", upload_id)
                         original = resolve_chat_upload(sessionID, uploader_user_id or "", upload_id)
+                        from asyncio import to_thread
+                        from flocks.session.utils.attachment_content import classify_chat_attachment
+
+                        mime, _is_text = await to_thread(classify_chat_attachment, original)
                         target = bind_staged_chat_upload(sessionID, uploader_user_id or "", upload_id)
                         if original != target:
                             await move_stored_upload(original, target)
@@ -5662,10 +5722,10 @@ async def _store_materialized_part(url: str) -> None:
 def _materialize_queued_parts(session_id: str, parts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Persist queued data URLs so large base64 payloads do not sit in memory."""
     prepared: List[Dict[str, Any]] = []
-    for part in parts:
-        next_part = dict(part)
+    for next_part in _validated_data_url_parts(parts):
         url = next_part.get("url")
-        if next_part.get("type") == "file" and isinstance(url, str) and url.startswith("data:"):
+        if (next_part.get("type") == "file" and not str(next_part.get("uploadID") or "").strip()
+                and isinstance(url, str) and url.startswith("data:")):
             mime = next_part.get("mime") or ""
             filename = next_part.get("filename")
             next_part["url"] = _materialize_data_url_part(session_id, url, mime, filename)

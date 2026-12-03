@@ -731,19 +731,24 @@ def _message_created_at(message: Any) -> int | None:
         return None
 
 
-def _preview_info(path: Path, mime_type: str, *, exists: bool, origin: str) -> tuple[bool, bool, str]:
+def _preview_info(path: Path, mime_type: str, *, exists: bool, origin: str) -> tuple[bool, bool, str, str]:
     if exists and origin == "user_upload":
         try:
-            _detected_mime, is_text = classify_chat_attachment(path)
+            detected_mime, is_text = classify_chat_attachment(path)
+            # Historical attachments may have kept an uninformative MIME.
+            # Match the preview route's PDF detection, while retaining the
+            # image MIME supplied by the separate vision upload path.
+            if detected_mime == "application/pdf":
+                mime_type = detected_mime
         except OSError:
             is_text = False
     else:
         is_text = exists and WorkspaceManager.is_text_file(path)
     if is_text:
-        return True, True, "text"
+        return True, True, "text", mime_type
     if mime_type in _INLINE_PREVIEW_MIME_TYPES:
-        return True, False, "inline"
-    return False, False, "unsupported"
+        return True, False, "inline", mime_type
+    return False, False, "unsupported", mime_type
 
 
 def read_session_upload_text_preview(path: Path, max_bytes: int) -> tuple[str, bool]:
@@ -802,7 +807,7 @@ def _resource_descriptor(
             )
         )
         status = "changed" if changed else "ready"
-    can_preview, is_text, preview_status = _preview_info(path, mime_type, exists=exists, origin=origin)
+    can_preview, is_text, preview_status, mime_type = _preview_info(path, mime_type, exists=exists, origin=origin)
     file_key = hashlib.sha256(f"{origin}:{os.path.normcase(str(path))}".encode("utf-8")).hexdigest()
     return {
         "resourceID": resource_id,

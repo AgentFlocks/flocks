@@ -418,7 +418,8 @@ async def upload_files(
             continue
 
         if purpose == "chat":
-            from flocks.session.files import create_chat_upload_target, remove_staged_chat_upload, store_upload
+            from flocks.session.files import create_chat_upload_target, discard_staged_chat_upload, store_upload
+            from flocks.session.utils.attachment_content import classify_chat_attachment
             from flocks.utils.id import Identifier
 
             filename = sanitize_filename(unquote(raw_name), fallback="")
@@ -446,6 +447,9 @@ async def upload_files(
                 if total > max_bytes:
                     results.append({"name": filename, "error": f"File too large (max {max_mb} MB)"})
                     continue
+                # Classification can fail while reading the staged file. Keep
+                # that failure local to this item, before creating a mirror.
+                mime_type, is_text = classify_chat_attachment(target)
                 # Kept through the file store as well, like every upload.
                 await store_upload(target)
                 completed = True
@@ -456,11 +460,16 @@ async def upload_files(
                 # Also runs for CancelledError. A failed create must never
                 # remove an existing upload with the same ID.
                 if target is not None and not completed:
-                    remove_staged_chat_upload(current_user.id, upload_id)
+                    try:
+                        await asyncio.shield(discard_staged_chat_upload(current_user.id, upload_id))
+                    except Exception as exc:
+                        # A cleanup outage must not discard successful items
+                        # or replace the original upload/cancellation error.
+                        log.warn("workspace.chat_file.cleanup_failed", {
+                            "upload_id": upload_id,
+                            "error_type": type(exc).__name__,
+                        })
 
-            from flocks.session.utils.attachment_content import classify_chat_attachment
-
-            mime_type, is_text = classify_chat_attachment(target)
             log.info("workspace.chat_file.staged", {
                 "upload_id": upload_id,
                 "name": filename,

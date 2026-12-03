@@ -156,12 +156,17 @@ def extract_file_text(
     mime: str,
     filename: str,
     url: str,
+    max_chars: int = _DEFAULT_MAX_CHARS,
 ) -> Optional[str]:
     """Read a file and return its text representation.
 
     Detects text by content regardless of suffix or MIME, and handles PDF
     separately. Binary files remain available to tools via the file reference.
+    ``max_chars`` bounds the body preview; labels and full-file links are extra.
     """
+    max_chars = min(_DEFAULT_MAX_CHARS, max(0, max_chars))
+    if max_chars == 0:
+        return None
     mime = mime.partition(";")[0].strip().lower()
     # PDF needs its complete document; plain/unknown attachments only need a
     # bounded preview. Keep the original file intact for subsequent tool reads.
@@ -171,12 +176,14 @@ def extract_file_text(
 
     extracted: Optional[str] = None
     if mime == "application/pdf":
-        extracted = extract_pdf_text_from_bytes(data)
+        extracted = extract_pdf_text_from_bytes(data, max_chars=max_chars)
+        if extracted and url.startswith("file:") and len(url) <= 4096:
+            extracted += f"\n[Read the full attachment with file tools]({url})"
     else:
         byte_truncated = len(data) > TEXT_SAMPLE_BYTES
         decoded = decode_attachment_text(data[:TEXT_SAMPLE_BYTES], final=not byte_truncated)
         if decoded is not None:
-            truncated, was_truncated = truncate_extracted_text(decoded)
+            truncated, was_truncated = truncate_extracted_text(decoded, max_chars=max_chars)
             if truncated:
                 suffix = "\n\n[Text content truncated]" if was_truncated or byte_truncated else ""
                 if suffix and url.startswith("file:") and len(url) <= 4096:
