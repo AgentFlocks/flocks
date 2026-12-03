@@ -33,6 +33,7 @@ import {
   Download,
   Eye,
   FileText,
+  FolderUp,
   ImageIcon,
   ListTree,
   Loader2,
@@ -84,6 +85,7 @@ import { areChatMessagePartsRenderEqual } from './sessionChatRenderEquality';
 import SessionCacheUsage from './SessionCacheUsage';
 import { areCacheUsageCallsEqual, getMessageCacheUsageCall, type CacheUsageCall } from '@/features/session-chat/cacheUsage';
 import { workspaceAPI } from '@/api/workspace';
+import { FolderFileLimitError, MAX_FOLDER_FILES, readDroppedFiles } from '@/utils/folderUpload';
 import { formatSmartTime } from '@/utils/time';
 import { getAgentDisplayDescription } from '@/utils/agentDisplay';
 import { copyText } from '@/utils/clipboard';
@@ -414,6 +416,7 @@ interface ComposerAttachment {
   id: string;
   file: File;
   name: string;
+  relativePath?: string;
   status: AttachmentStatus;
   /** For document attachments: the opaque staging ID returned by chat upload. */
   uploadID?: string;
@@ -2424,6 +2427,9 @@ export default function SessionChat({
   const scrollToBottomRafRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const [readingFolder, setReadingFolder] = useState(false);
+  const pendingFolderReadsRef = useRef(0);
   const composerAddMenuButtonRef = useRef<HTMLButtonElement>(null);
   const isComposingRef = useRef(false);
 
@@ -2485,7 +2491,7 @@ export default function SessionChat({
     () => [...successfulDocAttachments, ...successfulImageAttachments],
     [successfulDocAttachments, successfulImageAttachments],
   );
-  const hasUploadingFiles = attachments.some((attachment) => attachment.status === 'uploading');
+  const hasUploadingFiles = readingFolder || attachments.some((attachment) => attachment.status === 'uploading');
   const canSend = !transport?.disabled && !sending && !hasUploadingFiles &&
     (
       !!input.trim()
@@ -3431,6 +3437,8 @@ export default function SessionChat({
     if (previous.draftKey === draftKey && previous.sessionId === sessionId) return;
     if (draftKey !== undefined && previous.draftKey === draftKey) return;
     attachmentScopeRef.current += 1;
+    pendingFolderReadsRef.current = 0;
+    setReadingFolder(false);
     discardAttachments();
   }, [draftKey, sessionId, discardAttachments]);
 
@@ -3661,53 +3669,66 @@ export default function SessionChat({
   }, [setAttachments]);
 
   const uploadSelectedFiles = useCallback(async (entries: Array<{ id: string; file: File }>) => {
-    if (entries.length === 0) return;
-    try {
-      const response = await workspaceAPI.upload(
-        entries.map((entry) => entry.file),
-        WORKSPACE_UPLOAD_DEST,
-        'chat',
-      );
-      const uploaded = response.data.uploaded ?? [];
-      entries.forEach(({ id }, index) => {
-        const result = uploaded[index];
-        const attachment = attachmentsRef.current.find((item) => item.id === id);
-        // Register every returned ID, even if its chip was cancelled or the
-        // component unmounted while this batch was in flight. Dispose per item,
-        // outside React state updaters (which may be replayed or never run).
-        if (result?.uploadID) {
-          if (!uploadOwnershipRef.current.has(result.uploadID)) {
-            uploadOwnershipRef.current.set(result.uploadID, 'draft');
+    for (let offset = 0; offset < entries.length; offset += 50) {
+      const batch = entries.slice(offset, offset + 50).filter(({ id }) => (
+        attachmentsMountedRef.current && attachmentsRef.current.some((item) => item.id === id)
+      ));
+      if (batch.length === 0) continue;
+      try {
+        const response = await workspaceAPI.upload(
+          batch.map((entry) => entry.file),
+          WORKSPACE_UPLOAD_DEST,
+          'chat',
+        );
+        const uploaded = response.data.uploaded ?? [];
+        batch.forEach(({ id }, index) => {
+          const result = uploaded[index];
+          const attachment = attachmentsRef.current.find((item) => item.id === id);
+          // Register every returned ID, even if its chip was cancelled or the
+          // component unmounted while this batch was in flight. Dispose per item,
+          // outside React state updaters (which may be replayed or never run).
+          if (result?.uploadID) {
+            if (!uploadOwnershipRef.current.has(result.uploadID)) {
+              uploadOwnershipRef.current.set(result.uploadID, 'draft');
+            }
+            if (!attachmentsMountedRef.current || !attachment || result.error) disposeUpload(result.uploadID);
           }
-          if (!attachmentsMountedRef.current || !attachment || result.error) disposeUpload(result.uploadID);
-        }
-        if (!attachmentsMountedRef.current || !attachment) return;
-        if (attachment.uploadID && attachment.uploadID !== result?.uploadID) disposeUpload(attachment.uploadID);
-        updateAttachment(id, (current) => !result || result.error || !result.uploadID ? {
-          ...current,
-          status: 'error',
-          uploadID: undefined,
-          error: result?.error || t('chat.upload.errorGeneric'),
-        } : {
-          ...current,
-          name: result.name || current.name,
-          status: 'success',
-          uploadID: result.uploadID,
-          mime: result.mime || current.file.type || 'application/octet-stream',
-          error: undefined,
+          if (!attachmentsMountedRef.current || !attachment) return;
+          if (attachment.uploadID && attachment.uploadID !== result?.uploadID) disposeUpload(attachment.uploadID);
+          updateAttachment(id, (current) => !result || result.error || !result.uploadID ? {
+            ...current,
+            status: 'error',
+            uploadID: undefined,
+            error: result?.error || t('chat.upload.errorGeneric'),
+          } : {
+            ...current,
+            name: current.relativePath || result.name || current.name,
+            status: 'success',
+            uploadID: result.uploadID,
+            mime: result.mime || current.file.type || 'application/octet-stream',
+            error: undefined,
+          });
         });
-      });
-    } catch (err: any) {
-      const detail = extractErrorMessage(err, t('chat.upload.errorGeneric'));
-      setAttachments((prev) => prev.map((attachment) => (
-        entries.some((entry) => entry.id === attachment.id)
-          ? { ...attachment, status: 'error', error: detail }
-          : attachment
-      )));
+      } catch (err: any) {
+        const detail = extractErrorMessage(err, t('chat.upload.errorGeneric'));
+        setAttachments((prev) => prev.map((attachment) => (
+          batch.some((entry) => entry.id === attachment.id)
+            ? { ...attachment, status: 'error', error: detail }
+            : attachment
+        )));
+      }
     }
   }, [disposeUpload, setAttachments, updateAttachment, t]);
 
-  const queueFilesForUpload = useCallback((picked: File[], { imageBlocked = false }: { imageBlocked?: boolean } = {}) => {
+  const queueFilesForUpload = useCallback((picked: File[], {
+    imageBlocked = false,
+    relativePaths = new Map<File, string>(),
+  }: { imageBlocked?: boolean; relativePaths?: Map<File, string> } = {}) => {
+    if ((relativePaths.size > 0 || picked.some((file) => file.webkitRelativePath)) && picked.length > MAX_FOLDER_FILES) {
+      toast.error(t('chat.upload.folderLimit', { count: MAX_FOLDER_FILES }));
+      return;
+    }
+    const relativePath = (file: File) => relativePaths.get(file) || file.webkitRelativePath || undefined;
     const files = interceptFilesRef.current ? interceptFilesRef.current(picked) : picked;
     if (files.length === 0) return;
     const validDocEntries: Array<{ id: string; file: File }> = [];
@@ -3735,7 +3756,8 @@ export default function SessionChat({
         invalidAttachments.push({
           id,
           file,
-          name: file.name,
+          name: relativePath(file) || file.name,
+          relativePath: relativePath(file),
           status: 'error',
           error: t('chat.upload.invalidType'),
         });
@@ -3755,7 +3777,8 @@ export default function SessionChat({
         ...validDocEntries.map(({ id, file }) => ({
           id,
           file,
-          name: file.name,
+          name: relativePath(file) || file.name,
+          relativePath: relativePath(file),
           status: 'uploading' as const,
         })),
       ]);
@@ -3769,7 +3792,8 @@ export default function SessionChat({
         ...validImageFiles.map(({ id, file }) => ({
           id,
           file,
-          name: file.name,
+          name: relativePath(file) || file.name,
+          relativePath: relativePath(file),
           status: 'uploading' as const,
           isImage: true,
         })),
@@ -3784,7 +3808,7 @@ export default function SessionChat({
           .then(({ compressed, dataUrl }) => {
             setAttachments((prev) => prev.map((a) =>
               a.id === id
-                ? { ...a, file: compressed, name: compressed.name, status: 'success' as const, dataUrl, isImage: true }
+                ? { ...a, file: compressed, name: a.relativePath || compressed.name, status: 'success' as const, dataUrl, isImage: true }
                 : a
             ));
           })
@@ -3818,7 +3842,7 @@ export default function SessionChat({
         .then(({ compressed, dataUrl }) => {
           setAttachments((prev) => prev.map((a) =>
             a.id === attachmentId
-              ? { ...a, file: compressed, name: compressed.name, status: 'success' as const, dataUrl, error: undefined }
+              ? { ...a, file: compressed, name: a.relativePath || compressed.name, status: 'success' as const, dataUrl, error: undefined }
               : a
           ));
         })
@@ -3860,12 +3884,42 @@ export default function SessionChat({
     }
   }, []);
 
-  const handleComposerDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    if (event.dataTransfer.files.length === 0) return;
+  const handleComposerDrop = useCallback(async (event: React.DragEvent<HTMLDivElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes('Files')) return;
     event.preventDefault();
     setIsDragOver(false);
-    handleFileSelection(event.dataTransfer.files);
-  }, [handleFileSelection]);
+    const scope = attachmentScopeRef.current;
+    const isCurrent = () => attachmentsMountedRef.current && scope === attachmentScopeRef.current;
+    let startedReading = false;
+    try {
+      const pending = readDroppedFiles(event.dataTransfer);
+      // Ordinary file drops retain their synchronous ordering with paste and
+      // host file interceptors. Only directory traversal needs an async read.
+      if (!(pending instanceof Promise)) {
+        queueFilesForUpload(pending.files);
+        return;
+      }
+      startedReading = true;
+      pendingFolderReadsRef.current += 1;
+      setReadingFolder(true);
+      const result = await pending;
+      if (!isCurrent()) return;
+      if (result.hasDirectory && result.files.length === 0) {
+        toast.error(t('chat.upload.emptyFolder'));
+        return;
+      }
+      queueFilesForUpload(result.files, { relativePaths: result.relativePaths });
+    } catch (error) {
+      if (isCurrent()) toast.error(error instanceof FolderFileLimitError
+        ? t('chat.upload.folderLimit', { count: MAX_FOLDER_FILES })
+        : t('chat.upload.folderReadError'));
+    } finally {
+      if (startedReading && isCurrent()) {
+        pendingFolderReadsRef.current -= 1;
+        setReadingFolder(pendingFolderReadsRef.current > 0);
+      }
+    }
+  }, [queueFilesForUpload, t, toast]);
 
   /**
    * Execute a slash command via the dedicated command API.
@@ -5311,6 +5365,18 @@ export default function SessionChat({
                 event.target.value = '';
               }}
             />
+            <input
+              ref={folderInputRef}
+              type="file"
+              className="hidden"
+              aria-label={t('chat.addMenu.folder')}
+              {...{ webkitdirectory: '' }}
+              multiple
+              onChange={(event) => {
+                handleFileSelection(event.target.files);
+                event.target.value = '';
+              }}
+            />
             <CommandDropdown
               visible={showCommandDropdown}
               query={commandQuery}
@@ -5375,8 +5441,14 @@ export default function SessionChat({
                     )}
                   </div>
                 )}
+                {readingFolder && (
+                  <div role="status" className="flex items-center gap-2 px-3 pt-2 text-xs text-zinc-500">
+                    <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+                    {t('chat.upload.readingFolder')}
+                  </div>
+                )}
                 {attachments.length > 0 && (
-                  <div className={`flex flex-wrap gap-2 px-3 ${nodeRef ? 'pb-2' : 'pt-2'} ${attachments.length > 0 ? '' : 'hidden'}`}>
+                  <div className={`flex max-h-40 overflow-y-auto flex-wrap gap-2 px-3 ${nodeRef ? 'pb-2' : 'pt-2'} ${attachments.length > 0 ? '' : 'hidden'}`}>
                     {attachments.map((attachment) => {
                       const isUploading = attachment.status === 'uploading';
                       const isError = attachment.status === 'error';
@@ -5438,7 +5510,7 @@ export default function SessionChat({
                             <FileText aria-hidden="true" className="w-3.5 h-3.5 flex-shrink-0" />
                           )}
                           <div className="min-w-0">
-                            <div className="truncate font-medium">{attachment.name}</div>
+                            <div className="truncate font-medium" title={attachment.name}>{attachment.name}</div>
                             {attachment.error && (
                               <div className="text-[11px] truncate">{attachment.error}</div>
                             )}
@@ -5637,6 +5709,24 @@ export default function SessionChat({
                             <Paperclip aria-hidden="true" className="h-3.5 w-3.5" />
                           </span>
                           <span className="min-w-0 flex-1 truncate">{t('chat.addMenu.files')}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            closeComposerAddMenu();
+                            if (folderInputRef.current && 'webkitdirectory' in folderInputRef.current) {
+                              folderInputRef.current.click();
+                            } else {
+                              toast.error(t('chat.upload.folderNotSupported'));
+                            }
+                          }}
+                          className="group flex h-10 w-full items-center gap-2.5 rounded-[9px] px-2 text-left text-[13px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100/90 hover:text-zinc-950 dark:text-zinc-200 dark:hover:bg-white/[0.07] dark:hover:text-white"
+                        >
+                          <span className="grid h-7 w-7 place-items-center text-zinc-500 transition-colors group-hover:text-zinc-800 dark:text-zinc-400 dark:group-hover:text-white shrink-0">
+                            <FolderUp aria-hidden="true" className="h-3.5 w-3.5" />
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">{t('chat.addMenu.folder')}</span>
                         </button>
                         {composerAddMenuSlot && (
                           <div className="mt-0.5 border-t border-zinc-100 pt-0.5 dark:border-white/[0.07]">

@@ -1347,6 +1347,13 @@ class SessionRunner:
             import base64 as _b64
             data = read_file_part_bytes(url)
             if data:
+                # A directory upload may contain identically named images.
+                # Keep its relative path beside the image in the model input.
+                # Browser paths use '/', but other clients may send Windows '\\'.
+                if filename and ("/" in filename or "\\" in filename):
+                    label = f"[Attached image: {filename}]"
+                    blocks.append({"type": "text", "text": label})
+                    text_fallbacks.append(label)
                 blocks.append({
                     "type": "image",
                     "mimeType": mime,
