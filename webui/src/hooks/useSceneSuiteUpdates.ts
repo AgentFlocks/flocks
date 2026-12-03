@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { hubAPI, type HubSceneSuite } from '@/api/hub';
+import { AuthContext } from '@/contexts/authState';
 import { SCENE_SUITES_CHANGED_EVENT, sceneSuiteErrorMessage } from '@/utils/sceneSuites';
 import { useSSE, type SSEEvent } from './useSSE';
 import { createSharedResource, useSharedResource } from './useSharedResource';
@@ -19,6 +20,22 @@ const sceneSuitesResource = createSharedResource<HubSceneSuite[]>({
   },
   getErrorMessage: (error) => sceneSuiteErrorMessage(error, 'Failed to load scene suites'),
 });
+
+// The account whose suites the shared list holds: what one account may see
+// (its private scenes) is never shown to the next one signed in on this page.
+let resourceOwner: string | null | undefined;
+
+function claimForAccount(owner: string | null): void {
+  if (resourceOwner === owner) return;
+  const first = resourceOwner === undefined;
+  resourceOwner = owner;
+  if (first) return;
+  cancelScheduledRefresh();
+  sceneSuitesResource.clear();
+  void sceneSuitesResource.fetch({ force: true });
+}
+
+const EMPTY_SUITES: HubSceneSuite[] = [];
 
 let resumeSubscribers = 0;
 let refreshTimer: number | null = null;
@@ -78,6 +95,7 @@ export async function notifySceneSuitesChanged(): Promise<HubSceneSuite[]> {
 
 export function __resetSceneSuiteUpdatesForTesting(): void {
   cancelScheduledRefresh();
+  resourceOwner = undefined;
   lastBackgroundRefreshAt = 0;
   sceneSuitesResource.resetForTesting();
 }
@@ -86,7 +104,19 @@ export function useSceneSuiteUpdates({ viewingScenes = false, userId }: {
   viewingScenes?: boolean;
   userId?: string;
 } = {}) {
-  const { data: suites, loading, error, initialized, refetch } = useSharedResource(sceneSuitesResource);
+  const auth = useContext(AuthContext);
+  const owner = auth?.user?.id ?? null;
+  // Until the list is claimed for this account (before the browser paints) it shows nothing.
+  const stale = resourceOwner !== undefined && resourceOwner !== owner;
+  useLayoutEffect(() => {
+    claimForAccount(owner);
+  }, [owner]);
+  const shared = useSharedResource(sceneSuitesResource);
+  const { refetch } = shared;
+  const suites = stale ? EMPTY_SUITES : shared.data;
+  const loading = stale ? true : shared.loading;
+  const error = stale ? null : shared.error;
+  const initialized = stale ? false : shared.initialized;
   const storageKey = `${SEEN_STORAGE_PREFIX}:${userId || 'local'}`;
   const [seen, setSeen] = useState(() => readSeen(storageKey));
   const available = useMemo(() => suites.filter((suite) => suite.state === 'available' && !suite.installedVersion), [suites]);

@@ -21,7 +21,20 @@ def _workspace(workspace_id: str, *, native: bool = False, placement: str = "sce
 
 @pytest.fixture()
 def suites(monkeypatch):
+    from types import SimpleNamespace
+
+    from flocks.hub.scenes import service as scene_service
+
     monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", lambda: {"ops_ui": "ops-suite", "team_ui": "team-suite"})
+
+    # Both suites installed in full: the scene manager opens their workspaces (see tests/hub/test_scene_manager.py).
+    async def installed_suites():
+        return [
+            SimpleNamespace(id=suite_id, installed=True, state="installed", workspaceId=None)
+            for suite_id in ("ops-suite", "team-suite")
+        ]
+
+    monkeypatch.setattr(scene_service, "_all_suites", installed_suites)
 
 
 def test_scene_workspaces_carry_their_suite(suites):

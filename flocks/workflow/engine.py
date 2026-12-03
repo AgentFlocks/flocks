@@ -1256,6 +1256,19 @@ class WorkflowEngine:
             # Audit sinks record the attempt under the call id; give this
             # operation one of its own like any tool invocation.
             call_id = getattr(ctx, "call_id", None) or f"{call_prefix}-{uuid.uuid4().hex}"
+            operation_extra: Dict[str, Any] = {
+                **dict(ctx.extra or {}),
+                "tool_call_id": call_id,
+                "tool_source": "workflow",
+                "tool_category": tool_category,
+                "workflow_node_id": node.id,
+            }
+            # A node's code runs in the runtime chosen for it: a sandbox when
+            # sandbox.mode asks for one, also where the tool context -- the
+            # tools the code calls, on the host -- names none.
+            code_sandbox = getattr(runtime or self.runtime, "sandbox", None) if tool_category == "code" else None
+            if isinstance(code_sandbox, dict) and code_sandbox.get("workspace_dir"):
+                operation_extra["sandbox"] = dict(code_sandbox)
             payload = await build_session_tool_execution_payload(
                 session_id=ctx.session_id,
                 message_id=ctx.message_id,
@@ -1263,13 +1276,7 @@ class WorkflowEngine:
                 tool_name=tool_name,
                 tool_input=tool_input,
                 tool_schema=tool_schema,
-                tool_context_extra={
-                    **dict(ctx.extra or {}),
-                    "tool_call_id": call_id,
-                    "tool_source": "workflow",
-                    "tool_category": tool_category,
-                    "workflow_node_id": node.id,
-                },
+                tool_context_extra=operation_extra,
                 validated_input=tool_input,
             )
             payload = {**payload, **location}

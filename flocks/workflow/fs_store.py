@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 from pydantic_core import PydanticCustomError
 
 from flocks.utils.log import Log
+from . import kept_triggers
 from .definition_io import WorkflowDefinitionError, parse_definition, write_definition
 
 from .center import resolve_workflow_scan_roots
@@ -155,6 +156,10 @@ def read_workflow_dir(
         if json_file.is_file():
             workflow_json = parse_definition(json_file.read_text(encoding="utf-8"), json_file.name)
             json_mtime_ms = int(json_file.stat().st_mtime * 1000)
+            kept = kept_triggers.of(wf_dir, workflow_id, workflow_json)
+            if kept is not None:
+                workflow_json["triggers"] = kept.triggers
+                json_mtime_ms = max(json_mtime_ms, kept.updated_at)
         else:
             workflow_json = dict(_EMPTY_DRAFT_WORKFLOW_JSON)
             json_mtime_ms = 0

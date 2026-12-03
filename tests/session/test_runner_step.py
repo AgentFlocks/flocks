@@ -3407,6 +3407,7 @@ async def test_process_step_persists_visible_error_when_model_returns_empty_stre
         runner.session.id,
         MessageRole.USER,
         "hello",
+        part_metadata={"insertPending": True},
         agent="rex",
         model={"providerID": "empty-provider", "modelID": "empty-model"},
     )
@@ -3438,6 +3439,7 @@ async def test_process_step_persists_visible_error_when_model_returns_empty_stre
     runner.callbacks = RunnerCallbacks(event_publish_callback=publish_event)
 
     result = await runner._process_step(messages, user)
+    assert (await Message.parts(user.id, runner.session.id))[0].metadata["insertPending"] is True
     messages_with_parts = await Message.list_with_parts(runner.session.id)
     assistant = next(item for item in messages_with_parts if item.info.role == MessageRole.ASSISTANT)
     visible_text = "\n".join(

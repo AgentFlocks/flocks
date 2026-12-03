@@ -900,3 +900,61 @@ async def test_project_removal_can_keep_its_tasks_as_ungrouped(
     assert restored["id"] == project["id"]
     grouped = (await client.get("/api/session", params={"view": "list", "manager": "true", "projectID": project["id"]})).json()
     assert session_id in [item["id"] for item in grouped]
+
+
+@pytest.mark.asyncio
+async def test_project_context_round_trip(client, tmp_path):
+    worktree = tmp_path / "new"
+    payload = {
+        "name": "Rex project",
+        "worktree": str(worktree),
+        "description": "Review operational requirements",
+        "references": [
+            {"kind": "file", "path": str(tmp_path / "notes.txt")},
+            {"kind": "folder", "path": str(tmp_path / "references")},
+        ],
+    }
+    result = await client.post("/api/project", json=payload)
+    assert result.status_code == 200
+    project = result.json()
+    assert project["scope"] == "workbench"
+    persisted = (await client.get("/api/project/current", params={"projectID": project["id"]})).json()
+    assert persisted["description"] == payload["description"]
+    assert persisted["references"] == payload["references"]
+    assert list(worktree.iterdir()) == []
+    duplicate = await client.post("/api/project", json={**payload, "description": "different"})
+    assert duplicate.status_code == 409
+    invalid = await client.post("/api/project", json={**payload, "references": [{"kind": "file", "path": "relative.txt"}]})
+    assert invalid.status_code == 400
+
+    url = "/api/project/" + project["id"]
+    assert (await client.patch(url, json={"name": "Renamed"})).json()["references"] == payload["references"]
+    assert (await client.patch(url, json={"name": "Bad", "references": [{"kind": "file", "path": "relative"}]})).status_code == 400
+    saved = await client.patch(url, json={"name": "Renamed", "description": "Updated", "references": []})
+    assert saved.status_code == 200
+    reopened = (await client.get(url)).json()
+    assert (reopened["id"], reopened["worktree"], reopened["description"], reopened["references"]) == (
+        project["id"], str(worktree), "Updated", []
+    )
+
+
+@pytest.mark.asyncio
+async def test_remote_client_cannot_open_desktop_picker(client):
+    result = await client.post("/api/project/choose-path", json={"kind": "folder"})
+    assert result.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_default_project_parent_outside_workspace(client, tmp_path, monkeypatch):
+    from flocks.workspace.manager import WorkspaceManager
+
+    workspace = tmp_path / "workspace"
+    allowed = tmp_path / "approved"
+    allowed.mkdir()
+    monkeypatch.setenv("FLOCKS_PROJECT_ROOTS", str(allowed))
+    monkeypatch.setattr(WorkspaceManager.get_instance(), "get_workspace_dir", lambda: workspace)
+    result = await client.get("/api/project/workspace-root")
+    assert result.json() == {"path": str(workspace.resolve()), "projectParent": str(allowed.resolve())}
+    response = await client.post("/api/project", json={"name": "Sample", "worktree": str(allowed / "Sample")})
+    assert response.status_code == 200
+    assert (allowed / "Sample").is_dir()

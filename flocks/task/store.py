@@ -718,6 +718,36 @@ class TaskStore:
 
     @classmethod
     @_write_operation
+    async def update_scheduler_definition(cls, scheduler: TaskScheduler) -> TaskScheduler:
+        """Write what a task is and when it is due.  Whether it runs at all -- its status -- stays as the store has it."""
+        scheduler.touch()
+        db = await cls._writer_db()
+        await db.execute(
+            """
+            UPDATE task_schedulers SET
+              title=?, description=?, mode=?, priority=?, source=?, trigger=?,
+              execution_mode=?, agent_name=?, context=?, tags=?, updated_at=?
+            WHERE id=?
+            """,
+            (
+                scheduler.title,
+                scheduler.description,
+                scheduler.mode.value,
+                scheduler.priority.value,
+                _json(scheduler.source),
+                _json(scheduler.trigger),
+                scheduler.execution_mode.value,
+                scheduler.agent_name,
+                _json(scheduler.context),
+                json.dumps(scheduler.tags),
+                scheduler.updated_at.isoformat(),
+                scheduler.id,
+            ),
+        )
+        return scheduler
+
+    @classmethod
+    @_write_operation
     async def delete_scheduler(cls, scheduler_id: str) -> bool:
         db = await cls._writer_db()
         cur = await db.execute(

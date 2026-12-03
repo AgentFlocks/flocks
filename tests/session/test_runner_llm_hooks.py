@@ -391,6 +391,14 @@ async def test_call_llm_blocks_provider_when_hook_stage_probe_fails(monkeypatch:
 
 @pytest.mark.asyncio
 async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypatch: pytest.MonkeyPatch):
+    from flocks.session import request_snapshot
+    original_snapshot = request_snapshot.build_request_snapshot
+    snapshots = []
+    def capture_snapshot(**kwargs):
+        captured = original_snapshot(**kwargs)
+        snapshots.append(captured)
+        return captured
+    monkeypatch.setattr(request_snapshot, "build_request_snapshot", capture_snapshot)
     runner = _make_runner("ses_runner_langfuse_redacted")
     runner.session.metadata = {
         "langfuse": {
@@ -477,6 +485,9 @@ async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypa
         assistant_msg=assistant_msg,
     )
 
+    assert len(snapshots) == 1
+    assert "alice@example.com" not in str(snapshots)
+    assert "[[V_EMAIL_1]]" in str(snapshots)
     assert result.action == "stop"
     assert generation_inputs
     assert trace_inputs
@@ -892,6 +903,8 @@ async def test_model_timing_closes_on_every_stream_exit(monkeypatch, outcome):
     class Provider:
         async def chat_stream(self, **_kwargs):
             assert saved[0]["time"]["start"] == 1000  # Before first response.
+            yield SimpleNamespace(delta=None, reasoning=None, tool_calls=None)  # Heartbeat, not output.
+            now[0] = 2.0
             for _ in range(100):
                 yield SimpleNamespace(delta="a", reasoning=None, tool_calls=None)
             now[0] = 11.0
@@ -909,7 +922,8 @@ async def test_model_timing_closes_on_every_stream_exit(monkeypatch, outcome):
     else:
         with pytest.raises(RuntimeError if outcome == "error" else asyncio.CancelledError):
             await call
-    assert len(saved) == 2  # No per-token writes.
+    assert len(saved) == 4  # Start, first content, close, final metrics; never per-token.
+    assert saved[-1]["modelTiming"] == {"requestStart": 1000, "firstOutput": 2000, "lastOutput": 2000, "finished": True}
     assert saved[-1]["time"]["end"] == 11000
     assert saved[-1]["id"] == saved[0]["id"]
 
@@ -1003,3 +1017,41 @@ async def test_cancel_while_queued_for_provider_slot_returns_loop_budget(monkeyp
         outside_holder.release()
         set_loop_budget(loop, 0)
         concurrency.reset_limiters_for_testing()
+
+
+@pytest.mark.parametrize("sealed", [True, False, "btw"])
+async def test_a_sealed_agent_prompt_is_not_recorded_with_the_request(monkeypatch, sealed):
+    # The agent API never shows a sealed (prompt_protected) agent's prompt; the
+    # recorded request must not hand it to whoever can read the session.
+    runner = _make_runner("ses_sealed_request")
+    if sealed == "btw":  # a side question quotes its main session: same as a sealed prompt
+        runner.session.metadata = {"contextSource": {"sessionID": "ses_main", "mode": "live"}}
+    saved = []
+
+    async def store(_session, _message, part):
+        saved.append(part.model_dump(mode="json"))
+
+    monkeypatch.setattr(runner_mod, "StreamProcessor", _FakeProcessor)
+    monkeypatch.setattr(runner_mod.Message, "store_part", store)
+    monkeypatch.setattr(runner_mod.Message, "update", AsyncMock())
+    monkeypatch.setattr(runner_mod.HookPipeline, "has_stage_handlers", AsyncMock(return_value=False))
+
+    class Provider:
+        async def chat_stream(self, **_kwargs):
+            yield SimpleNamespace(delta="ok", reasoning=None, tool_calls=None)
+
+    await runner._call_llm(
+        provider=Provider(),
+        messages=[ChatMessage(role="system", content="SEALED-PROMPT-TEXT"), ChatMessage(role="user", content="hi")],
+        tools=[], agent=SimpleNamespace(name="sealed", prompt_protected=sealed is True),
+        assistant_msg=SimpleNamespace(id="msg_sealed_request"),
+    )
+    from flocks.session import request_snapshots
+
+    assert saved[-1]["modelTiming"]["finished"] is True
+    withheld = sealed is not False
+    assert (saved[0]["requestInput"] is None) is withheld
+    recorded = (await request_snapshots.load("ses_sealed_request", saved[0]["id"], saved[0]["requestInput"])
+                if saved[0]["requestInput"] is not None else None)
+    assert ("SEALED-PROMPT-TEXT" in str(recorded)) is not withheld
+    assert "SEALED-PROMPT-TEXT" not in str(saved)  # never inside the parts

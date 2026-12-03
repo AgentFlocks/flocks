@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from flocks.auth.service import AuthService, TEMP_PASSWORD_TTL_HOURS
 from flocks.server.auth import require_admin
+from flocks.server.routes.auth import require_current_password
 
 router = APIRouter()
 
@@ -29,6 +30,7 @@ class UserResponse(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
     new_password: Optional[str] = Field(None, min_length=8, max_length=128)
     force_reset: bool = True
 
@@ -65,6 +67,7 @@ async def update_user_contract_scope(user_id: str, payload: ContractScopeRequest
 @router.post("/users/{user_id}/reset-password", summary="管理员重置密码")
 async def reset_user_password(user_id: str, payload: ResetPasswordRequest, request: Request) -> dict:
     require_admin(request)
+    await require_current_password(request, payload.current_password)
     target_user = await AuthService.get_user_by_id(user_id)
     if not target_user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")

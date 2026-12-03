@@ -22,6 +22,7 @@ export interface DelegateDetailSheetProps {
   agentName: string;
   description: string;
   status: string;
+  sideQuestion?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -65,6 +66,7 @@ export default function DelegateDetailSheet({
   agentName,
   description,
   status,
+  sideQuestion = false,
 }: DelegateDetailSheetProps) {
   const { t } = useTranslation('common');
   const dot = STATUS_DOT[status] ?? STATUS_DOT.pending;
@@ -127,7 +129,7 @@ export default function DelegateDetailSheet({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end">
+    <div role="dialog" aria-label={sideQuestion ? "BTW" : description} className="fixed inset-0 z-50 flex justify-end">
       {/* Backdrop */}
       <div
         className="absolute inset-0 bg-black/30 backdrop-blur-[2px] transition-opacity"
@@ -158,7 +160,7 @@ export default function DelegateDetailSheet({
               <h2 className="text-sm font-semibold text-gray-900 truncate">{agentName}</h2>
               <span className="flex items-center gap-1 text-[10px] font-medium text-gray-500">
                 <span className={`inline-block w-1.5 h-1.5 rounded-full ${dot}`} />
-                {statusLabel}
+                {sideQuestion ? t("session:chat.control.sideQuestion") : statusLabel}
               </span>
             </div>
             <p className="text-xs text-gray-500 truncate mt-0.5">{description}</p>
@@ -166,6 +168,7 @@ export default function DelegateDetailSheet({
 
           <button
             onClick={onClose}
+            aria-label={t("common:close", "Close")}
             className="p-1.5 rounded-md text-gray-400 hover:text-gray-600 hover:bg-gray-200/60 transition-colors"
           >
             <X className="w-4 h-4" />
@@ -177,16 +180,18 @@ export default function DelegateDetailSheet({
           <SessionChat
             sessionId={sessionId}
             live
-            hideInput
+            hideInput={!sideQuestion}
+            sideQuestion={sideQuestion}
             display={{
               compact: false,
+              showActions: sideQuestion,
               pageCanvas: true,
               showTimestamp: true,
               collapseIntermediateSteps: true,
               processGroupsDefaultOpen: false,
               processGroupsOpenWhileActive: true,
             }}
-            agentName={agentName}
+            agentName={sideQuestion ? undefined : agentName}
             className="h-full"
             emptyText={t('delegate.emptyChat')}
           />

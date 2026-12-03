@@ -465,7 +465,7 @@ def _token(value: str):
         (httpx.Response(200, json=manifest_with(b"x", sha256="not-a-digest")), "信息不完整"),
         (httpx.Response(200, json=manifest_with(b"x", url="http://mirror.example/flockspro.run")), "不是 https"),
         (httpx.Response(502), "HTTP 502"),
-        (httpx.Response(200, text="<html>"), "不是 JSON"),
+        (httpx.Response(200, text="<html>"), "数据格式异常"),
     ],
 )
 async def test_eu3_what_console_says_is_said_as_it_is(machine: Path, monkeypatch: pytest.MonkeyPatch, answer, says):
@@ -505,7 +505,7 @@ async def test_eu3_a_sign_in_console_refuses_is_forgotten(machine: Path, monkeyp
 
 
 async def test_eu3_without_console_or_licence_there_is_nothing_to_ask(machine: Path, monkeypatch: pytest.MonkeyPatch):
-    with pytest.raises(enterprise.EnterpriseUpgradeError, match="没有配置 Console"):
+    with pytest.raises(enterprise.EnterpriseUpgradeError, match="未配置 Console 地址"):
         await enterprise.fetch_offer()
     monkeypatch.setenv("FLOCKS_CONSOLE_BASE_URL", "https://console.example")
     with pytest.raises(enterprise.EnterpriseUpgradeError, match="没有企业版授权"):
@@ -1218,7 +1218,7 @@ def test_eu8_one_upgrade_at_a_time_on_windows_too(windows: Path, monkeypatch: py
     fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=locking)
     monkeypatch.setitem(sys.modules, "msvcrt", fake)
     with enterprise.upgrade_lock():
-        with pytest.raises(enterprise.EnterpriseUpgradeError, match="已经在升级了"):
+        with pytest.raises(enterprise.EnterpriseUpgradeError, match="正在升级"):
             with enterprise.upgrade_lock():
                 pass
 

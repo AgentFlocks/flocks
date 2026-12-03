@@ -275,3 +275,17 @@ async def test_a_write_given_up_on_is_cancelled_before_the_step_ends(tmp_path, m
     assert write_cancelled.is_set()
     # Given up on once, not tried again on the way out.
     assert attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stream_persists_provider_input_snapshot(tmp_path, monkeypatch):
+    parts = await _cancel_mid_stream(tmp_path, monkeypatch, [_chunk(reasoning="partial thought")])
+    from flocks.session import request_snapshots
+
+    steps = [p for p in parts if p.type == "step-start" and p.requestInput]
+    assert len(steps) == 1
+    assert "payload" not in steps[0].requestInput  # kept apart from the parts
+    snapshots = [await request_snapshots.load(steps[0].sessionID, steps[0].id, steps[0].requestInput)]
+    assert snapshots[0]["boundary"] == "provider.chat_stream"
+    assert snapshots[0]["payload"]["messages"][-1]["content"] == "count to a thousand"
+    assert snapshots[0]["modelID"] == "m"

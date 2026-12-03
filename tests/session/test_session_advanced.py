@@ -672,14 +672,15 @@ class TestForkChildren:
         await Message.create(parent.id, MessageRole.USER, "Copy me")
         copy_started = asyncio.Event()
         allow_copy = asyncio.Event()
-        original_get_text_content = Message.get_text_content
+        original_parts = Message.parts
 
-        async def blocking_get_text_content(message):
-            copy_started.set()
-            await allow_copy.wait()
-            return await original_get_text_content(message)
+        async def blocking_parts(message_id, session_id=None):
+            if session_id == parent.id:
+                copy_started.set()
+                await allow_copy.wait()
+            return await original_parts(message_id, session_id)
 
-        monkeypatch.setattr(Message, "get_text_content", blocking_get_text_content)
+        monkeypatch.setattr(Message, "parts", blocking_parts)
 
         fork_task = asyncio.create_task(Session.fork(parent.project_id, parent.id))
         await asyncio.wait_for(copy_started.wait(), timeout=1)

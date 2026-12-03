@@ -31,4 +31,23 @@ describe('GuidedCreatePanel', () => {
     expect(screen.getByRole('button', { name: '从 Rex 提取配置' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '验证效果' })).toBeInTheDocument();
   });
+
+  it('shows what the host offers ahead of the guides, in the same card', () => {
+    render(
+      <GuidedCreatePanel
+        title="Rex 辅助创建"
+        description="拖入场景包直接创建，或让 Rex 从头创建。"
+        groups={[{ title: '创建引导', actions: [{ label: '创建场景', description: '创建', prompt: 'create' }] }]}
+        scrollTestId="guided-scroll"
+        onStartPrompt={vi.fn()}
+      >
+        <form aria-label="上传场景包" />
+      </GuidedCreatePanel>,
+    );
+
+    const scroll = screen.getByTestId('guided-scroll');
+    const form = screen.getByRole('form', { name: '上传场景包' });
+    expect(scroll).toContainElement(form);
+    expect(form.compareDocumentPosition(screen.getByTestId('guided-create-section-创建引导')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 });

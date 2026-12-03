@@ -176,6 +176,26 @@ class ToolExecutionTool(_FrozenContract):
     raw_input: dict[str, Any] = Field(default_factory=dict)
     validated_input: dict[str, Any] = Field(default_factory=dict)
     schema_digest: Optional[str] = None
+    # Where the call resolves a relative path, and whether it runs in a
+    # sandbox, so that a handler deciding on a path looks at the file the
+    # tool will touch.
+    #
+    # ``working_dir`` is the base directory of tools that resolve paths with
+    # flocks.tool.path_utils.resolve_tool_path (the file tools). For bash it
+    # is the directory a command runs in when it names no ``workdir``; bash
+    # asked to run on the host from a sandboxed context is reported on the
+    # host, in the context's directory. A ``workdir`` is bash's own to
+    # resolve: against the context's directory, and for a command in a
+    # sandbox it must then be a directory in the sandbox's workspace, which
+    # is used in its place otherwise. For a workflow's own code it is the
+    # workspace of the runtime the code runs in.
+    #
+    # It is None when Flocks cannot say before the tool runs: ``read`` in a
+    # headless read-only sandbox looks in the sandbox's workspace and then in
+    # the project. It says nothing of a tool that keeps directories of its
+    # own (doc_parser's outputs, a terminal already open for pty.input).
+    working_dir: Optional[str] = None
+    sandboxed: bool = False
 
 
 class ToolExecutionSafetyMode(_FrozenContract):

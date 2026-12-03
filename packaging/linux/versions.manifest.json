@@ -29,6 +29,26 @@
     "version": "2.5.0",
     "archive_url": "https://github.com/megastep/makeself/archive/refs/tags/release-{version}.tar.gz"
   },
+  "sandbox": {
+    "description": "What an offline package carries for sandbox mode (packaging/linux/sandbox/build-sandbox-bundle.sh): the Docker static binaries and the sandbox's default image, both checked against the digests here. Bump docker: take the new docker-<version>.tgz of each architecture from base_url and put its sha256 here. Bump the image: `python3 packaging/linux/sandbox/export_image.py resolve --image docker.io/library/python:slim` prints the digests to pin.",
+    "docker": {
+      "version": "29.9.3",
+      "base_url": "https://download.docker.com/linux/static/stable",
+      "cn_base_url": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable",
+      "sha256": {
+        "x86_64": "3fb5d1f13014c18cc54945bc177c58a9056a482dada031e17d12cf2e6922c973",
+        "aarch64": "1b27fd739378ef938401e81ce5afb73b7ad7432d4f598814a9ff5f826bb464d2"
+      }
+    },
+    "image": {
+      "ref": "python:slim",
+      "source": "docker.io/library/python",
+      "digest": {
+        "x86_64": "sha256:3c5426211a36454d7a58b31e306cfefaac2c63b016e9f1a067b652ec602a4d15",
+        "aarch64": "sha256:33489dc4f32b745c71f67623ca7ed2537d47c48f5da513d850d6bdd2fcc7fb37"
+      }
+    }
+  },
   "arch": {
     "x86_64": { "triple": "x86_64", "node_arch": "x64" },
     "aarch64": { "triple": "aarch64", "node_arch": "arm64" }

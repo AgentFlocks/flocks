@@ -2470,6 +2470,7 @@ class SessionLoop:
                             log.error("loop.compaction_failed", {"session_id": ctx.session.id})
                             if callbacks.on_error:
                                 await callbacks.on_error("Compaction failed")
+                            loop_error = "Compaction failed"
                             break
 
                         if compaction_result == "skipped":
@@ -2483,8 +2484,9 @@ class SessionLoop:
                         
                     except Exception as e:
                         log.error("loop.compaction_error", {"error": str(e)})
+                        loop_error = f"Compaction error: {str(e)}"
                         if callbacks.on_error:
-                            await callbacks.on_error(f"Compaction error: {str(e)}")
+                            await callbacks.on_error(loop_error)
                         break
             
             # ----------------------------------------------------------------
@@ -2752,19 +2754,26 @@ class SessionLoop:
                                 "overflow_compaction_attempts": ctx.overflow_compaction_attempts,
                             })
 
-                            # Check if we've exhausted compaction attempts
-                            # (matches OpenClaw MAX_OVERFLOW_COMPACTION_ATTEMPTS)
-                            if ctx.overflow_compaction_attempts >= MAX_OVERFLOW_COMPACTION_ATTEMPTS:
+                            compaction_hist = _get_compaction_history(ctx.session.id)
+                            _in_cooldown = (
+                                compaction_hist.summary_cooldown_until > 0
+                                and compaction_hist.summary_cooldown_until
+                                > time.monotonic()
+                            )
+                            # Give up once the attempts are spent (matches
+                            # OpenClaw MAX_OVERFLOW_COMPACTION_ATTEMPTS), or
+                            # after one attempt while the summary model cools
+                            # down: until the cooldown ends every attempt skips
+                            # the summary the same way, so the remaining ones
+                            # only ended the turn the same way a moment later.
+                            if (
+                                ctx.overflow_compaction_attempts >= MAX_OVERFLOW_COMPACTION_ATTEMPTS
+                                or (ctx.overflow_compaction_attempts > 0 and _in_cooldown)
+                            ):
                                 # Distinguish "provider down / in cooldown" from
                                 # "context genuinely too large" so users get
                                 # actionable advice instead of a generic error.
-                                compaction_hist = _get_compaction_history(ctx.session.id)
                                 _provider_error = compaction_hist.summary_last_error
-                                _in_cooldown = (
-                                    compaction_hist.summary_cooldown_until > 0
-                                    and compaction_hist.summary_cooldown_until
-                                    > time.monotonic()
-                                )
                                 _cooldown_secs = max(
                                     0,
                                     round(compaction_hist.summary_cooldown_until
@@ -2775,23 +2784,30 @@ class SessionLoop:
                                     # Provider-side issue: cooldown still active
                                     # or last call recorded an error.  Tell the
                                     # user to wait / retry rather than open a new
-                                    # session (their context is fine).
+                                    # session (their context is fine).  The
+                                    # cooldown belongs to the session, so another
+                                    # model only helps if its window fits.
                                     _notice_msg = (
-                                        "摘要模型暂时不可用，上下文压缩跳过了本轮压缩。"
+                                        "摘要模型暂时不可用"
+                                        + (f"（{_provider_error}）" if _provider_error else "")
+                                        + "，上下文仍超过压缩阈值，本轮在调用对话模型前停止。"
                                         + (
-                                            f"冷却剩余约 {_cooldown_secs} 秒，"
-                                            if _in_cooldown else ""
+                                            f"冷却剩余约 {_cooldown_secs} 秒，到时发送「继续」即可重试；"
+                                            if _in_cooldown else "请稍后发送「继续」重试；"
                                         )
-                                        + "建议稍后继续，或切换到其他模型重试。"
+                                        + "也可以换用上下文窗口更大的模型。"
                                     )
                                     _error_msg = (
-                                        "Compaction skipped: summary provider unavailable "
-                                        f"({_provider_error or 'cooldown active'})."
+                                        "Context compaction is unavailable: the summary model failed"
+                                        + (f" ({_provider_error})" if _provider_error else "")
+                                        + ". The context is still over the compaction threshold, "
+                                        "so this turn stopped before calling the chat model."
                                         + (
-                                            f" Cooldown expires in ~{_cooldown_secs}s."
-                                            if _in_cooldown else ""
+                                            f" Retry in ~{_cooldown_secs}s"
+                                            if _in_cooldown else " Retry later"
                                         )
-                                        + " Wait for the provider to recover or switch models."
+                                        + ' (send "continue"), or switch to a model with a larger'
+                                        " context window."
                                     )
                                 else:
                                     # Context is genuinely too large even after
@@ -2825,12 +2841,22 @@ class SessionLoop:
                                     "session_id": ctx.session.id,
                                     "attempts": ctx.overflow_compaction_attempts,
                                     "max": MAX_OVERFLOW_COMPACTION_ATTEMPTS,
+                                    "reason": (
+                                        "attempts_exhausted"
+                                        if ctx.overflow_compaction_attempts
+                                        >= MAX_OVERFLOW_COMPACTION_ATTEMPTS
+                                        else "summary_cooldown"
+                                    ),
                                     "tokens": tokens_dict,
                                     "in_cooldown": _in_cooldown,
                                     "provider_error": _provider_error or None,
                                 })
                                 if callbacks.on_error:
                                     await callbacks.on_error(_error_msg)
+                                # The turn failed: without this the loop ends as
+                                # a normal stop with no reply, and the chat route
+                                # publishes an empty ``finish="stop"`` completion.
+                                loop_error = _error_msg
                                 break
 
                             await cls._push_context_usage_before_cleanup(ctx, callbacks)
@@ -2965,6 +2991,7 @@ class SessionLoop:
                                 log.error("loop.compaction_failed", {"session_id": ctx.session.id})
                                 if callbacks.on_error:
                                     await callbacks.on_error("Compaction failed")
+                                loop_error = "Compaction failed"
                                 break
 
                             if compaction_result == "skipped":

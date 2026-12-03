@@ -245,6 +245,51 @@ def _iter_agent_dirs(scan_dir: Path) -> List[Path]:
     return agent_dirs
 
 
+def _agent_search_dirs(dirs: Optional[List[Path]] = None) -> List[tuple[Path, bool, str]]:
+    """(directory, is_native, source) tuples scan_and_load reads — order determines first-wins priority."""
+    search_dirs: List[tuple[Path, bool, str]] = [(_BUILTIN_AGENTS_DIR, True, "builtin")]
+    if _PLUGIN_AGENTS_DIR.exists():
+        search_dirs.append((_PLUGIN_AGENTS_DIR, False, "user"))
+    # Project-level plugin agents: resolved at call time because cwd is dynamic
+    project_agents_dir = Path.cwd() / ".flocks" / "plugins" / "agents"
+    if project_agents_dir.exists() and project_agents_dir != _PLUGIN_AGENTS_DIR:
+        search_dirs.append((project_agents_dir, True, "project"))
+    if dirs:
+        search_dirs.extend((d, False, "extra") for d in dirs)
+    return search_dirs
+
+
+def agent_definitions(dirs: Optional[List[Path]] = None, *, strict: bool = False) -> List[tuple[str, Path]]:
+    """(name, agent.yaml) of every agent definition scan_and_load reads, shadowed ones included.
+
+    For checks of which names are taken and by what file: a name defined twice
+    is listed twice.  A definition that does not parse is not listed (it does
+    not load either); one that cannot be read at all is skipped too, unless
+    *strict* (a caller that must not decide on a partial list), which raises.
+    """
+    found: List[tuple[str, Path]] = []
+    for scan_dir, _native, _source in _agent_search_dirs(dirs):
+        if not scan_dir.is_dir():
+            continue
+        for agent_dir in _iter_agent_dirs(scan_dir):
+            yaml_path = agent_dir / "agent.yaml"
+            try:
+                text = yaml_path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue  # read, but not text the loader takes: it does not load either
+            except OSError:
+                if strict:
+                    raise
+                continue
+            try:
+                raw = yaml.safe_load(text) or {}
+            except Exception:
+                continue
+            if isinstance(raw, dict):
+                found.append((str(raw.get("name") or agent_dir.name), yaml_path))
+    return found
+
+
 def scan_and_load(dirs: Optional[List[Path]] = None) -> Dict[str, AgentInfo]:
     """
     Scan agent directories and load all valid agents.
@@ -265,16 +310,7 @@ def scan_and_load(dirs: Optional[List[Path]] = None) -> Dict[str, AgentInfo]:
     Returns:
         Dict mapping agent name → AgentInfo.
     """
-    # (directory, is_native, source) tuples — order determines first-wins priority.
-    search_dirs: List[tuple[Path, bool, str]] = [(_BUILTIN_AGENTS_DIR, True, "builtin")]
-    if _PLUGIN_AGENTS_DIR.exists():
-        search_dirs.append((_PLUGIN_AGENTS_DIR, False, "user"))
-    # Project-level plugin agents: resolved at call time because cwd is dynamic
-    project_agents_dir = Path.cwd() / ".flocks" / "plugins" / "agents"
-    if project_agents_dir.exists() and project_agents_dir != _PLUGIN_AGENTS_DIR:
-        search_dirs.append((project_agents_dir, True, "project"))
-    if dirs:
-        search_dirs.extend((d, False, "extra") for d in dirs)
+    search_dirs = _agent_search_dirs(dirs)
 
     result: Dict[str, AgentInfo] = {}
     selected_sources: Dict[str, tuple[str, Path]] = {}

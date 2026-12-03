@@ -154,7 +154,7 @@ async def test_read_only_install_is_refused_before_download(
 
     assert [step.stage for step in progresses] == ["error"]
     assert str(target) in progresses[0].message
-    assert "无法就地升级" in progresses[0].message
+    assert "无法升级" in progresses[0].message
     assert upgrade_env.calls == []
 
 
@@ -251,7 +251,7 @@ async def test_release_replacing_the_source_is_refused_before_backup_when_the_ro
 
     assert progresses[-1].stage == "error"
     assert str(install_root) in progresses[-1].message
-    assert "无法就地升级" in progresses[-1].message
+    assert "无法升级" in progresses[-1].message
     assert backups == [] and handoffs == [] and captured == []
     assert not (install_root / "new_core.py").exists()
 

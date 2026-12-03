@@ -185,3 +185,41 @@ async def test_activity_survives_a_failing_backend_and_needs_a_signed_in_user(ro
     monkeypatch.setattr(routes, "require_user", lambda _request: SimpleNamespace(id="usr_1"))
     # A missed beat is not the page's problem.
     assert (await routes.record_activity(request)).status_code == 204
+
+
+async def test_a_password_check_before_a_reset_is_counted_as_a_sign_in(routes, monkeypatch: pytest.MonkeyPatch):
+    """dev's reset routes ask the acting account for its password first: with a
+    backend that counts failed sign-ins, its lockout decides (from the request's
+    address) and this process's limiter stands aside, as at sign-in."""
+    user = _user("mia")
+    monkeypatch.setattr(routes, "require_user", lambda _request: user)
+    for _ in range(routes._LOGIN_MAX_FAILURES_PER_USER_AND_IP + 1):
+        routes._login_rate_limiter.record_failure(username="mia", ip="10.0.0.9")
+    seen: list[LoginContext] = []
+    answers = iter([None, ValueError("当前密码错误"), LoginLocked("尝试次数过多，请 15 分钟后再试", retry_after=900)])
+
+    async def _verify(_user, *, current_password: str):
+        seen.append(get_current_login_context())
+        answer = next(answers)
+        if answer is not None:
+            raise answer
+
+    monkeypatch.setattr(routes.AuthService, "verify_current_password", _verify)
+    _counting_backend(monkeypatch, routes, counts=True)
+    # This process's bucket for the name and address is locked: not asked.
+    await routes.require_current_password(_request(), "pw-123456")  # secret-guard: allow 误报：测试用的假口令
+    with pytest.raises(HTTPException) as caught:
+        await routes.require_current_password(_request(), "bad")
+    assert (caught.value.status_code, caught.value.detail) == (400, "当前密码错误")
+    with pytest.raises(HTTPException) as caught:
+        await routes.require_current_password(_request(), "bad")
+    assert caught.value.status_code == 429 and caught.value.headers["Retry-After"] == "900"
+    assert caught.value.detail == "尝试次数过多，请 15 分钟后再试"
+    assert seen == [LoginContext(client_ip="10.0.0.9")] * 3
+    assert get_current_login_context() == LoginContext()
+
+    # Without a counting backend this process's limiter still answers first.
+    _counting_backend(monkeypatch, routes, counts=False)
+    with pytest.raises(HTTPException) as caught:
+        await routes.require_current_password(_request(), "pw-123456")  # secret-guard: allow 误报：测试用的假口令
+    assert caught.value.status_code == 429 and len(seen) == 3

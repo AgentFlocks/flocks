@@ -703,6 +703,78 @@ def _http_execution_profile() -> Dict[str, Any]:
     }
 
 
+async def _attach_session_sandbox(ctx: ToolContext, *, tool_name: str, session_id: str) -> Optional[ToolResult]:
+    """Give a tool run in a session's context that session's sandbox, as the session runner does.
+
+    The session's own agent and directory decide (the agent named with the
+    request is the caller's to choose). A tool that works on files or runs
+    code then reaches the sandbox's workspace and nothing outside it; with
+    sandbox mode on and no sandbox to be had, the call is refused instead of
+    running on the server. In a sandboxed session the tool runs as the
+    session's agent too: what a tool may reach from a sandbox depends on its
+    agent (self-improve's skill directory). Returns the refusal, or None once
+    *ctx* carries what the runner would give the call.
+    """
+    from flocks.agent.registry import Agent, may_act_as
+    from flocks.auth.context import get_current_auth_user
+    from flocks.config import Config
+    from flocks.sandbox.config import resolve_sandbox_config_for_agent
+    from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
+    from flocks.sandbox.tool_context import tool_sandbox_meta
+    from flocks.session.core.session_state import get_main_session_id
+    from flocks.session.session import Session
+
+    def refusal(error: str) -> ToolResult:
+        return ToolResult(success=False, error=error, metadata={"sandbox": True, "blocked_by_policy": True})
+
+    try:
+        session = await Session.get_by_id(session_id)
+        agent_id = str(getattr(session, "agent", "") or "").strip() or await Agent.default_agent()
+        config = await Config.get()
+        config_data = config.model_dump(by_alias=True, exclude_none=True)
+        main_session_key = get_main_session_id() or session_id
+        runtime = resolve_sandbox_runtime_status(
+            config_data=config_data,
+            session_key=session_id,
+            agent_id=agent_id,
+            main_session_key=main_session_key,
+        )
+        sandbox_config = resolve_sandbox_config_for_agent(config_data, agent_id) if runtime.sandboxed else None
+        allowed = not runtime.sandboxed or await may_act_as(agent_id, get_current_auth_user())
+    except Exception as exc:
+        log.warn("tool.execute.sandbox_unresolved", {"tool": tool_name, "session": session_id, "error": str(exc)})
+        return refusal(
+            "Whether this session runs in a sandbox could not be determined; the tool was not run. "
+            f"({type(exc).__name__})"
+        )
+    if not allowed:
+        return refusal(f"Agent {agent_id} is reserved for the system; tools cannot run as it over this API")
+
+    async def sandbox_context():
+        from flocks.sandbox.context import resolve_sandbox_context
+
+        return await resolve_sandbox_context(
+            config_data=config_data,
+            session_key=session_id,
+            agent_id=agent_id,
+            main_session_key=main_session_key,
+            workspace_dir=getattr(session, "directory", None),
+        )
+
+    meta = await tool_sandbox_meta(
+        tool_name,
+        runtime=runtime,
+        sandbox_config=sandbox_config,
+        sandbox_context=sandbox_context,
+    )
+    ctx.extra.update(meta["extra"])
+    if meta["blocked"]:
+        return refusal(meta["error"])
+    if runtime.sandboxed:
+        ctx.agent = agent_id
+    return None
+
+
 def _permission_denied_http_error(exc: Exception) -> HTTPException:
     """Normalize permission failures into a consistent 403 response."""
     detail = str(exc).strip() or _DIRECT_HTTP_BLOCKED_MESSAGE
@@ -731,6 +803,10 @@ async def _execute_with_http_context(
         message_id=validated_message_id,
         agent=agent,
     )
+    if validated_session_id:
+        refused = await _attach_session_sandbox(ctx, tool_name=tool_name, session_id=validated_session_id)
+        if refused is not None:
+            return refused
     try:
         result = await ToolRegistry.execute(tool_name=tool_name, ctx=ctx, **params)
     except (DeniedError, PermissionError) as exc:

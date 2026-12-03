@@ -376,8 +376,8 @@ def _install_write_blocker(*paths: Path) -> str | None:
     for path in paths:
         if path.exists() and not os.access(path, os.W_OK | os.X_OK):
             return (
-                f"安装目录 {path} 当前服务用户写不了（只读挂载或属主不对），无法就地升级。"
-                "请用部署流程更新版本，或给服务用户写权限后再升级。"
+                f"服务账号没有安装目录 {path} 的写入权限（只读挂载或属主不正确），无法升级。"
+                "请通过部署流程更新版本，或授予写入权限后再升级。"
             )
     return None
 

@@ -85,3 +85,25 @@ def test_state_is_kept_out_of_the_plugin_files(workspace_store: WebUIPagesStore,
 def test_unknown_workspace_id_is_rejected(workspace_store: WebUIPagesStore):
     with pytest.raises(FileNotFoundError):
         workspace_store.set_workspace_enabled("missing_ui", False)
+
+
+def test_looking_up_a_workspace_writes_nothing(tmp_path, monkeypatch):
+    """``workspace_dir`` only reads: pages of the older root are not taken over by a look."""
+    legacy, root = tmp_path / "legacy", tmp_path / "root"
+    page = legacy / "old-page"
+    page.mkdir(parents=True)
+    (page / "manifest.json").write_text('{"id": "old-page", "title": "Old", "route": "/contracts/webui/old-page"}', encoding="utf-8")
+    space = root / "ui_one"
+    (space / "page_one").mkdir(parents=True)
+    (space / "workspace.json").write_text(
+        '{"id": "ui_one", "title": "One", "sections": [{"id": "main", "label": "Main", "pageIds": ["page-one", "gone"]}]}', encoding="utf-8")
+    (space / "page_one" / "manifest.json").write_text(
+        '{"id": "page-one", "title": "One", "route": "/contracts/webui/page-one"}', encoding="utf-8")
+    store = WebUIPagesStore(root=root, project_root=None, legacy_root=legacy)
+
+    assert store.workspace_dir("ui_one") == space.resolve()
+    found = store.read_workspace_package(space)
+    assert found.opens and found.shows("page-one") and not found.shows("gone")
+    assert list(found.pages) == ["page-one"] and found.missing == ["gone"] and not found.unreadable
+    assert store.workspace_dir("ui_two") is None
+    assert sorted(path.name for path in root.iterdir()) == ["ui_one"]

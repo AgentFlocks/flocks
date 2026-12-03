@@ -2112,6 +2112,13 @@ class SessionRunner:
             chat_messages_started_at = time.perf_counter()
             try:
                 chat_messages = await self._to_chat_messages(messages, system_prompts)
+                if self.session.metadata.get("contextSource", {}).get("mode") == "live":
+                    from flocks.session.live_context import assemble_live_context
+                    chat_messages = await assemble_live_context(
+                        self.session, last_user.id, chat_messages,
+                        provider_id=self.provider_id, model_id=self.model_id,
+                        cache=self._static_cache,
+                    )
             finally:
                 if previous_queued_user_ids is None:
                     if hasattr(self, "_queued_user_message_ids"):
@@ -2860,7 +2867,14 @@ class SessionRunner:
             self._build_channel_context_prompt(),
             self._build_device_asset_hint(),
         )
+        from flocks.session.files import project_context_references
+
+        references = await project_context_references(self.session) if not sandbox_context else []
         source_context = TurnPromptContext(
+            project_references=(
+                "Project context paths selected by the user (JSON):\n"
+                + json.dumps(references, ensure_ascii=False) if references else None
+            ),
             tool_catalog=self._build_tool_catalog_prompt(agent),
             device_asset_hint=device_asset_hint,
             sandbox_context=sandbox_context,
@@ -3241,6 +3255,9 @@ class SessionRunner:
         messages: Optional[List[MessageInfo]] = None,
     ) -> List[Dict[str, Any]]:
         """Build tool definitions for LLM."""
+        if self.session.metadata.get("contextSource", {}).get("mode") == "live":
+            # Empty allowlist also prevents unsolicited model tool calls from executing.
+            return []
         started_at = time.perf_counter()
         selected_tool_infos, selection_metadata = await self._list_callable_tool_infos_for_turn(agent, messages or [])
         await self._publish_turn_tools_event(selection_metadata)
@@ -4177,6 +4194,17 @@ class SessionRunner:
                 "error_type": type(exc).__name__,
             })
 
+    async def _mark_insert_messages_read(self) -> None:
+        """Acknowledge the converted input once the provider starts responding."""
+        pending = getattr(self, "_pending_insert_parts", [])
+        for part in pending:
+            updated = await Message.update_part(self.session.id, part.messageID, part.id, metadata={
+                **part.metadata, "insertPending": False, "insertReadAt": int(time.time() * 1000),
+            })
+            if updated is not None and self.callbacks.event_publish_callback:
+                await self.callbacks.event_publish_callback("message.part.updated", {"part": updated.model_dump(mode="json")})
+        self._pending_insert_parts = []
+
     async def _to_chat_messages(
         self,
         messages: List[MessageInfo],
@@ -4223,8 +4251,14 @@ class SessionRunner:
         message_signatures: List[Tuple[Any, ...]] = []
         parts_by_message = await Message.parts_many(self.session.id, [msg.id for msg in messages])
         await self._restore_channel_media(parts_by_message)
+        self._pending_insert_parts = []
         for msg in messages:
             parts = parts_by_message.get(msg.id, [])
+            if msg.role == "user":
+                self._pending_insert_parts.extend(
+                    part for part in parts if part.type == "text" and not getattr(part, "ignored", False)
+                    and part.text.strip() and (getattr(part, "metadata", None) or {}).get("insertPending")
+                )
             preloaded_parts.append(parts)
             message_signatures.append(
                 self._message_conversion_cache_key(
@@ -5145,7 +5179,25 @@ class SessionRunner:
         caller_exception = sys.exception()
         self._context_limit_basis = None
         try:
-            await model_activity.start()
+            # Capture after hooks/catalog transforms and limit adjustments, before
+            # the provider can mutate its arguments. Never replay a request because
+            # diagnostic capture failed. Resumed activity does not duplicate inputs.
+            from flocks.session.request_snapshot import build_request_snapshot
+            request_input = None
+            try:
+                # A sealed agent's prompt is never shown through the API, and a
+                # side question (/btw) carries its main session's history, which
+                # the side session's readers need not be able to read: their
+                # requests keep only their timing.
+                if not (getattr(agent, "prompt_protected", False)
+                        or self.session.metadata.get("contextSource", {}).get("mode") == "live"):
+                    request_input = build_request_snapshot(
+                        messages=messages, tools=provider_tools, options=provider_options,
+                        provider_id=self.provider_id, model_id=self.model_id,
+                    )
+            except Exception as exc:
+                log.warn("trajectory.request_capture_failed", {"error_type": type(exc).__name__})
+            await model_activity.start(request_input=request_input)
             # The request goes out from this provider instance with its
             # current endpoint and the model's current limits, as the stream
             # starts below (nothing awaited in between): a window it is refused
@@ -5181,6 +5233,10 @@ class SessionRunner:
                 chunk_counts["total"] += 1
                 self.execution_activity.update(state="streaming_model", last_activity_at=time.time())
                 self._attempt_state.received_chunk = True
+                if (getattr(self, "_pending_insert_parts", None) and not self.is_aborted
+                        and getattr(chunk, "event_type", None) != "error"
+                        and any(getattr(chunk, field, None) for field in ("delta", "reasoning", "tool_calls", "tool_input", "usage", "finish_reason"))):
+                    await self._mark_insert_messages_read()
                 if not first_chunk_logged:
                     first_chunk_logged = True
                     self._log_perf(
@@ -5190,6 +5246,11 @@ class SessionRunner:
                         model_id=self.model_id,
                     )
 
+                # Ignore role/usage/heartbeat frames: first output means observed
+                # reasoning, text, or tool-call content from the provider stream.
+                if (getattr(chunk, "delta", None) or getattr(chunk, "reasoning", None)
+                        or getattr(chunk, "tool_calls", None)):
+                    await model_activity.note_output()
                 chunk_finish = getattr(chunk, 'finish_reason', None)
                 if chunk_finish:
                     stream_finish_reason = chunk_finish
@@ -5448,6 +5509,7 @@ class SessionRunner:
             self._release_budget_slot("stream_finished")
             try:
                 await model_activity.stop()
+                await model_activity.finish_request()
             finally:
                 # Every way out of the stream passes here. A stop landing on
                 # an await of the error branch, or on this one after the

@@ -11,7 +11,7 @@ import asyncio
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from flocks.project.instance import Instance
 from flocks.tool import nofollow
@@ -47,6 +47,57 @@ def _context_workspace_dir(ctx: ToolContext) -> str | None:
     extra = ctx.extra if isinstance(ctx.extra, dict) else {}
     workspace_dir = str(extra.get("workspace_dir") or "").strip()
     return workspace_dir or None
+
+
+def sandbox_read_reaches_project(extra: Optional[Mapping[str, Any]]) -> bool:
+    """Whether ``read`` also looks in the project for a path the sandbox's workspace lacks.
+
+    A headless run in a read-only sandbox: the workspace holds what the run
+    wrote and the project stays readable beside it.
+    """
+    from flocks.session.runtime_controls import runtime_controls
+
+    sandbox = extra.get("sandbox") if isinstance(extra, Mapping) else None
+    return (
+        isinstance(sandbox, dict)
+        and sandbox.get("workspace_access") == "ro"
+        and runtime_controls.get() is not None
+    )
+
+
+def tool_working_dir(
+    extra: Optional[Mapping[str, Any]],
+    tool_name: Optional[str] = None,
+    tool_input: Optional[Mapping[str, Any]] = None,
+) -> tuple[Optional[str], bool]:
+    """Where a tool resolves a relative path in this context, and whether that is in a sandbox.
+
+    The choice :func:`resolve_tool_path` makes for a tool that names no base
+    directory of its own: the sandbox's workspace when the call runs in one,
+    else the context's workspace directory, else the default base directory.
+    It is reported with the tool call (``ToolExecutionTool``), so that what a
+    hook decides about a relative path is about the file the tool will touch.
+
+    No directory (None) where that is not known before the tool runs: a
+    ``read`` that looks in the sandbox's workspace and then in the project
+    (:func:`sandbox_read_reaches_project`). ``bash`` asked to run on the host
+    from a sandboxed context (``host: "host"``, where the sandbox policy lets
+    it) runs in the context's directory, and is reported there.
+    """
+    extra = extra if isinstance(extra, Mapping) else {}
+    sandbox = extra.get("sandbox")
+    sandbox_root = sandbox.get("workspace_dir") if isinstance(sandbox, dict) else None
+    on_the_host = (
+        tool_name == "bash"
+        and isinstance(tool_input, Mapping)
+        and str(tool_input.get("host") or "").strip().lower() == "host"
+    )
+    if sandbox_root and not on_the_host:
+        if tool_name == "read" and sandbox_read_reaches_project(extra):
+            return None, True
+        return normalize_user_path(sandbox_root), True
+    workspace_dir = str(extra.get("workspace_dir") or "").strip()
+    return normalize_user_path(workspace_dir or get_tool_base_dir()), False
 
 
 def _assert_verified_path(ctx: ToolContext, raw_path: str, resolved_path: str) -> None:
@@ -396,3 +447,15 @@ async def resolve_tool_path(
         worktree=resolved_worktree,
         sandbox_root=normalize_user_path(sandbox_root) if sandbox_root else None,
     )
+
+
+async def sandbox_held_path(ctx: Optional[ToolContext], path: str) -> str:
+    """*path* as a tool may open it: inside the sandbox's workspace when the call runs in one.
+
+    Raises ``ValueError`` (from :func:`resolve_tool_path`) for a path outside
+    the workspace; without a sandbox the path is returned unchanged.
+    """
+    sandbox = ctx.extra.get("sandbox") if ctx is not None and ctx.extra else None
+    if not (isinstance(sandbox, dict) and sandbox.get("workspace_dir")):
+        return path
+    return (await resolve_tool_path(ctx, path)).resolved_path

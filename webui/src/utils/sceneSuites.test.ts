@@ -14,6 +14,11 @@ describe('sceneSuiteErrorMessage', () => {
       httpError({ error: 'HTTPException', message: '「ai-redteam-workspace」1.1.0 需要新的授权' }),
       'x',
     )).toBe('「ai-redteam-workspace」1.1.0 需要新的授权');
+    // A { code, message } refusal as the server wraps it.
+    expect(sceneSuiteErrorMessage(
+      httpError({ error: 'HTTPException', message: { code: 'scene_error', message: '已有同名分组' } }),
+      'x',
+    )).toBe('已有同名分组');
   });
 
   it('falls back to the error itself, then to the fallback', () => {

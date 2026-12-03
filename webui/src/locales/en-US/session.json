@@ -510,7 +510,16 @@
       "allowOnce": "Allow once",
       "replyFailed": "Failed to submit the decision, please retry."
     },
-    "sendFailed": "Send failed"
+    "sendFailed": "Send failed",
+    "control": {
+      "failed": "Command failed",
+      "unsupported": "These commands require a main session and no attachments.",
+      "forkReply": "Fork from this reply",
+      "btwFollowing": "Following the main conversation · refreshed with each question",
+      "insertPending": "Waiting for the next step",
+      "openBtw": "BTW",
+      "sideQuestion": "Side question only"
+    }
   },
   "context": {
     "title": "Context",
@@ -549,6 +558,7 @@
     "emptyFolder": "This folder is empty",
     "project": "Project",
     "folder": "Folder",
+    "folderUnavailable": "Unavailable",
     "loaded": "Loaded",
     "loading": "Loading",
     "failed": "Failed",
@@ -894,5 +904,22 @@
       "inferences": "Inferences",
       "openItems": "Open items"
     }
+  },
+  "sceneCard": {
+    "secretHint": "The secret is kept in the secret store only: never in the conversation, summaries or logs.",
+    "secretReplace": "Set. Enter a new value to replace it",
+    "secretSubmit": "Submit securely",
+    "secretSaved": "Saved securely",
+    "secretFailed": "Could not save",
+    "show": "Show",
+    "hide": "Hide",
+    "checkPassed": "Configuration check passed",
+    "checkFailed": "Configuration check failed",
+    "useNow": "Use now",
+    "useFailed": "Could not open the scene",
+    "startUse": "Start using the scene",
+    "startUseGroup": "Scene",
+    "collapse": "Hide",
+    "expand": "Show"
   }
 }

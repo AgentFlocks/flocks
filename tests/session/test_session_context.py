@@ -291,6 +291,41 @@ async def test_unbound_context_does_not_infer_project_from_directory(project_ses
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["developer-studio", "workbench"])
+async def test_project_context_before_first_message(tmp_path, monkeypatch, scope):
+    from flocks.project.project import Project, ProjectReference
+
+    root = tmp_path / ".flocks"
+    monkeypatch.setenv("FLOCKS_ROOT", str(root))
+    monkeypatch.setenv("FLOCKS_PROJECT_ROOTS", str(tmp_path))
+    session = _session(tmp_path)
+    session.directory = str(root / "workspace" / "projects" / "sample")
+    references = [
+        ProjectReference(kind="folder", path=str(tmp_path / "specs")),
+        ProjectReference(kind="file", path=str(tmp_path / "brief.md")),
+    ]
+    project = await Project.create(owner_id=session.owner_user_id, name="sample",
+                                   scope=scope, worktree=session.directory, references=references)
+    session.project_id = project.id
+    from flocks.workspace.manager import WorkspaceManager
+    monkeypatch.setattr(WorkspaceManager.get_instance(), "get_workspace_dir", lambda: root / "workspace")
+    (tmp_path / "specs").mkdir()
+    with (
+        patch("flocks.session.files._messages_with_parts", new=AsyncMock(return_value=([], False, None))),
+        patch("flocks.session.features.todo.Todo.get_snapshot", new=AsyncMock(return_value=[])),
+    ):
+        snapshot = await build_session_context(session, include_roots=True)
+        assert snapshot["projectReferences"] == [
+            {"kind": "folder", "path": session.directory, "status": "available"},
+            {**references[0].model_dump(), "status": "unreadable"}, references[1].model_dump(),
+        ]
+        assert snapshot["counts"]["total"] == 3
+        assert not (await build_session_context(session, include_roots=False))["projectReferences"]
+        session.project_id = "default"
+        assert not (await build_session_context(session, include_roots=True))["projectReferences"]
+
+
+@pytest.mark.asyncio
 async def test_registered_project_root_does_not_require_matching_session_owner(project_session):
     session = project_session
     session.owner_user_id = "other-session-owner"

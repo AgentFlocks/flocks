@@ -240,12 +240,12 @@ def _console_return_url(request: Request, value: str) -> str:
         try:
             target = urlsplit(value)
         except ValueError:  # e.g. an unclosed [ of an IPv6 host
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="return_to 仅允许站内路径") from None
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="跳转地址仅支持站内路径。") from None
         if target.scheme not in ("http", "https") or target.netloc.lower() != host.lower() or not target.path:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="return_to 仅允许站内路径")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="跳转地址仅支持站内路径。")
         return urlunsplit((target.scheme, target.netloc, target.path, target.query, ""))
     if not value.startswith("/") or value.startswith("//") or "\\" in value:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="return_to 仅允许站内路径")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="跳转地址仅支持站内路径。")
     scheme = "https" if should_use_secure_cookie(request) else request.url.scheme
     return f"{scheme}://{host}{value}"
 
@@ -312,6 +312,10 @@ def _to_me_response(user, signed_in=None) -> MeResponse:
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1, max_length=128)
     new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class ResetOwnPasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
 
 
 class ResetOwnPasswordResponse(BaseModel):
@@ -696,11 +700,48 @@ async def change_password(payload: ChangePasswordRequest, response: Response, re
     return {"success": True}
 
 
+async def require_current_password(request: Request, current_password: str) -> None:
+    """Reauthenticate the acting local account, sharing limits across reset routes.
+
+    Counted as a sign-in is: an account backend that counts failed sign-ins
+    itself checks the password under its own lockout (the request's address
+    in the login context) and refuses with ``LoginLocked``; this process's
+    limiter then stands aside.
+    """
+    user = require_user(request)
+    ip = _request_ip(request)
+    limited_here = not _backend_counts_attempts()
+    if limited_here:
+        retry_after = _login_rate_limiter.check(username=user.username, ip=ip)
+        if retry_after is not None:
+            _raise_login_rate_limited(retry_after)
+    token = set_current_login_context(LoginContext(client_ip=ip))
+    try:
+        await AuthService.verify_current_password(user, current_password=current_password)
+    except LoginLocked as exc:
+        _raise_login_rate_limited(exc.retry_after, str(exc))
+    except ValueError as exc:
+        retry_after = _login_rate_limiter.record_failure(username=user.username, ip=ip) if limited_here else None
+        if retry_after is not None:
+            _raise_login_rate_limited(retry_after)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    finally:
+        reset_current_login_context(token)
+    if limited_here:
+        _login_rate_limiter.record_success(username=user.username, ip=ip)
+
+
 @router.post("/reset-password", response_model=ResetOwnPasswordResponse, summary="重置当前用户密码")
-async def reset_own_password(response: Response, request: Request) -> ResetOwnPasswordResponse:
+async def reset_own_password(
+    payload: ResetOwnPasswordRequest,
+    response: Response,
+    request: Request,
+) -> ResetOwnPasswordResponse:
     user = require_user(request)
     import secrets
     from datetime import UTC, datetime, timedelta
+
+    await require_current_password(request, payload.current_password)
 
     new_password = secrets.token_urlsafe(10)
     expires_at = (datetime.now(UTC) + timedelta(hours=TEMP_PASSWORD_TTL_HOURS)).isoformat()

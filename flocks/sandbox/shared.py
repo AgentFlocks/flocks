@@ -10,6 +10,7 @@
 import hashlib
 import os
 import re
+from typing import Optional
 
 from .defaults import DEFAULT_SANDBOX_WORKSPACE_ROOT
 
@@ -86,6 +87,25 @@ def _resolve_agent_id_from_session_key(session_key: str) -> str:
     if ":" in session_key:
         return session_key.split(":")[0]
     return "default"
+
+
+def resolve_container_user(configured: Optional[str]) -> Optional[str]:
+    """
+    沙箱容器以哪个用户运行。
+
+    配置了 ``docker.user`` 就用它；没配时用运行服务的账号（uid:gid）。容器里
+    的 root 去掉全部 capability 之后只是一个普通的 uid 0：工作区是从服务账号
+    挂进来的，它既不是属主也没有 DAC_OVERRIDE，写不进去；即便写得进去，留下
+    的文件属 root，服务自己再也改不了、删不掉。Windows 没有 uid，不传，沿用
+    镜像自己的用户。
+    """
+    if configured and configured.strip():
+        return configured
+    getuid = getattr(os, "getuid", None)
+    getgid = getattr(os, "getgid", None)
+    if getuid is None or getgid is None:
+        return None
+    return f"{getuid()}:{getgid()}"
 
 
 def get_default_workspace_root() -> str:

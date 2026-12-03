@@ -145,7 +145,11 @@ def test_run_workflow_uses_sandbox_runtime_when_context_has_sandbox(
 def test_run_workflow_uses_host_runtime_when_sandbox_mode_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """sandbox.mode=off should force host runtime for workflow."""
+    """sandbox.mode=off runs the workflow on the host when the call carries no sandbox.
+
+    A call that carries one comes from a session whose agent has its own
+    sandbox: its workflow code runs there too (tests/sandbox/test_sandbox_mounts.py).
+    """
     captured = {"runtime_class": None}
 
     class FakeSandboxRuntime:
@@ -177,17 +181,7 @@ def test_run_workflow_uses_host_runtime_when_sandbox_mode_off(
         },
     )
 
-    ctx = ToolContext(
-        session_id="s1",
-        message_id="m1",
-        extra={
-            "sandbox": {
-                "container_name": "flocks-sbx-test",
-                "workspace_dir": "/tmp/workspace",
-                "container_workdir": "/workspace",
-            }
-        },
-    )
+    ctx = ToolContext(session_id="s1", message_id="m1", extra={})
     workflow = {
         "id": "wf-1",
         "name": "wf",

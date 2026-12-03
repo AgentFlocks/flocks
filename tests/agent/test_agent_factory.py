@@ -1133,3 +1133,58 @@ class TestDeleteYamlAgent:
     ):
         self._setup_plugin_dir(tmp_path, monkeypatch)
         assert delete_yaml_agent("nonexistent-agent") is False
+
+
+def test_agent_definitions_list_a_shadowed_agent_too(tmp_path, monkeypatch):
+    """``agent_definitions`` keeps every agent.yaml scan_and_load reads, shadowed ones included."""
+    from flocks.agent import agent_factory as factory
+
+    built_in, user = tmp_path / "builtin", tmp_path / "user"
+    for root in (built_in, user):
+        (root / "shared").mkdir(parents=True)
+        (root / "shared" / "agent.yaml").write_text("name: shared\n", encoding="utf-8")
+    (user / "broken").mkdir()
+    (user / "broken" / "agent.yaml").write_text("name: [unclosed\n", encoding="utf-8")
+    monkeypatch.setattr(factory, "_BUILTIN_AGENTS_DIR", built_in)
+    monkeypatch.setattr(factory, "_PLUGIN_AGENTS_DIR", user)
+    monkeypatch.chdir(tmp_path)
+
+    assert list(factory.scan_and_load()) == ["shared"]
+    assert factory.agent_definitions() == [
+        ("shared", built_in / "shared" / "agent.yaml"),
+        ("shared", user / "shared" / "agent.yaml"),
+    ]
+
+
+def test_agent_definitions_strict_refuse_an_agent_file_they_cannot_read(tmp_path, monkeypatch):
+    """Strict listing: an agent.yaml that cannot be read stops it (a partial list would let a name
+    through unchecked); one that reads but does not parse is still left out, as it does not load."""
+    import os
+
+    import pytest
+
+    from flocks.agent import agent_factory as factory
+
+    built_in, user = tmp_path / "builtin", tmp_path / "user"
+    built_in.mkdir()
+    (user / "locked").mkdir(parents=True)
+    locked = user / "locked" / "agent.yaml"
+    locked.write_text("name: locked\n", encoding="utf-8")
+    (user / "broken").mkdir()
+    (user / "broken" / "agent.yaml").write_text("name: [unclosed\n", encoding="utf-8")
+    monkeypatch.setattr(factory, "_BUILTIN_AGENTS_DIR", built_in)
+    monkeypatch.setattr(factory, "_PLUGIN_AGENTS_DIR", user)
+    monkeypatch.chdir(tmp_path)
+    os.chmod(locked, 0)
+    try:
+        assert factory.agent_definitions() == []
+        with pytest.raises(OSError):
+            factory.agent_definitions(strict=True)
+    finally:
+        os.chmod(locked, 0o644)
+    assert factory.agent_definitions(strict=True) == [("locked", locked)]
+    # Read but not UTF-8: it does not load, so it is no name -- in either mode, nothing stops.
+    (user / "garbled").mkdir()
+    (user / "garbled" / "agent.yaml").write_bytes(b"name: \xff\xfe\n")
+    assert factory.agent_definitions() == [("locked", locked)]
+    assert factory.agent_definitions(strict=True) == [("locked", locked)]

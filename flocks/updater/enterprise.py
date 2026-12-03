@@ -465,12 +465,12 @@ async def fetch_offer() -> InstallerOffer:
     """Ask Console for the installer built for this machine's licence."""
     base = _console_base_url()
     if not base:
-        raise EnterpriseUpgradeError("这台机器没有配置 Console（FLOCKS_CONSOLE_BASE_URL），查不到新企业版")
+        raise EnterpriseUpgradeError("未配置 Console 地址（FLOCKS_CONSOLE_BASE_URL），无法检查新企业版。")
     licence_id = previous_licence_id()
     if not licence_id and _previous_installed():
         licence_id = previous_licence_id(await asyncio.to_thread(_previous_status))
     if not licence_id:
-        raise EnterpriseUpgradeError("这台机器上没有企业版授权，Console 不知道该给哪个安装包；请联系我们获取授权和安装包")
+        raise EnterpriseUpgradeError("当前机器没有企业版授权，Console 无法确定对应的安装包，请联系我们获取授权和安装包。")
     channel = (os.environ.get("FLOCKS_UPDATE_CHANNEL") or "flockspro").strip() or "flockspro"
     url = f"{base}/v1/manifest/latest?{urlencode({'channel': channel, 'license_id': licence_id})}"
     # Licence ids are free-form and a header only carries ASCII: the query above names it either way.
@@ -482,7 +482,7 @@ async def fetch_offer() -> InstallerOffer:
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(url, headers=headers, follow_redirects=True)
     except httpx.HTTPError as exc:
-        raise EnterpriseUpgradeError(f"连不上 Console：{exc}") from exc
+        raise EnterpriseUpgradeError(f"无法连接 Console：{exc}") from exc
     if resp.status_code == 401:
         if token:
             # Console no longer takes this sign-in: forget it, so the page offers to sign in again.
@@ -490,15 +490,15 @@ async def fetch_offer() -> InstallerOffer:
         raise EnterpriseUpgradeError("Console 要先登录才给安装包：点「云账号登录」后再检查")
     if resp.status_code == 403:
         # A sign-in Console takes, refused this (a licence of another account, say): it stays.
-        raise EnterpriseUpgradeError(f"Console 不给这台机器安装包：{_detail(resp) or 'HTTP 403'}")
+        raise EnterpriseUpgradeError(f"Console 未向本机提供安装包：{_detail(resp) or 'HTTP 403'}")
     if resp.status_code >= 400:
-        raise EnterpriseUpgradeError(f"Console 回答 HTTP {resp.status_code}")
+        raise EnterpriseUpgradeError(f"Console 返回异常（HTTP {resp.status_code}），请稍后重试。")
     try:
         manifest = resp.json()
     except ValueError as exc:
-        raise EnterpriseUpgradeError("Console 的回答不是 JSON") from exc
+        raise EnterpriseUpgradeError("Console 返回的数据格式异常，请稍后重试。") from exc
     if not isinstance(manifest, dict):
-        raise EnterpriseUpgradeError("Console 的回答格式不对")
+        raise EnterpriseUpgradeError("Console 返回的数据格式异常，请稍后重试。")
     offer = offered_installer(manifest, base)
     if offer is None:
         raise EnterpriseUpgradeError(
@@ -684,14 +684,14 @@ def upgrade_lock():
             try:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             except OSError:
-                raise EnterpriseUpgradeError("已经在升级了：另一个页面或终端正在给这台机器换装企业版") from None
+                raise EnterpriseUpgradeError("正在升级：其他页面或终端正在为本机安装企业版。") from None
         else:
             import fcntl
 
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise EnterpriseUpgradeError("已经在升级了：另一个页面或终端正在给这台机器换装企业版") from None
+                raise EnterpriseUpgradeError("正在升级：其他页面或终端正在为本机安装企业版。") from None
         yield
     finally:
         os.close(fd)
@@ -1022,7 +1022,7 @@ def _start_windows_installer(path: Path, offer: InstallerOffer, attempt: str | N
     try:
         pid = int(started.strip())
     except ValueError:
-        raise EnterpriseUpgradeError(f"安装包没有起来，看 {log_file}") from None
+        raise EnterpriseUpgradeError(f"安装包启动失败，请查看 {log_file}。") from None
     state = {
         "phase": "installing",
         "pid": pid,
@@ -1083,7 +1083,7 @@ def start_installer(path: Path, offer: InstallerOffer, attempt: str | None = Non
     try:
         pid = int(started.strip())
     except ValueError:
-        raise EnterpriseUpgradeError(f"安装包没有起来，看 {log_file}") from None
+        raise EnterpriseUpgradeError(f"安装包启动失败，请查看 {log_file}。") from None
     state = {
         "phase": "installing",
         "pid": pid,
@@ -1156,7 +1156,7 @@ async def _upgrade(progress: Callable[[dict[str, Any]], Awaitable[None]]) -> dic
     except BaseException as exc:
         # Its own refusal, or the shell that starts it saying nothing: nothing ran. Anything else, it may have.
         recovery = "unchanged" if isinstance(exc, EnterpriseUpgradeError) else "unknown"
-        _write_state({**base, "phase": "failed", "failed_step": "install", "installer": str(path), "recovery": recovery, "message": str(exc) or "安装包没有起来"})
+        _write_state({**base, "phase": "failed", "failed_step": "install", "installer": str(path), "recovery": recovery, "message": str(exc) or "安装包启动失败，请重试。"})
         raise
     await progress({"stage": "installing", **state})
     return state

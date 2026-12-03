@@ -96,7 +96,7 @@
     "visibleAgentsSelectedCount": "{{first}}, {{second}}, and {{count}} selected",
     "visibleAgentsNoOptions": "No agents available",
     "permissionMode": "Permission Mode",
-    "permissionModeHint": "Default permission mode for this channel’s sessions; each session can also be adjusted on its own.",
+    "permissionModeHint": "Sets the default permission mode for this channel’s sessions. Changing it also updates the permission mode of the channel’s existing sessions; each session can still be adjusted separately afterwards.",
     "permissionModeReadonly": "readonly",
     "permissionModeRequireConfirm": "require-confirm",
     "permissionModeAutoConfirmAll": "auto-allow-all"

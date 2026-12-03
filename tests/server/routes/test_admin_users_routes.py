@@ -56,13 +56,17 @@ async def test_admin_routes_update_contract_scope(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_admin_routes_reset_password(client: AsyncClient):
-    users = (await client.get("/api/admin/users")).json()
-    assert users
-    user_id = users[0]["id"]
+    # Reset requires a real account session and that operator's current password.
+    login = await client.post(
+        "/api/auth/login", json={"username": "admin", "password": "Password123!"},
+    )
+    assert login.status_code == 200, login.text
+    user_id = login.json()["id"]
+    client.headers.pop("Authorization", None)
 
     reset_response = await client.post(
         f"/api/admin/users/{user_id}/reset-password",
-        json={"force_reset": True},
+        json={"force_reset": True, "current_password": "Password123!"},
     )
     assert reset_response.status_code == 200, reset_response.text
     assert reset_response.json()["must_reset_password"] is True

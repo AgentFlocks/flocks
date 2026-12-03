@@ -502,8 +502,9 @@ class StreamProcessor:
             del self.reasoning_parts[event.id]
             if reasoning_call_attempt:
                 raise TextToolCallError(
-                    "模型将 DSML 工具调用写入了 reasoning，调用未执行。"
-                    "请重试并要求模型通过原生工具调用通道发送；本轮不能视为任务完成。",
+                    # flocks_autotest's DSML regression matches "reasoning" here.
+                    "模型返回的工具调用出现在思考过程（reasoning）中，调用未执行，本轮任务未完成。"
+                    "请重试；仍失败请更换模型。",
                     kind="reasoning",
                 )
     
@@ -1569,10 +1570,9 @@ class StreamProcessor:
         """
         result: Dict[str, Any] = {"blocked": False, "error": None, "extra": {}}
         try:
-            from flocks.sandbox.context import resolve_sandbox_context
             from flocks.sandbox.config import resolve_sandbox_config_for_agent
             from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
-            from flocks.sandbox.types import BashSandboxConfig
+            from flocks.sandbox.tool_context import tool_sandbox_meta
 
             if self._sandbox_runtime_cache is None:
                 config_data = await self._load_config_data()
@@ -1599,44 +1599,30 @@ class StreamProcessor:
                     agent_id=self.agent.name,
                 )
 
-            # Sandbox metadata is needed for sandbox-aware tools, including workflow
-            # entrypoint so workflow runtime can execute python nodes in sandbox.
-            if tool_name not in {"bash", "read", "write", "edit", "run_workflow"}:
-                return result
+            # Which tools get the sandbox, and refusing the call when none can
+            # be prepared, is shared with the tool HTTP route. A failure is
+            # not cached: the next call tries again.
+            async def sandbox_context():
+                if not self._sandbox_context_resolved:
+                    from flocks.sandbox.context import resolve_sandbox_context
 
-            if not self._sandbox_context_resolved:
-                config_data = await self._load_config_data()
-                self._sandbox_context_cache = await resolve_sandbox_context(
-                    config_data=config_data,
-                    session_key=self._session_key,
-                    agent_id=self.agent.name,
-                    main_session_key=self._main_session_key,
-                    workspace_dir=self._workspace_dir,
-                )
-                self._sandbox_context_resolved = True
-            sandbox_ctx = self._sandbox_context_cache
-            if not sandbox_ctx:
-                return result
+                    config_data = await self._load_config_data()
+                    self._sandbox_context_cache = await resolve_sandbox_context(
+                        config_data=config_data,
+                        session_key=self._session_key,
+                        agent_id=self.agent.name,
+                        main_session_key=self._main_session_key,
+                        workspace_dir=self._workspace_dir,
+                    )
+                    self._sandbox_context_resolved = True
+                return self._sandbox_context_cache
 
-            sandbox = BashSandboxConfig(
-                container_name=sandbox_ctx.container_name,
-                workspace_dir=sandbox_ctx.workspace_dir,
-                container_workdir=sandbox_ctx.container_workdir,
-                env=sandbox_ctx.docker.env,
+            return await tool_sandbox_meta(
+                tool_name,
+                runtime=runtime,
+                sandbox_config=self._sandbox_config_cache,
+                sandbox_context=sandbox_context,
             )
-            result["extra"]["sandbox"] = {
-                **sandbox.model_dump(exclude_none=True),
-                "workspace_access": sandbox_ctx.workspace_access,
-                "agent_workspace_dir": sandbox_ctx.agent_workspace_dir,
-            }
-            elevated_cfg = getattr(self._sandbox_config_cache, "elevated", None)
-            if elevated_cfg and elevated_cfg.enabled:
-                elevated_tools = elevated_cfg.tools or ["bash"]
-                result["extra"]["sandbox_elevated"] = {
-                    "enabled": True,
-                    "tools": elevated_tools,
-                }
-            return result
         except Exception as e:
             log.warn("stream.sandbox.resolve_failed", {"tool": tool_name, "error": str(e)})
             return result
@@ -1867,8 +1853,8 @@ class StreamProcessor:
             self.current_text_part = None
             if malformed_dsml:
                 raise TextToolCallError(
-                    "模型返回了不完整或无效的 DSML 工具调用，本段调用未执行。"
-                    "请重试并要求模型使用原生工具调用；残余文本已保留。",
+                    "模型返回的工具调用不完整或无效，该调用未执行，其余文本已保留。"
+                    "请重试；仍失败请更换模型。",
                     kind="malformed",
                 )
 

@@ -511,6 +511,14 @@ async def _serving_lifespan(app: FastAPI):
     except Exception as e:
         log.warning("webui_pages.watcher.init_failed", {"error": str(e)})
 
+    # Scenes an earlier version left at 待配置 though they ask for no configuration are checked once.
+    try:
+        from flocks.hub.scenes.service import check_waiting_scenes
+
+        _schedule_startup_phase(app, log, "hub.scenes.check_waiting", check_waiting_scenes)
+    except Exception as e:
+        log.warning("hub.scenes.check_waiting.init_failed", {"error": str(e)})
+
     # Start Channel Gateway (connect enabled IM channels)
     try:
         from flocks.channel.gateway.manager import default_manager
@@ -1426,6 +1434,7 @@ from flocks.server.routes.workflow import router as workflow_router, webhook_rou
 # WebUI: Skill & Command routes
 from flocks.server.routes.skill import router as skill_router
 from flocks.server.routes.hub import router as hub_router
+from flocks.server.routes.hub_scenes import router as hub_scenes_router
 # REA reverse-analysis component install and session work
 from flocks.server.routes.rea import router as rea_router
 # WebUI: Hook management routes
@@ -1487,6 +1496,7 @@ app.include_router(workflow_webhook_router, tags=["WorkflowWebhook"])
 app.include_router(skill_router, prefix="/api", tags=["Skill"])
 # WebUI: Hub routes
 app.include_router(hub_router, prefix="/api", tags=["Hub"])
+app.include_router(hub_scenes_router, prefix="/api", tags=["Hub"])
 app.include_router(rea_router, prefix="/api", tags=["REA"])
 # WebUI: Hook management routes
 app.include_router(hooks_router, prefix="/api/hooks", tags=["Hooks"])

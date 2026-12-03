@@ -2,6 +2,7 @@ import type { LocalUser } from '@/api/auth';
 import type { LoginOptions } from '@/contexts/authState';
 import type { ReleaseUpdateSource } from '@/utils/releaseUpdate';
 import type { ComponentType } from 'react';
+import type { MessagePart } from '@/types';
 import { Crown, KeyRound, type LucideIcon } from 'lucide-react';
 
 /**
@@ -109,8 +110,12 @@ export type SlotName =
   | 'sceneSuites.badges'
   /** Under a scene suite's versions; context `{ suite, awaitingLaunch }`. */
   | 'sceneSuites.notice'
-  /** Action on a scene suite an extension locked; context `{ suiteId, reason }` (the suite's lockReason). */
+  /** Action on a scene suite an extension locked; context `{ suiteId, reason, suite }` (the suite's lockReason). */
   | 'sceneSuites.lockedAction'
+  /** The scene manager's toolbar, after refresh (e.g. 创建/上传场景); context `{ refresh }`. */
+  | 'sceneSuites.createAction'
+  /** The action bar of a scene's detail drawer (e.g. 导出场景包); context `{ suite, detail }`. */
+  | 'sceneSuites.detailActions'
   /**
    * In place of a scene an extension locked, or one missing because its suite
    * is locked; context `{ workspaceId, suiteId, reason, suite }`. Without a
@@ -151,6 +156,19 @@ export interface ExtensionSlotComponent {
   slot: SlotName;
   component: ComponentType<{ context: Record<string, unknown> }>;
   order?: number;
+}
+
+/**
+ * A card a chat conversation draws for a tool's call instead of the plain tool
+ * step (the way an extension's own Rex tools show upload, confirmation or
+ * result cards). ``isCard`` picks which calls of the tool are cards; without
+ * it every call is.
+ */
+export interface ExtensionChatToolCard {
+  id: string;
+  tool: string;
+  isCard?: (part: MessagePart) => boolean;
+  component: ComponentType<{ part: MessagePart }>;
 }
 
 export type ExtensionI18nResource =
@@ -195,6 +213,8 @@ export interface WebUIExtensionRegistry {
   slots: ExtensionSlotComponent[];
   /** Ways of signing in beside the local account (login page tabs). */
   loginMethods?: ExtensionLoginMethod[];
+  /** Cards chat conversations draw for this extension's tools. */
+  chatToolCards?: ExtensionChatToolCard[];
   /**
    * Extra locale resources. A namespace the application bundles up-front
    * (`common`, `nav`, `home`, `auth`, `webuiContractPage`) should be given as a

@@ -1019,7 +1019,7 @@ class TestStreamProcessorSandboxMeta:
             session_key="test-session",
             main_session_key="main-session",
         )
-        result = await processor._resolve_sandbox_meta("grep")
+        result = await processor._resolve_sandbox_meta("websearch")
         assert result["blocked"] is False
         assert result["extra"]["sandbox_tool_policy"] == {
             "source": "sandbox.tool_policy",

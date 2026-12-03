@@ -213,6 +213,13 @@ class SessionCreateRequest(BaseModel):
     title: Optional[str] = Field(None, max_length=SESSION_TITLE_MAX_LENGTH, description="Session title")
     permission: Optional[List[PermissionRule]] = Field(None, description="Permission rules")
     category: Optional[str] = Field(None, description="Session category (e.g. 'user', 'workflow')")
+    entry: Optional[Literal["webui", "api"]] = Field(
+        None,
+        description=(
+            "How the session is driven. 'api': a program creates and runs it, with nobody "
+            "in the WebUI to answer a prompt. Omitted: 'webui'."
+        ),
+    )
     model_auto: bool = Field(
         False,
         description="Enable WebUI runtime model failover for this session",
@@ -1463,9 +1470,12 @@ async def create_session(http_request: Request, request: Optional[SessionCreateR
 
     from flocks.session.execution_profile import PROFILE_METADATA_KEY
 
+    # The entry is the caller's to state, not inferred from how it signed in:
+    # the WebUI itself uses the API token where no accounts are set up.
+    entry = request.entry or "webui"
     session_execution_profile = {
-        "entry": "webui",
-        "source": "webui.session.create",
+        "entry": entry,
+        "source": f"{entry}.session.create",
     }
 
     if request.projectID and request.projectID not in {
@@ -1714,6 +1724,49 @@ async def get_session(sessionID: str, request: Request) -> SessionDetailResponse
         )
     response = await _session_to_response_with_goal(session)
     return SessionDetailResponse(**response.model_dump(), webUrl=_session_web_url(session.id))
+
+
+@router.get("/{sessionID}/trajectory/{messageID}/requests/{partID}", summary="Read a recorded model request")
+async def get_trajectory_request(sessionID: str, messageID: str, partID: str, request: Request) -> Dict[str, Any]:
+    from flocks.session import request_snapshots
+    from flocks.session.message import Message
+    from flocks.session.trajectory import sealed_agent_names, withholds_requests
+
+    current_user = require_user(request)
+    session = await _get_session_by_id_unfiltered(sessionID)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _require_session_read_access(session, current_user)
+    # One message's parts only: the full read hydrates every message of the
+    # session, each with its own recorded request, into the cache.
+    message = None if withholds_requests(session) else await Message.get_with_parts_lazy(sessionID, messageID)
+    if message and getattr(message.info, "agent", None) not in await sealed_agent_names():
+        for part in message.parts:
+            if part.id == partID and part.type == "step-start" and part.requestInput is not None:
+                recorded = await request_snapshots.load(sessionID, partID, part.requestInput)
+                if recorded is not None:
+                    return recorded
+    raise HTTPException(status_code=404, detail="Recorded request not found")
+
+
+@router.get("/{sessionID}/trajectory", summary="Inspect the session execution trajectory")
+async def get_session_trajectory(
+    sessionID: str, request: Request,
+    before: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+) -> Dict[str, Any]:
+    from flocks.session.trajectory import read_trajectory, withholds_requests
+
+    current_user = require_user(request)
+    session = await _get_session_by_id_unfiltered(sessionID)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _require_session_read_access(session, current_user)
+    try:
+        return await read_trajectory(sessionID, before=before, limit=limit,
+                                     withhold_requests=withholds_requests(session))
+    except LookupError as exc:
+        raise HTTPException(status_code=400, detail="Trajectory cursor not found") from exc
 
 
 @router.get(
@@ -2750,6 +2803,8 @@ def install_remote_abort_handler() -> None:
 class ForkRequest(BaseModel):
     """Request to fork session"""
     messageID: Optional[str] = Field(None, description="Message ID to fork up to")
+    inclusive: bool = False
+    completedOnly: bool = False
 
 
 class InitRequest(BaseModel):
@@ -2840,7 +2895,16 @@ async def fork_session(sessionID: str, http_request: Request, request: Optional[
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Message {message_id} not found in session {sessionID}",
             )
-    forked = await Session.fork(session.project_id, sessionID, message_id)
+    if request and request.inclusive and message_id:
+        message = await Message.get(sessionID, message_id)
+        if message.role != "assistant" or not message.finish or message.finish == "unknown":
+            raise HTTPException(status_code=409, detail="Only completed replies can be forked")
+    forked = await Session.fork(
+        session.project_id, sessionID, message_id,
+        inclusive=bool(request and request.inclusive),
+        completed_only=bool(request and request.completedOnly),
+        independent=True,
+    )
     
     log.info("session.forked", {"from": sessionID, "to": forked.id})
     return await _session_to_response_with_goal(forked)
@@ -4041,8 +4105,12 @@ async def _run_existing_user_message(
             created_ms = result_time.get("created", created_ms)
 
     if result.action == "error":
+        log.error("session.message.loop_failed", {"sessionID": session_id, "error": result.error})
         finish_reason = "error"
-        if not assistant_message_id:
+        # The loop can fail after a reply it finished (a goal step, a queued
+        # message taken after it): that reply keeps its finish, the failure
+        # gets a completion of its own.
+        if not assistant_message_id or not getattr(result.last_message, "error", None):
             assistant_message_id = Identifier.create("message")
 
     if not assistant_message_id:
@@ -4916,7 +4984,10 @@ async def _process_session_message_impl(
     # real prompt so SessionLoop, hooks, title generation, and queued prompts keep
     # seeing the same content the model receives.
     display_text = getattr(request, "display_text", None)
-    display_metadata = {"displayText": display_text} if display_text else None
+    display_metadata = {"displayText": display_text} if display_text else {}
+    if any(part.get("type") == "text" and (part.get("metadata") or {}).get("insertPending") is True for part in request.parts):
+        display_metadata["insertPending"] = True
+    display_metadata = display_metadata or None
 
     _is_no_reply = bool(request.noReply)
     user_message = await _persist_active_session_write(
@@ -5221,8 +5292,12 @@ async def _process_session_message_impl(
         )
     
     if result.action == "error":
+        log.error("session.message.loop_failed", {"sessionID": sessionID, "error": result.error})
         finish_reason = "error"
-        if not assistant_message_id:
+        # The loop can fail after a reply it finished (a goal step, a queued
+        # message taken after it): that reply keeps its finish, the failure
+        # gets a completion of its own.
+        if not assistant_message_id or not getattr(result.last_message, "error", None):
             assistant_message_id = Identifier.create("message")
     
     if not assistant_message_id:
@@ -5660,7 +5735,10 @@ async def _drain_prompt_queue_locked(session_id: str, working_directory: str) ->
                     "sessionID": session_id,
                     "queueID": item.id,
                 })
-                with execution_context_scope(captured, inherit=False):
+                # A queued turn is independent of the execution whose idle
+                # callback scheduled the drain; never borrow its released lease.
+                from flocks.session.ownership import outside_execution
+                with execution_context_scope(captured, inherit=False), outside_execution():
                     await Instance.provide(
                         directory=item_working_directory,
                         init=instance_bootstrap,
@@ -6443,6 +6521,52 @@ async def send_session_command(sessionID: str, request: CommandRequest, http_req
     if http_request is not None:
         current_user = require_user(http_request)
         _require_session_write_access(session, current_user)
+    if request.command in {"btw", "insert", "steer", "fork"}:
+        if http_request is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        if request.parts:
+            raise HTTPException(status_code=400, detail="Session control commands do not accept attachments")
+        text = request.arguments.strip()
+        selected_model = _coerce_model_for_prompt_request(request.model)
+        prompt_model = ModelInfo(providerID=selected_model.providerID, modelID=selected_model.modelID) if selected_model else None
+        if request.command == "fork":
+            if text:
+                raise HTTPException(status_code=400, detail="Use /fork without arguments")
+            forked = await fork_session(sessionID, http_request, ForkRequest(completedOnly=True))
+            return {"status": "created", "sessionID": forked.id, "action": "fork"}
+        if request.command == "btw":
+            from flocks.session.live_context import get_or_create_side_session
+            if request.agent:
+                session, _ = await _prepare_session_agent_before_bootstrap(session, request.agent)
+            child = await get_or_create_side_session(session)
+            if prompt_model:
+                child = await Session.update(child.project_id, child.id, provider=prompt_model.providerID,
+                                             model=prompt_model.modelID, model_pinned=True)
+            if text:
+                await send_session_message_async(child.id, PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model), http_request)
+            return {"status": "accepted", "sessionID": child.id, "action": "btw"}
+        if not text:
+            raise HTTPException(status_code=400, detail=f"/{request.command} requires a message")
+        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model)
+        if request.command == "insert":
+            prompt.parts[0]["metadata"] = {"insertPending": True}
+            # The direct message path persists now; the existing loop detects it
+            # at its next iteration. prompt_async would queue until turn end.
+            _schedule_background_coro(
+                send_session_message(sessionID, prompt, http_request),
+                session_id=sessionID, action="session.insert",
+            )
+            return {"status": "accepted", "sessionID": sessionID, "action": "insert"}
+        queued = await enqueue_prompt(sessionID, prompt, http_request)
+        try:
+            result = await run_prompt_queue_item_now(sessionID, queued["queueID"], http_request)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail={
+                "message": "Task is queued; retry Run now on the existing queue item",
+                "queueID": queued["queueID"],
+            }) from exc
+        return {**result, "action": "steer"}
+
     lifecycle_generation = Session.lifecycle_generation(sessionID)
 
     session, _ = await _prepare_session_agent_before_bootstrap(

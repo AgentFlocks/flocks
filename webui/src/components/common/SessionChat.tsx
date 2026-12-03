@@ -29,6 +29,7 @@ import {
   ChevronDown,
   Clock,
   Copy,
+  GitFork,
   Download,
   Eye,
   FileText,
@@ -56,6 +57,8 @@ import { QuestionTool, type QuestionItem } from './QuestionTool';
 import { PermissionApprovalDialog, type PermissionDecision } from './PermissionApprovalDialog';
 import DelegateTaskCard, { extractDelegateInfo, isDelegateTool, shouldRenderDelegateTaskCard } from './DelegateTaskCard';
 import { ReaToolPart } from '@/features/rea/ReaCards';
+import { SceneConfigToolPart, isSceneCardPart } from '@/features/scene/SceneConfigCard';
+import { findChatToolCard } from '@/components/extensions/chatToolCards';
 import {
   ReaChatContext,
   findLatestReaCardPartId,
@@ -84,6 +87,7 @@ import { workspaceAPI } from '@/api/workspace';
 import { formatSmartTime } from '@/utils/time';
 import { getAgentDisplayDescription } from '@/utils/agentDisplay';
 import { copyText } from '@/utils/clipboard';
+import { sessionPath } from '@/utils/sessionUrl';
 import { createMessageId } from '@/utils/messageId';
 import {
   FILE_INPUT_ACCEPT_IMAGES,
@@ -174,7 +178,16 @@ interface GoalBannerState {
 }
 
 export interface ConversationBottomSlotActions {
+  /** Sends ``text`` in place of the draft: the message box and its attachments are cleared. */
   sendPrompt: (text: string, options?: PromptDisplayOptions) => void;
+  /**
+   * Sends ``text`` as the user's message and leaves the message box as it is (what the user is
+   * typing and the files in its tray stay): at once while the conversation is idle, queued while
+   * it replies. False when nothing was accepted (no conversation yet, another send in flight).
+   */
+  sendPromptKeepDraft: SendWelcomePrompt;
+  /** Puts files in the message box's tray, as if the user had dropped them on it. */
+  addFiles: (files: File[]) => void;
   setInput: (text: string) => void;
   focusInput: () => void;
   sending: boolean;
@@ -242,6 +255,7 @@ function getMessagePartDisplayText(part: MessagePart, hideTaskMetadata = false):
 }
 
 export interface SessionChatProps {
+  sideQuestion?: boolean;
   /** Domain-authorized transport; shares the workbench UI without generic session writes. */
   transport?: { messages?: Message[]; disabled?: boolean; send: (text: string) => Promise<unknown>; stop?: () => Promise<unknown> };
   draftKey?: string;
@@ -325,6 +339,7 @@ export interface SessionChatProps {
   centerToolbarSlot?: React.ReactNode;
   /** Render live cache usage in the context panel. Null hides it while the panel is closed. */
   cacheUsageContainer?: HTMLElement | null;
+  onOpenBtw?: (question?: string) => Promise<void>;
   /** Context window size for the current model; enables composer usage ring. */
   contextWindowTokens?: number | null;
   /**
@@ -363,6 +378,11 @@ export interface SessionChatProps {
    */
   allowAnyUpload?: boolean;
   /**
+   * Files the host takes itself before they become attachments (dropped on the message box,
+   * picked from its file picker or pasted): returns the ones left for the tray.
+   */
+  interceptFiles?: (files: File[]) => File[];
+  /**
    * Text to put into the message box once per ``id`` (the REA entry's guide):
    * the user edits and sends it, nothing is sent here.
    */
@@ -374,6 +394,11 @@ export interface SessionChatProps {
 export interface ComposerPrefill {
   id: string;
   text: string;
+  /**
+   * Add the text as a new paragraph after what the user already typed instead
+   * of replacing it; the same text already in the box is not added twice.
+   */
+  append?: boolean;
 }
 
 type AttachmentStatus = 'uploading' | 'success' | 'error';
@@ -1475,6 +1500,18 @@ export interface ChatTimelineItem {
   isActive: boolean;
 }
 
+// Inserted user messages can trail the assistant that is still executing.
+// Only the latest assistant can own the current execution indicator.
+export function getActiveAssistantIndex(messages: Message[]): number {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role !== 'assistant') continue;
+    return !message.finish || message.finish === 'unknown' || hasActiveToolPart(message.parts)
+      ? index : -1;
+  }
+  return -1;
+}
+
 export function buildChatTimelineItems({
   messages,
   skipIndices,
@@ -1485,14 +1522,11 @@ export function buildChatTimelineItems({
   isStreaming: boolean;
 }): ChatTimelineItem[] {
   const items: ChatTimelineItem[] = [];
+  const activeIndex = isStreaming ? getActiveAssistantIndex(messages) : -1;
   for (let index = 0; index < messages.length; index++) {
     if (skipIndices.has(index)) continue;
     const message = messages[index];
-    const isActive =
-      isStreaming &&
-      index === messages.length - 1 &&
-      message.role === 'assistant' &&
-      !message.finish;
+    const isActive = index === activeIndex;
     if (!shouldRenderMessage(message, { isActive })) continue;
     items.push({ message, isActive });
   }
@@ -1940,6 +1974,7 @@ function formatComposerReference(reference: ComposerReference): string {
 }
 
 export default function SessionChat({
+  sideQuestion = false,
   transport,
   draftKey,
   renderMessageFooter,
@@ -1978,6 +2013,7 @@ export default function SessionChat({
   onOpenContext,
   supportsVision,
   allowAnyUpload = false,
+  interceptFiles,
   composerPrefill,
   onComposerPrefillApplied,
   toolbarSlot,
@@ -1988,10 +2024,26 @@ export default function SessionChat({
   centerToolbarSlot,
   contextWindowTokens,
   cacheUsageContainer,
+  onOpenBtw,
   mentionAgents = [],
 }: SessionChatProps) {
   const { t, i18n } = useTranslation('session');
   const toast = useToast();
+  const controlRequestBusy = useRef(false);
+  const activeControlSession = useRef(sessionId);
+  activeControlSession.current = sessionId;
+  const handleFork = useCallback(async (messageId?: string) => {
+    if (!sessionId || controlRequestBusy.current) return;
+    controlRequestBusy.current = true;
+    try {
+      const result = await client.post(`/api/session/${sessionId}/fork`, {
+        messageID: messageId, inclusive: !!messageId, completedOnly: true,
+      });
+      if (activeControlSession.current === sessionId) window.location.assign(sessionPath(result.data.id));
+    } catch (error) {
+      toast.error(extractErrorMessage(error, t('chat.control.failed')));
+    } finally { controlRequestBusy.current = false; }
+  }, [sessionId, toast, t]);
   const compact = display?.compact ?? true;
   const fullWidth = display?.fullWidth ?? false;
   const pageCanvas = display?.pageCanvas ?? false;
@@ -2020,6 +2072,9 @@ export default function SessionChat({
   // sidebar → Agents → back to Sessions) doesn't wipe the user's half-typed
   // message. Subsequent session changes are re-hydrated by the effect below.
   const [input, setInput] = useState<string>(() => readChatDraft(draftKey ?? sessionId));
+  // What the box holds now, for a prefill that adds to it (see ComposerPrefill.append).
+  const inputValueRef = useRef(input);
+  inputValueRef.current = input;
   const composerBusyOwners = useRef(new Set<string>());
   const [composerBusy, setComposerBusy] = useState(false);
   const setComposerExtensionBusy = useCallback((owner: string, busy: boolean) => {
@@ -2054,6 +2109,9 @@ export default function SessionChat({
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
   const attachmentsMountedRef = useRef(true);
   const attachmentScopeRef = useRef(0);
+  // The host's latest choice of the files it takes itself (see ``interceptFiles``).
+  const interceptFilesRef = useRef(interceptFiles);
+  interceptFilesRef.current = interceptFiles;
   const uploadOwnershipRef = useRef(new Map<string, UploadOwnership>());
   // Update the live draft synchronously, not on the next render. Upload responses,
   // cancellation and unmount can all run before React commits the tray update.
@@ -3362,11 +3420,23 @@ export default function SessionChat({
     }
   }, [agentName, sending, isStreaming]);
 
+  // The tray belongs to its composer. A stable ``draftKey`` names one composer, which stays the same
+  // when its session changes (a conversation made after the user started writing, or a task's
+  // session arriving): its text is kept under that key, and so are the files in its tray. Another
+  // key, or a session change without a key, is another composer: the tray is cleared.
+  const trayOwnerRef = useRef({ draftKey, sessionId });
+  useEffect(() => {
+    const previous = trayOwnerRef.current;
+    trayOwnerRef.current = { draftKey, sessionId };
+    if (previous.draftKey === draftKey && previous.sessionId === sessionId) return;
+    if (draftKey !== undefined && previous.draftKey === draftKey) return;
+    attachmentScopeRef.current += 1;
+    discardAttachments();
+  }, [draftKey, sessionId, discardAttachments]);
+
   // Reset state on session change
   useEffect(() => {
     setIsStreaming(false);
-    attachmentScopeRef.current += 1;
-    discardAttachments();
     setIsDragOver(false);
     setIsCompacting(false);
     setCompactingMessage('');
@@ -3637,7 +3707,8 @@ export default function SessionChat({
     }
   }, [disposeUpload, setAttachments, updateAttachment, t]);
 
-  const queueFilesForUpload = useCallback((files: File[], { imageBlocked = false }: { imageBlocked?: boolean } = {}) => {
+  const queueFilesForUpload = useCallback((picked: File[], { imageBlocked = false }: { imageBlocked?: boolean } = {}) => {
+    const files = interceptFilesRef.current ? interceptFilesRef.current(picked) : picked;
     if (files.length === 0) return;
     const validDocEntries: Array<{ id: string; file: File }> = [];
     const validImageFiles: Array<{ id: string; file: File }> = [];
@@ -4082,6 +4153,12 @@ export default function SessionChat({
       return;
     }
     const draftText = input.trim();
+    const control = parseSlashCommand(draftText);
+    if (control && ['btw', 'insert', 'steer', 'fork'].includes(control.command)
+        && (attachmentsRef.current.length > 0 || sideQuestion)) {
+      toast.error(t('chat.control.unsupported'));
+      return;
+    }
     const referencesToSend = [...composerReferences];
     const referenceText = referencesToSend.map(formatComposerReference).join(' ');
     const rawText = [referenceText, draftText].filter(Boolean).join(' ');
@@ -4140,6 +4217,41 @@ export default function SessionChat({
     if (parsed?.command === 'new') {
       if (onCreateNewSession) {
         await onCreateNewSession();
+      }
+      return;
+    }
+
+    if (parsed?.command === 'btw') {
+      if (!onOpenBtw || controlRequestBusy.current) { restoreDraft(); return; }
+      controlRequestBusy.current = true;
+      try { await onOpenBtw(parsed.args); }
+      catch (error) { rejectSubmission(error); toast.error(extractErrorMessage(error, t('chat.control.failed'))); }
+      finally { controlRequestBusy.current = false; }
+      return;
+    }
+
+    if (parsed && ['insert', 'steer', 'fork'].includes(parsed.command)) {
+      if (!sessionId || sideQuestion || controlRequestBusy.current) {
+        restoreDraft();
+        return;
+      }
+      controlRequestBusy.current = true;
+      setSending(true);
+      const targetSessionId = sessionId;
+      try {
+        const result = await client.post(`/api/session/${targetSessionId}/command`, {
+          command: parsed.command, arguments: parsed.args,
+        }, { timeout: 0 });
+        if (activeControlSession.current !== targetSessionId) return;
+        if (result.data.action === 'fork') {
+          window.location.assign(sessionPath(result.data.sessionID));
+        }
+      } catch (error) {
+        rejectSubmission(error);
+        toast.error(extractErrorMessage(error, t('chat.control.failed')));
+      } finally {
+        controlRequestBusy.current = false;
+        setSending(false);
       }
       return;
     }
@@ -4786,7 +4898,18 @@ export default function SessionChat({
   useEffect(() => {
     if (!composerPrefill || appliedPrefillRef.current === composerPrefill.id) return;
     appliedPrefillRef.current = composerPrefill.id;
-    fillComposer(composerPrefill.text);
+    if (composerPrefill.append) {
+      const current = inputValueRef.current;
+      const addition = composerPrefill.text.trim();
+      if (current.trim() && addition && current.includes(addition)) {
+        // Already there: a second click on the same prompt adds nothing.
+        onComposerPrefillApplied?.(composerPrefill.id);
+        return;
+      }
+      fillComposer(current.trim() ? `${current.replace(/\s+$/, '')}\n\n${addition}` : addition);
+    } else {
+      fillComposer(composerPrefill.text);
+    }
     onComposerPrefillApplied?.(composerPrefill.id);
   }, [composerPrefill, fillComposer, onComposerPrefillApplied]);
   const reaChatContext = useMemo<ReaChatContextValue>(() => ({
@@ -4885,7 +5008,7 @@ export default function SessionChat({
               onQuestionReject={handleQuestionReject}
               showActions={showActions}
               showTimestamp={showTimestamp}
-              showCacheUsage={cacheUsageContainer === undefined}
+              showCacheUsage={!sideQuestion && cacheUsageContainer === undefined}
               collapseIntermediateSteps={collapseIntermediateSteps}
               processGroupsDefaultOpen={processGroupsDefaultOpen}
               processGroupsOpenWhileActive={processGroupsOpenWhileActive}
@@ -4893,6 +5016,7 @@ export default function SessionChat({
               onProcessGroupOpenChange={handleProcessGroupOpenChange}
               compact={compact}
               onCopy={handleCopy}
+              onFork={!transport && !sideQuestion && sessionId ? handleFork : undefined}
               editingMessageId={editingMessageId}
               editingText={editingText}
               actionsDisabled={sending || isStreaming}
@@ -4914,7 +5038,7 @@ export default function SessionChat({
               onQuestionReject={handleQuestionReject}
               showActions={showActions}
               showTimestamp={showTimestamp}
-              showCacheUsage={cacheUsageContainer === undefined}
+              showCacheUsage={!sideQuestion && cacheUsageContainer === undefined}
               collapseIntermediateSteps={collapseIntermediateSteps}
               processGroupsDefaultOpen={processGroupsDefaultOpen}
               processGroupsOpenWhileActive={processGroupsOpenWhileActive}
@@ -4922,6 +5046,7 @@ export default function SessionChat({
               onProcessGroupOpenChange={handleProcessGroupOpenChange}
               compact={compact}
               onCopy={handleCopy}
+              onFork={!transport && !sideQuestion && sessionId ? handleFork : undefined}
               editingMessageId={editingMessageId}
               editingText={editingText}
               actionsDisabled={sending || isStreaming}
@@ -5024,8 +5149,8 @@ export default function SessionChat({
             )}
 
             {/* Standalone thinking indicator when no incomplete message exists */}
-            {(isStreaming || sending) && !isCompacting && !(messages.length > 0 && messages[messages.length - 1].role === 'assistant' && !messages[messages.length - 1].finish) && (
-              <div className={`group relative ${!compact ? 'w-full' : ''} flex`}>
+            {(isStreaming || sending) && !isCompacting && getActiveAssistantIndex(messages) === -1 && (
+              <div data-testid="chat-pending-reply" className={`group relative ${!compact ? 'w-full' : ''} flex`}>
                 <div className={compact ? `flex gap-2.5 ${getMessageGroupClassName({ compact, isUser: false, isEditing: false })}` : 'flex w-full min-w-0'}>
                   <span
                     className={`inline-flex items-center justify-center rounded-full ${getAgentAvatarColor(pendingAgentName)} text-white font-bold shadow-sm ring-2 ring-white dark:ring-zinc-950 flex-shrink-0 ${
@@ -5132,6 +5257,8 @@ export default function SessionChat({
                 {typeof conversationBottomSlot === 'function'
                   ? conversationBottomSlot({
                     sendPrompt: (text, options) => { void handleComposerPrompt(text, options); },
+                    sendPromptKeepDraft: sendWelcomePrompt,
+                    addFiles: (files) => { if (!transport) queueFilesForUpload(files); },
                     setInput: (text) => {
                       setInput(text);
                       requestAnimationFrame(() => textareaRef.current?.focus());
@@ -5748,6 +5875,7 @@ export interface ChatMessageBubbleProps {
   /** Message body only: no avatar or agent name, for a caller that draws its own sender frame. */
   bare?: boolean;
   onCopy?: (text: string) => void;
+  onFork?: (messageId: string) => void;
   editingMessageId?: string | null;
   editingText?: string;
   actionsDisabled?: boolean;
@@ -5790,6 +5918,7 @@ function ChatMessageTimelineInner({
   compact,
   bare,
   onCopy,
+  onFork,
   editingMessageId,
   editingText,
   actionsDisabled,
@@ -5891,6 +6020,7 @@ function ChatMessageTimelineInner({
             compact={compact}
             bare={bare}
             onCopy={onCopy}
+            onFork={onFork}
             editingMessageId={editingMessageId}
             editingText={editingText}
             actionsDisabled={actionsDisabled}
@@ -5980,6 +6110,7 @@ function ChatMessageBubbleInner({
   compact = true,
   bare = false,
   onCopy,
+  onFork,
   editingMessageId,
   editingText = '',
   actionsDisabled = false,
@@ -6096,6 +6227,16 @@ function ChatMessageBubbleInner({
     );
   });
 
+  const insertPending = isUser && parts.some(part => part.type === 'text' && part.metadata?.insertPending === true);
+  const renderUserBubble = (bubblePlaceholder: React.ReactNode) => (
+    <div className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
+      {insertPending && <span role="status" className="inline-flex shrink-0 items-center gap-1 text-xs text-ui-muted">
+        <Clock className="h-3 w-3" aria-hidden="true" />
+        {t('chat.control.insertPending')}
+      </span>}
+      {bubblePlaceholder}
+    </div>
+  );
   const avatarSize = compact ? 'w-7 h-7 text-xs' : 'w-8 h-8 text-sm';
   const avatar = isUser ? (
     <span className={`inline-flex items-center justify-center rounded-full bg-gradient-to-b from-sky-400 to-blue-500 text-white shadow-sm ring-2 ring-white dark:ring-zinc-950 flex-shrink-0 ${avatarSize}`}>
@@ -6171,7 +6312,7 @@ function ChatMessageBubbleInner({
             if (part.type !== 'tool') return false;
             if (isPendingQuestionToolPart(part)) return false;
             // REA status, install and report cards stay visible between process groups.
-            if (isReaCardPart(part)) return false;
+            if (isReaCardPart(part) || isSceneCardPart(part) || findChatToolCard(part)) return false;
             return true;
           };
           const isRenderableTextPart = (part: MessagePart): boolean => (
@@ -6448,7 +6589,7 @@ function ChatMessageBubbleInner({
                 else pendingTiming.push(part);
               }
               if (!isRenderableDisplayPart(part)) return;
-              if (isPendingQuestionToolPart(part) || isRenderableTextPart(part) || isReaCardPart(part)) {
+              if (isPendingQuestionToolPart(part) || isRenderableTextPart(part) || isReaCardPart(part) || isSceneCardPart(part) || findChatToolCard(part)) {
                 flushProcessGroup();
               }
               if (isPendingQuestionToolPart(part)) {
@@ -6665,6 +6806,13 @@ function ChatMessageBubbleInner({
           </>
         ) : (
           <>
+            {!sender && onFork && !isActive && message.finish && message.finish !== 'tool-calls' && (
+              <button type="button" onClick={() => onFork(targetMessageId)}
+                className={iconButtonClass} aria-label={t('chat.control.forkReply')}>
+                <GitFork aria-hidden="true" className="w-3 h-3" />
+                <span className={tooltipClass}>{t('chat.control.forkReply')}</span>
+              </button>
+            )}
             {!sender && <button
               onClick={() => void onRegenerate?.(targetMessageId)}
               disabled={actionsDisabled || isActionPending}
@@ -6715,7 +6863,7 @@ function ChatMessageBubbleInner({
       return (
         <div className="group relative flex w-full min-w-0 justify-end">
           <div className={`flex min-w-0 flex-col items-end ${isEditing ? 'w-full' : 'max-w-[88%]'}`}>
-            {bubble}
+            {renderUserBubble(bubble)}
             {footer}
           </div>
           {/* Hidden on phones like the assistant's: 40px outside the column it
@@ -6738,7 +6886,7 @@ function ChatMessageBubbleInner({
       <div className={`group relative ${!compact ? 'w-full' : ''} flex min-w-0 justify-end`}>
         <div className={`flex min-w-0 items-start justify-end gap-2 ${messageGroupClass}`}>
           <div className={`flex min-w-0 flex-col items-end ${isEditing ? 'w-full' : 'max-w-full'}`}>
-            {bubble}
+            {renderUserBubble(bubble)}
             {footer}
           </div>
           <div className={getUserAvatarContainerClassName(compact)}>
@@ -7268,6 +7416,14 @@ export function ChatToolPart({
   if (isReaCardPart(part)) {
     return <ReaToolPart part={part} />;
   }
+  if (isSceneCardPart(part)) {
+    return <SceneConfigToolPart part={part} />;
+  }
+  const extensionCard = findChatToolCard(part);
+  if (extensionCard) {
+    const Card = extensionCard.component;
+    return <Card part={part} />;
+  }
 
   const state: Partial<ToolState> = part.state || {};
   const status = state.status || 'pending';
@@ -7556,6 +7712,7 @@ export const ChatMessageBubble = memo(ChatMessageBubbleInner, (prev, next) => {
   if (prev.actionMessageId !== next.actionMessageId) return false;
   if (prev.onOpenContextFile !== next.onOpenContextFile) return false;
   if (prev.onOpenContext !== next.onOpenContext) return false;
+  if (prev.onFork !== next.onFork) return false;
   if (prev.message.finish !== next.message.finish) return false;
   if (prev.message.error !== next.message.error) return false;
   if (prev.message.id !== next.message.id || prev.message.sessionID !== next.message.sessionID) return false;

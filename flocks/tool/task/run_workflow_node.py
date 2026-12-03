@@ -81,6 +81,27 @@ def _load_workflow_dict(workflow: Union[Dict[str, Any], str]) -> Dict[str, Any]:
         )
 
 
+async def _held_to_the_sandbox(ctx: ToolContext, workflow: Union[Dict[str, Any], str]) -> Union[Dict[str, Any], str]:
+    """A workflow given as a file path, held to the sandbox's workspace when the call runs in one.
+
+    JSON and registered or managed workflow IDs are not paths and pass as they are.
+    """
+    if not isinstance(workflow, str):
+        return workflow
+    raw = workflow.strip()
+    try:
+        json.loads(raw)
+        return workflow
+    except json.JSONDecodeError:
+        pass
+    from flocks.tool.path_utils import sandbox_held_path
+    from flocks.workflow.fs_store import is_managed_workflow, read_workflow_from_fs
+
+    if read_workflow_from_fs(raw) is not None or is_managed_workflow(raw):
+        return workflow
+    return await sandbox_held_path(ctx, raw)
+
+
 def _run_node_sync(
     workflow_dict: Dict[str, Any],
     node_id: str,
@@ -191,7 +212,7 @@ async def run_workflow_node_tool(
 ) -> ToolResult:
     """Execute a single workflow node in isolation."""
     try:
-        workflow_dict = _load_workflow_dict(workflow)
+        workflow_dict = _load_workflow_dict(await _held_to_the_sandbox(ctx, workflow))
     except (ValueError, json.JSONDecodeError, FileNotFoundError) as e:
         return ToolResult(success=False, error=str(e))
 

@@ -10,7 +10,8 @@
     "emptyComponent": "Page component is empty",
     "renderFailedTitle": "Custom page failed to run",
     "renderFailed": "Page render failed",
-    "bundleMissingExport": "Page bundle does not export a default component"
+    "bundleMissingExport": "Page bundle does not export a default component",
+    "serverCodeUpdated": "Page server code updated"
   },
   "nav": {
     "fetchFailed": "Failed to load custom page navigation"

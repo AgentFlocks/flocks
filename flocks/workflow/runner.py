@@ -6,7 +6,6 @@ import asyncio
 import functools
 import gc
 import logging
-import os
 import threading
 import time
 from dataclasses import dataclass
@@ -207,10 +206,11 @@ def _resolve_sandbox_payload_from_config(tool_context: Optional[Any]) -> Optiona
     agent_id = getattr(tool_context, "agent", None) or "default"
     extra = getattr(tool_context, "extra", None)
     main_session_key = "main"
-    workspace_dir = os.getcwd()
+    # No session directory: the sandbox's own workspace, not the server's working directory.
+    workspace_dir = None
     if isinstance(extra, dict):
         main_session_key = str(extra.get("main_session_key") or main_session_key)
-        workspace_dir = str(extra.get("workspace_dir") or workspace_dir)
+        workspace_dir = str(extra.get("workspace_dir") or "") or None
 
     try:
         sandbox_ctx = _run_coro_sync(
@@ -253,13 +253,19 @@ class WorkflowSandboxUnavailable(RuntimeError):
 def resolve_python_sandbox(tool_context: Optional[Any]) -> Optional[Dict[str, Any]]:
     """The sandbox a workflow's Python must run in, or None for the host.
 
+    The sandbox the call carries (its session's), when it carries one; else
     ``sandbox.mode`` decides: off runs on the host; on runs in the sandbox the
-    call carries or the configuration names -- and when there is none, raises
+    configuration names -- and when there is none, raises
     :class:`WorkflowSandboxUnavailable` instead of running on the host.
     """
+    carried = _extract_sandbox_runtime_payload(tool_context)
+    if carried:
+        # The calling session's tools run in this sandbox, so does its workflow
+        # code, whatever the global sandbox.mode says (an agent can have its own).
+        return carried
     if _resolve_workflow_runtime_preference(tool_context) == "host":
         return None
-    sandbox_payload = _extract_sandbox_runtime_payload(tool_context) or _resolve_sandbox_payload_from_config(tool_context)
+    sandbox_payload = _resolve_sandbox_payload_from_config(tool_context)
     if not sandbox_payload:
         _logger.warning("workflow runtime: sandbox.mode requires a sandbox and none is available; not running")
         raise WorkflowSandboxUnavailable(
@@ -285,8 +291,19 @@ def workflow_python_runtime(
     registry = tool_registry or get_tool_registry(tool_context=tool_context)
     sandbox_payload = resolve_python_sandbox(tool_context)
     if sandbox_payload:
-        return SandboxPythonExecRuntime(sandbox=sandbox_payload, tool_registry=registry)
+        return SandboxPythonExecRuntime(sandbox=sandbox_payload, tool_registry=_tools_in(registry, sandbox_payload))
     return PythonExecRuntime(tool_registry=registry, **host_options)
+
+
+def _tools_in(registry: Any, sandbox_payload: Dict[str, Any]) -> Any:
+    """The registry whose tool calls carry the sandbox the workflow's code runs in.
+
+    A node's tools are called with a copy of the registry's context; one built
+    without the sandbox (the workflow page's, or with the sandbox taken from the
+    configuration here) would send a node's file tools to the server's files.
+    """
+    with_sandbox = getattr(registry, "with_sandbox", None)
+    return with_sandbox(sandbox_payload) if callable(with_sandbox) else registry
 
 
 def _extract_sandbox_runtime_payload(tool_context: Optional[Any]) -> Optional[Dict[str, Any]]:
@@ -577,6 +594,7 @@ def run_workflow(
                 reqs,
                 sandbox=sandbox_payload,
             )
+        registry = _tools_in(registry, sandbox_payload)
         rt = SandboxPythonExecRuntime(sandbox=sandbox_payload, tool_registry=registry)
     else:
         if runtime_preference == "host":
