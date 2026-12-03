@@ -3810,6 +3810,138 @@ class TestSessionContext:
         )
         assert missing.status_code == status.HTTP_404_NOT_FOUND
 
+    @pytest.mark.asyncio
+    async def test_owner_outputs_folder_can_be_added_outside_project_roots(
+        self,
+        client: AsyncClient,
+        tmp_path,
+        monkeypatch,
+    ):
+        """INC-0C20C88B: an account's own outputs could not be added to Context.
+
+        The Windows service keeps the workspace in its data root
+        (``C:\\ProgramData\\FlocksPro\\data\\workspace``), outside the project
+        roots (the owner's profile and the service's home) and inside
+        FLOCKS_ROOT; the Context folder check refused both.
+        """
+        from flocks.session.files import session_outputs_root
+        from flocks.session.session import Session
+        from flocks.workspace.manager import WorkspaceManager
+
+        data_root = tmp_path / "ProgramData" / "FlocksPro" / "data"
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("FLOCKS_ROOT", str(data_root))
+        monkeypatch.setenv("FLOCKS_WORKSPACE_DIR", str(data_root / "workspace"))
+        monkeypatch.setenv("FLOCKS_PROJECT_ROOTS", str(home))
+        monkeypatch.setattr(WorkspaceManager, "_instance", None)
+
+        created = await client.post("/api/session", json={"title": "outputs"})
+        assert created.status_code == status.HTTP_200_OK
+        session_id = created.json()["id"]
+        session = await Session.get_by_id(session_id)
+        outputs = session_outputs_root(session)
+        dated = outputs / "2026-11-30"
+        dated.mkdir(parents=True)
+        (dated / "chart.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+        (dated / "notes.md").write_text("bash output", encoding="utf-8")
+        (dated / ".cache").mkdir()
+
+        for folder in (outputs, dated):
+            added = await client.post(
+                f"/api/session/{session_id}/context/folders", json={"path": str(folder)},
+            )
+            assert added.status_code == status.HTTP_200_OK, added.text
+            root_id = added.json()["id"]
+            prefix = "" if folder == dated else "2026-11-30/"
+            listing = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/list",
+                params={"path": prefix.rstrip("/")},
+            )
+            assert listing.status_code == status.HTTP_200_OK
+            assert [item["name"] for item in listing.json()["items"]] == ["chart.svg", "notes.md"]
+            content = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/content",
+                params={"path": f"{prefix}notes.md"},
+            )
+            assert content.status_code == status.HTTP_200_OK
+            assert content.json()["content"] == "bash output"
+            preview = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/preview",
+                params={"path": f"{prefix}chart.svg"},
+            )
+            assert preview.status_code == status.HTTP_200_OK
+
+        context = await client.get(f"/api/session/{session_id}/context")
+        assert [(root["displayName"], root["status"]) for root in context.json()["roots"]] == [
+            ("outputs", "available"), ("2026-11-30", "available"),
+        ]
+
+        other_account = outputs.parents[1] / "someone-else" / "outputs"
+        other_account.mkdir(parents=True)
+        rejected = {
+            str(other_account): "outside the allowed roots",
+            str(data_root / "workspace"): "outside the allowed roots",
+            str(dated / ".cache"): "Hidden folders",
+        }
+        for path, detail in rejected.items():
+            response = await client.post(
+                f"/api/session/{session_id}/context/folders", json={"path": path},
+            )
+            assert response.status_code == status.HTTP_400_BAD_REQUEST, path
+            assert detail in response.json()["message"]
+
+    @pytest.mark.asyncio
+    async def test_outputs_folder_stops_opening_once_it_is_not_the_owners(
+        self,
+        client: AsyncClient,
+        tmp_path,
+        monkeypatch,
+    ):
+        """A Workspace outside FLOCKS_ROOT: a Context folder holding the
+        previous owner's outputs is refused by every entry point once the
+        Session owner's outputs are elsewhere (as after a takeover)."""
+        from flocks.session.files import session_outputs_root
+        from flocks.session.session import Session
+        from flocks.workspace.manager import WorkspaceManager
+
+        workspace = tmp_path / "workspace"
+        monkeypatch.setenv("FLOCKS_WORKSPACE_DIR", str(workspace))
+        monkeypatch.setattr(WorkspaceManager, "_instance", None)
+
+        created = await client.post("/api/session", json={"title": "outputs"})
+        assert created.status_code == status.HTTP_200_OK
+        session_id = created.json()["id"]
+        session = await Session.get_by_id(session_id)
+        outputs = session_outputs_root(session)
+        (outputs / "report.md").write_text("report", encoding="utf-8")
+        added = await client.post(
+            f"/api/session/{session_id}/context/folders", json={"path": str(outputs)},
+        )
+        assert added.status_code == status.HTTP_200_OK, added.text
+        root_id = added.json()["id"]
+        opened = await client.get(
+            f"/api/session/{session_id}/context/roots/{root_id}/content", params={"path": "report.md"},
+        )
+        assert opened.status_code == status.HTTP_200_OK
+
+        await Session.update(session.project_id, session_id, owner_username="taken-over-by")
+        moved = await Session.get_by_id(session_id)
+        assert session_outputs_root(moved) != outputs
+
+        context = await client.get(f"/api/session/{session_id}/context")
+        assert context.json()["roots"] == []
+        for endpoint, path in (("list", ""), ("content", "report.md"), ("preview", "report.md"), ("download", "report.md")):
+            response = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/{endpoint}", params={"path": path},
+            )
+            assert response.status_code == status.HTTP_400_BAD_REQUEST, endpoint
+        again = await client.post(
+            f"/api/session/{session_id}/context/folders", json={"path": str(outputs)},
+        )
+        assert again.status_code == status.HTTP_400_BAD_REQUEST
+        assert "own Workspace outputs" in again.json()["message"]
+
 
 class TestSessionContextRegressions:
     @pytest.mark.asyncio

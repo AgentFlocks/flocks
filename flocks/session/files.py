@@ -880,30 +880,80 @@ def context_folder_entries(session: Any) -> list[dict[str, Any]]:
     return context_folder_entries_from_metadata(getattr(session, "metadata", None))
 
 
-def _assert_safe_context_root(target: Path) -> None:
-    if any(part.startswith(".") for part in target.parts if part not in {".", ".."}):
+def _assert_safe_context_root(target: Path, *, outputs_root: Path | None = None) -> None:
+    # The Session owner's own Workspace outputs sit where the install put the
+    # workspace: inside FLOCKS_ROOT, under a hidden ~/.flocks by default. Only
+    # the folders below that root are the owner's choice to check.
+    owned_output = outputs_root is not None and _is_within(outputs_root, target)
+    parts = target.relative_to(outputs_root).parts if owned_output else target.parts
+    if any(part.startswith(".") for part in parts if part not in {".", ".."}):
         raise ValueError("Hidden folders cannot be added to Session Context")
     forbidden = [
         Path.home().expanduser().resolve(strict=False) / ".ssh",
-        Path(os.getenv("FLOCKS_ROOT", str(Path.home() / ".flocks"))).expanduser().resolve(strict=False),
         Path("/proc"),
         Path("/sys"),
         Path("/dev"),
     ]
+    if not owned_output:
+        forbidden.append(
+            Path(os.getenv("FLOCKS_ROOT", str(Path.home() / ".flocks"))).expanduser().resolve(strict=False)
+        )
     if target == target.parent or any(_is_within(root, target) for root in forbidden):
         raise ValueError("Folder cannot be added to Session Context")
     if http_private_path_is_blocked(target, resolved=True):
         raise ValueError("Private folders cannot be added to Session Context")
 
 
-def validate_context_folder(path: str) -> str:
-    """Validate a user-selected read-only Context folder."""
+def _assert_safe_context_folder(target: Path, outputs_root: Path | None) -> None:
+    """A Context folder: of the Workspace, which holds every account's files,
+    only the current Session owner's own outputs. Checked again on each use,
+    as the Session may have changed hands since the folder was added."""
+
+    _assert_safe_context_root(target, outputs_root=outputs_root)
+    if outputs_root is not None and _is_within(outputs_root, target):
+        return
+    workspace = WorkspaceManager.get_instance().get_workspace_dir().expanduser().resolve(strict=False)
+    if _is_within(workspace, target):
+        raise ValueError("Only your own Workspace outputs can be added to Session Context")
+
+
+def context_outputs_root(session: Any) -> Path | None:
+    """The Session owner's Workspace outputs root, or None when it is unusable."""
+
+    try:
+        return session_outputs_root(session)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def validate_context_folder(path: str, *, outputs_root: Path | None = None) -> str:
+    """Validate a user-selected read-only Context folder.
+
+    A folder inside ``outputs_root`` (the Session owner's own Workspace
+    outputs, which the owner already opens in Workspace) needs no project
+    root: the service keeps the workspace in its data directory.
+    """
 
     from flocks.project.project import Project
 
+    if outputs_root is not None:
+        requested = Path(str(path or "").strip()).expanduser()
+        try:
+            target = requested.resolve(strict=True) if requested.is_absolute() else None
+        except (OSError, RuntimeError):
+            target = None
+        if target is not None and _is_within(outputs_root, target):
+            access = Project._directory_access(target)
+            if access == "missing":
+                raise ValueError("Project path must be a directory")
+            if access == "unreadable":
+                raise ValueError("Project directory is not readable")
+            _assert_safe_context_folder(target, outputs_root)
+            return str(target)
+
     normalized = Project.validate_worktree(path, create_if_missing=False)
     target = Path(normalized).resolve(strict=True)
-    _assert_safe_context_root(target)
+    _assert_safe_context_folder(target, outputs_root)
     return str(target)
 
 
@@ -939,7 +989,7 @@ def resolve_context_root(session: Any, root_id: str) -> tuple[Path, str, str]:
     if entry is None:
         raise FileNotFoundError("Context folder not found")
     root = Path(entry["path"]).expanduser().resolve(strict=True)
-    _assert_safe_context_root(root)
+    _assert_safe_context_folder(root, context_outputs_root(session))
     return root, entry["displayName"], "folder"
 
 
@@ -1200,10 +1250,12 @@ async def build_session_context(
                     "displayName": path.name or "Project",
                     "status": status,
                 })
-        for entry in context_folder_entries(session):
+        folder_entries = context_folder_entries(session)
+        outputs_root = context_outputs_root(session) if folder_entries else None
+        for entry in folder_entries:
             path = Path(entry["path"]).expanduser()
             try:
-                _assert_safe_context_root(path.resolve(strict=False))
+                _assert_safe_context_folder(path.resolve(strict=False), outputs_root)
             except ValueError:
                 continue
             status = "available" if path.is_dir() and os.access(path, os.R_OK | os.X_OK) else "missing"
