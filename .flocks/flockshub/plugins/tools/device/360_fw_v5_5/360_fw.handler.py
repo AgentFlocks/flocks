@@ -10,6 +10,7 @@ import requests
 
 from flocks.config.config_writer import ConfigWriter
 from flocks.security import get_secret_manager
+from flocks.tool.device.tls import requests_session
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -330,8 +331,7 @@ class FwClient:
         self.password = config.password
         self.verify_ssl = config.verify_ssl
         self.timeout = config.timeout
-        self.session = requests.Session()
-        self.session.verify = self.verify_ssl
+        self.session = requests_session(self.verify_ssl)
         self.authorization: Optional[str] = None
 
     def login(self) -> dict[str, Any]:

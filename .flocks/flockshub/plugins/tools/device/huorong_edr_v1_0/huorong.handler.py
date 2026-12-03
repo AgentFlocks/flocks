@@ -12,6 +12,7 @@ from typing import Any, Optional
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -137,7 +138,7 @@ async def _post(
     body_str = json.dumps(body, ensure_ascii=False)
     auth_header = _build_auth_header(secret_id, secret_key, "POST", path, body_str)
     url = f"{base_url}{path}"
-    connector = aiohttp.TCPConnector(ssl=verify_ssl)
+    connector = aiohttp.TCPConnector(ssl=aiohttp_ssl(verify_ssl))
     async with aiohttp.ClientSession(connector=connector) as session:
         async with session.post(
             url,

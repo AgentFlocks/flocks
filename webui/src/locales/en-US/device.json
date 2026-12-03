@@ -205,7 +205,7 @@
     "showSecretAria": "Show {{label}}",
     "hideSecretAria": "Hide {{label}}",
     "sslLabel": "SSL verification",
-    "sslHint": "Disable to reach internal devices with self-signed certificates",
+    "sslHint": "Disable to reach internal devices with self-signed certificates or older TLS",
     "enabledLabel": "Enable device",
     "enabledHint": "When disabled, agents will not call tools from this device",
     "aiAssistTitle": "Rex-assisted config",
