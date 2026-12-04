@@ -591,13 +591,36 @@ describe('SessionHistoryPanel', () => {
     });
   });
 
-  it('offers only project configuration in a project session menu', async () => {
+  it('offers both the session rename and the project configuration in a project session menu', async () => {
     setSessions([session('s1', 'prj_a', '项目会话')]);
     renderPanel();
     await screen.findByText('产品设计');
     fireEvent.click(screen.getByRole('button', { name: 'history.sessionActions:项目会话' }));
-    expect(await screen.findByRole('button', { name: 'history.renameFolder' })).toBeVisible();
-    expect(screen.queryByRole('button', { name: 'history.rename' })).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: 'history.rename' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'history.renameFolder' }));
+    const dialog = await screen.findByRole('dialog', { name: 'folder-dialog' });
+    expect(within(dialog).getByText('rename')).toBeInTheDocument();
+  });
+
+  it('renames a session inside a project without touching the project', async () => {
+    const updateSessionTitle = vi.fn();
+    setSessions([session('s1', 'prj_a', '项目会话'), session('s3', 'prj_a', '另一个会话')], { updateSessionTitle });
+    sessionApi.update.mockResolvedValue({});
+    renderPanel();
+    await screen.findByText('产品设计');
+    fireEvent.click(screen.getByRole('button', { name: 'history.sessionActions:项目会话' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'history.rename' }));
+    expect(screen.queryByRole('dialog', { name: 'folder-dialog' })).not.toBeInTheDocument();
+    const input = await screen.findByDisplayValue('项目会话');
+    fireEvent.change(input, { target: { value: '改过的会话名' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(sessionApi.update).toHaveBeenCalledWith('s1', { title: '改过的会话名' }));
+    expect(sessionApi.update).toHaveBeenCalledTimes(1);
+    expect(updateSessionTitle).toHaveBeenCalledTimes(1);
+    expect(updateSessionTitle).toHaveBeenCalledWith('s1', '改过的会话名');
+    expect(toastMock.success).toHaveBeenCalledWith('history.renamed');
+    expect(screen.getByText('产品设计')).toBeInTheDocument();
+    expect(screen.getByText('另一个会话')).toBeInTheDocument();
   });
 
   it('opens the row menu of the open older session and renames it in place', async () => {
