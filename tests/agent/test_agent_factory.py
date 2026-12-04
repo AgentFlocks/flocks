@@ -302,6 +302,28 @@ class TestLoadAgent:
         assert agent is not None
         assert agent.tools == ["read", "bash", "tool_search"]
 
+    def test_builtin_rex_junior_declares_the_executor_tools(self, monkeypatch):
+        # A subagent's turn is offered only the tools it declares: the shipped
+        # rex-junior must declare what delegated work needs, and no discovery.
+        monkeypatch.setattr(
+            "flocks.agent.toolset.get_all_enabled_tool_names",
+            lambda: [
+                "read", "glob", "grep", "edit", "write", "apply_patch", "bash", "skill_load",
+                "delegate_task", "todo", "run_workflow", "run_workflow_node", "webfetch",
+                "websearch", "channel_message", "send_to_session", "tool_search", "rag_retrieve",
+                "question",
+            ],
+        )
+        agent_dir = Path(_factory_module.__file__).parent / "agents" / "rex_junior"
+
+        agent = load_agent(agent_dir, native=True)
+
+        assert agent is not None
+        assert agent.name == "rex-junior"
+        # send_to_session: delegation asks the child to report intermediate results.
+        assert {"read", "write", "edit", "bash", "delegate_task", "send_to_session"} <= set(agent.tools)
+        assert not {"tool_search", "rag_retrieve", "question"} & set(agent.tools)
+
     def test_loads_model(self, tmp_path):
         agent_dir = _write_agent_dir(tmp_path, """
             name: model_agent
