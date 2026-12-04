@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from flocks.hub import access as hub_access
 from flocks.hub import local
-from flocks.hub.catalog import list_catalog, load_manifest, load_taxonomy
+from flocks.hub.catalog import list_catalog, load_manifest, load_taxonomy, scene_suite
 from flocks.hub.models import HubCatalogEntry, HubFileContent, HubFileNode, HubPluginManifest
 from flocks.hub.paths import safe_relative_path
 from flocks.hub.scenes import clock
@@ -1782,18 +1782,15 @@ class _GateEntry(NamedTuple):
 
 async def _gate_entry(suite_id: str) -> Optional[_GateEntry]:
     """The suite the gate asks about, read as :func:`_base_entries` reads it (its catalog state and
-    its own workspace) without listing every suite: the gate runs on every request a page makes.
-    None when the catalog lists no such suite."""
+    its own workspace) from what that suite and its parts are read from only
+    (flocks.hub.catalog.scene_suite): the gate runs on every request a page makes.  None when the
+    catalog lists no such suite."""
     def read() -> Optional[_GateEntry]:
-        entry = next((item for item in list_catalog(plugin_type="component") if item.id == suite_id), None)
-        if entry is None:
+        suite = scene_suite(suite_id)
+        if suite is None:
             return None
-        try:
-            manifest: Optional[HubPluginManifest] = load_manifest("component", suite_id)
-        except Exception:
-            manifest = None
-        meta = scene_meta_mod.scene_meta(manifest) if manifest is not None else None
-        return _GateEntry(entry.state in _INSTALLED_STATES, entry.state, meta.workspaceId if meta else None)
+        meta = scene_meta_mod.scene_meta(suite.manifest) if suite.manifest is not None else None
+        return _GateEntry(suite.state in _INSTALLED_STATES, suite.state, meta.workspaceId if meta else None)
 
     return await asyncio.to_thread(read)
 

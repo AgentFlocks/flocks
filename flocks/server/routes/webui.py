@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 import os
 import shutil
@@ -32,7 +31,7 @@ from flocks.contracts.webui.models import (
 )
 from flocks.contracts.webui.store import WebUIPagesStore, webui_contract_page_route
 from flocks.hub import access as hub_access
-from flocks.hub.catalog import recent_scan, scene_suite_workspace_owners
+from flocks.hub.catalog import scene_suite_workspace_owners
 from flocks.hub.scenes import clock as scene_clock
 from flocks.server.routes.event import publish_event
 from flocks.utils.log import Log
@@ -291,17 +290,6 @@ async def _scene_closed_now(workspace_id: str) -> dict[str, tuple[int, str, str]
     return {workspace_id: scene_service._STATE_CHANGING}
 
 
-def _per_page_request(handler):
-    """*handler* runs on every request a page or the navigation makes: a scan of the plugin
-    directories a moment old will do for it (flocks.hub.catalog.recent_scan)."""
-    @functools.wraps(handler)
-    async def wrapped(*args, **kwargs):
-        with recent_scan():
-            return await handler(*args, **kwargs)
-    return wrapped
-
-
-@_per_page_request
 async def _require_page_access(page_id: str, *, existing: bool = True) -> None:
     """A registered hub access policy may refuse to serve a page: its source,
     bundle, assets, data contracts and server code (flocks.hub.access).
@@ -335,7 +323,6 @@ async def _require_page_access(page_id: str, *, existing: bool = True) -> None:
 
 
 @router.get("/contracts/webui/pages", response_model=list[WebUIPageListItem])
-@_per_page_request
 async def list_webui_pages(enabled_only: bool = Query(False, alias="enabledOnly")):
     async def read() -> list[WebUIPageListItem]:
         pages = await asyncio.to_thread(_store.list_pages, enabled_only=enabled_only)
@@ -352,7 +339,6 @@ async def list_webui_pages(enabled_only: bool = Query(False, alias="enabledOnly"
 
 
 @router.get("/contracts/webui/workspaces", response_model=list[WebUIWorkspaceListItem])
-@_per_page_request
 async def list_webui_workspaces(enabled_only: bool = Query(False, alias="enabledOnly")):
     # Directory scans plus the hub catalog signature: keep them off the event loop.
     async def read() -> tuple[Optional[dict[str, str]], list[WebUIWorkspaceListItem]]:

@@ -23,8 +23,8 @@ Case list (编号 | 场景):
       hand out its files (assets, save, build, API reload, export, import over
       it) nor on their pre-contract aliases: the policy's status, and the
       page's files as they were
-  AP9 every request a scene page sends and the navigation share one scan of
-      the plugin directories while nothing changed
+  AP9 every request a scene page sends and the navigation share one reading of
+      the scene suites while nothing it was read from moved
 """
 
 from __future__ import annotations
@@ -387,17 +387,22 @@ async def test_a_refused_page_is_neither_served_nor_changed(client, acme_policy,
 
 # AP9
 @pytest.mark.asyncio
-async def test_the_requests_of_a_page_share_one_catalog_scan(client, acme_root, pages, monkeypatch):
+async def test_the_requests_of_a_page_share_one_reading_of_the_scene_suites(client, acme_root, pages, monkeypatch):
     """12.01 made each request a scene page sends (bundle, data, server code) and the navigation
-    scan the plugin directories again; while nothing changes they share one scan
-    (flocks.hub.catalog.recent_scan)."""
+    stat every plugin's files again; they share one reading of the scene suites
+    (flocks.hub.catalog.scene_suite_workspace_owners) while nothing it was read from moved."""
     from flocks.hub import catalog
 
     monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", catalog.scene_suite_workspace_owners)
     scans: list[int] = []
-    real_scan = catalog._catalog_entries_cache_key
+    readings: list[int] = []
+    real_scan, real_reading = catalog._catalog_entries_cache_key, catalog._read_scene_view
     monkeypatch.setattr(catalog, "_catalog_entries_cache_key", lambda: scans.append(1) or real_scan())
+    monkeypatch.setattr(catalog, "_read_scene_view", lambda: readings.append(1) or real_reading())
     clear_catalog_caches()
-    for method, url in [*PAGE_REQUESTS, ("GET", "/api/contracts/webui/workspaces")]:
+    requests = [*PAGE_REQUESTS, ("GET", "/api/contracts/webui/workspaces")]
+    assert (await client.request(*requests[0])).status_code == 200
+    scanned = len(scans)
+    for method, url in requests:
         assert (await client.request(method, url)).status_code == 200, url
-    assert len(scans) == 1
+    assert len(readings) == 1 and len(scans) == scanned

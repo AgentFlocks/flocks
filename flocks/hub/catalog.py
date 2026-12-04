@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 import platform
 import re
+import os
 import threading
-import time
 from collections import OrderedDict
 from concurrent.futures import Future, InvalidStateError
-from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, wraps
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, NamedTuple, Optional
 
 from flocks.hub import local, providers, tool_tree
 from flocks.hub.models import (
@@ -54,8 +53,6 @@ _CATALOG_SNAPSHOTS = OrderedDict()
 _CATALOG_BUILDS = {}
 _BUILD_MEMO = ContextVar('hub_build_memo', default=None)
 _BUILD_GENERATION = ContextVar('hub_build_generation', default=None)
-_RECENT_SCAN_MAX_AGE = ContextVar('hub_recent_scan_max_age', default=None)
-_LAST_SCAN = None
 
 
 def _cache_generation():
@@ -954,79 +951,10 @@ def _build_catalog_entries(
     return tuple(entries)
 
 
-@contextmanager
-def recent_scan(max_age: float = 2.0):
-    """Within this block a catalog read may take the last scan of the plugin directories, made
-    less than *max_age* seconds before, instead of scanning them again (asyncio.to_thread carries
-    the block into the thread).
-
-    For readers that run on every request a page makes (the scene gate, the navigation).  A scan
-    of other roots (another project directory) is never taken, and these are seen at once, as
-    without it: a plugin added, removed or renamed, by whatever process (_presence_signature, looked
-    at each time), an install, uninstall, update or refresh (clear_catalog_caches), what the scene
-    gate reads (flocks.hub.scenes.clock, moved by hub_access.contents_changed too), what providers
-    and the deployment offer.  Only a file changed inside a plugin's folder (a manifest rewritten in
-    place) is seen up to *max_age* later.
-    """
-    token = _RECENT_SCAN_MAX_AGE.set(max_age)
-    try:
-        yield
-    finally:
-        _RECENT_SCAN_MAX_AGE.reset(token)
-
-
-def _presence_signature() -> tuple:
-    """What moves when a plugin is added, removed or renamed, whoever does it (the skill, workflow,
-    agent and tool pages tell the catalog nothing): the installed records, the listing of each install
-    directory (its time moves with an entry added, removed or renamed in it) and the tool tree, where
-    tools are found at any depth.  A few dozen stats; a scan stats every plugin and its manifest."""
-    return (
-        _path_signature(local._record_path()),
-        *(
-            _path_signature(local.install_root(plugin_type, scope))
-            for plugin_type in ("skill", "agent", "workflow", "webui", "component")
-            for scope in ("global", "project")
-        ),
-        *local.tool_discovery_signature(),
-    )
-
-
-def _catalog_signature(generation):
-    """_catalog_entries_cache_key(); within recent_scan the last one taken there while it is still
-    current: of the same roots (the project directory is the request's own), with no plugin added,
-    removed or renamed and nothing changed through this process since it began."""
-    global _LAST_SCAN
-    from flocks.content.managed import ManagedContent
-    from flocks.hub.scenes import clock as scene_clock
-
-    max_age = _RECENT_SCAN_MAX_AGE.get()
-    if max_age is None:
-        return _catalog_entries_cache_key()
-    mark = scene_clock.mark()
-    state = (
-        get_bundled_hub_root(),
-        tuple(extension_hub_roots()),
-        local._user_plugins_root(),
-        local._project_plugins_root(),
-        _presence_signature(),
-        generation,
-        mark,
-        providers.signature(),
-        ManagedContent.generation(),
-    )
-    started = time.monotonic()
-    last = _LAST_SCAN
-    if last is not None and not mark.busy and last[0] == state and started - last[1] <= max_age:
-        return last[2]
-    signature = _catalog_entries_cache_key()
-    _LAST_SCAN = (state, started, signature)
-    return signature
-
-
 def _catalog_entries_snapshot() -> tuple[HubCatalogEntry, ...]:
     while True:
         generation = _CATALOG_GENERATION
-        signature = _catalog_signature(generation)
+        signature = _catalog_entries_cache_key()
         key = (generation, signature)
         # The global lock protects only in-memory bookkeeping. No filesystem
         # work, parsing, logging or waits for other builders happen under it.
@@ -1500,6 +1428,251 @@ def list_manifests() -> list[HubPluginManifest]:
     return result
 
 
+# ── Scene suites, as the page routes read them ────────────────────────────────
+#
+# The scene gate runs on every request a scene page makes (its source, its bundle, each asset,
+# its data and its server code) and the navigation on every listing.  What they need of the
+# catalog -- which suite ships a workspace, whether that suite is installed in full, the
+# workspace it opens -- changes only when plugins do.  Taken from the catalog snapshot it costs
+# making sure the snapshot is current first, a stat of every plugin and its manifest
+# (_catalog_entries_cache_key): whoever adds or removes a plugin (the skill, workflow, agent and
+# tool pages, the CLI, another worker) tells the catalog nothing.
+#
+# So the scene suites are read from a current snapshot once, together with the files that
+# reading depends on: the hub's listings, the install records, each suite's manifest and
+# installed copy and, per suite, the folders and manifests of its parts.  It serves while those
+# files are unchanged and nothing was installed, refreshed or provided meanwhile: a stat per file
+# of the scene suites, however many plugins there are.  (What the snapshot itself does not follow
+# -- it is keyed by _catalog_entries_cache_key -- this reading does not follow either.)
+
+
+class SceneSuite(NamedTuple):
+    """A scene suite (a component the catalog lists) as the page routes read it."""
+
+    id: str
+    state: str
+    # Installed here: a copy, or an install record (one whose copy is gone keeps its record until
+    # the catalog is listed, see _resolve_install_path).
+    installed: bool
+    manifest: Optional[HubPluginManifest]  # None when it cannot be read
+    workspaces: Optional[tuple[str, ...]]  # the workspaces it ships; None when that cannot be told
+
+
+class _SceneView(NamedTuple):
+    tokens: tuple
+    files: tuple[str, ...]
+    stamps: tuple
+    # Suite id -> what its state follows of its parts: files, their stamps, the tool tree's signature (None: not watched).
+    parts: dict
+    suites: tuple[SceneSuite, ...]
+    by_id: dict
+    guided: dict  # suite id -> its catalog entry, when its state is read live (_with_guided_install_state)
+    unreadable: frozenset
+
+
+_SCENE_VIEWS: OrderedDict = OrderedDict()
+_SCENE_VIEWS_LOCK = threading.Lock()  # bookkeeping only
+_SCENE_VIEW_READING = threading.Lock()  # one reading at a time: those asking meanwhile take it
+_SCENE_VIEW_ATTEMPTS = 3
+_PART_FOLDER_KINDS = frozenset({"skill", "agent", "workflow", "webui"})
+
+
+def _stamp(path: str) -> Optional[tuple[int, int, int]]:
+    try:
+        value = os.stat(path)
+    except OSError:
+        return None
+    return (value.st_ino, value.st_mtime_ns, value.st_size)
+
+
+def _stamps(paths: Iterable[str]) -> tuple:
+    return tuple(_stamp(path) for path in paths)
+
+
+def _scene_view_context() -> tuple:
+    """What a reading of the scene suites is of: the hub roots, the plugin roots (the project
+    directory is each request's own) and the install records."""
+    return (
+        str(get_bundled_hub_root()),
+        tuple(map(str, extension_hub_roots())),
+        str(local._user_plugins_root()),
+        str(local._project_plugins_root()),
+        str(local._record_path()),
+    )
+
+
+def _scene_view_tokens() -> tuple:
+    """What moves for every suite at once and is kept in memory: an install, update, uninstall or
+    refresh made here, a change to what every scene's gate reads (the scene clock: hub content
+    changed, say), what the providers and the deployment offer."""
+    from flocks.content.managed import ManagedContent
+    from flocks.hub.scenes import clock as scene_clock
+
+    return (_CATALOG_GENERATION, scene_clock.mark().versions[0], providers.signature(), ManagedContent.generation())
+
+
+def _suite_files(entry: HubCatalogEntry) -> list[str]:
+    """What a suite is read from: its manifest, and its copy (component.json) where it is installed
+    and where it would be (a copy put in place or removed meanwhile)."""
+    files: list[str] = []
+    try:
+        files.append(str(manifest_path("component", entry.id)))
+    except Exception:
+        pass  # listed by a provider (providers.signature) or by no hub root
+    copies = [local.install_dir("component", entry.id, scope) for scope in ("global", "project")]
+    if entry.installPath:
+        copies.insert(0, Path(entry.installPath))
+    for copy in copies:
+        files.extend((str(copy), str(copy / "component.json")))
+    return files
+
+
+def _part_dependencies(
+    manifest: Optional[HubPluginManifest],
+    by_key: dict[tuple[str, str], HubCatalogEntry],
+    records: dict[str, local.InstalledPluginRecord],
+) -> tuple[tuple[str, ...], tuple, Optional[tuple]]:
+    """What the catalog's state of a suite follows of the parts its manifest lists (see
+    _build_catalog_entries): where each is found and, for those in folders of their own, where it
+    would be installed, with the manifest the catalog stamps in each.  A tool is found anywhere in
+    the tool tree: while one is not found the whole tree is watched for it.  One found is there
+    while a payload is anywhere below its folder (local.has_install_payload): each folder below
+    it, which an entry added or removed moves.  With their stamps now."""
+    files: dict[str, None] = {}
+    watch_tree = False
+    for ref in getattr(manifest, "components", None) or ():
+        kind, part_id = ref.type, ref.id
+        if kind == "component":
+            continue
+        entry = by_key.get((kind, part_id))
+        record = records.get(f"{kind}:{part_id}")
+        places = [Path(path) for path in (getattr(entry, "installPath", None), getattr(record, "installPath", None)) if path]
+        if kind in _PART_FOLDER_KINDS:
+            places.extend(local.install_dir(kind, part_id, scope) for scope in ("global", "project"))
+        elif not getattr(entry, "installPath", None):
+            watch_tree = True
+        for place in dict.fromkeys(places):  # the entry and the record name the same folder, mostly
+            files.setdefault(str(place))
+            if place.is_dir():
+                for signature in _plugin_manifest_signature(kind, place):
+                    files.setdefault(signature[0])
+                if kind not in _PART_FOLDER_KINDS:
+                    for folder, folders, _names in os.walk(place):
+                        files.setdefault(folder)
+                        # A linked folder is not walked (nor by the tool tree): the folder it points at is stamped.
+                        files.update(dict.fromkeys(os.path.join(folder, name) for name in folders))
+    paths = tuple(files)
+    return paths, _stamps(paths), local.tool_discovery_signature() if watch_tree else None
+
+
+def _read_scene_view() -> tuple[_SceneView, bool]:
+    """The scene suites as a current catalog snapshot lists them, and whether nothing they were
+    read from moved while they were read (one that moved serves once and is not kept).  Each file
+    read directly is stamped first; what the snapshot was built from, before and after."""
+    view = None
+    for _attempt in range(_SCENE_VIEW_ATTEMPTS):
+        tokens = _scene_view_tokens()
+        files = [
+            *(str(root / "index.json") for root in (get_bundled_hub_root(), *extension_hub_roots())),
+            str(local._record_path()),
+        ]
+        stamps = list(_stamps(files))
+        try:
+            records = local.load_installed_records()
+        except Exception:
+            records = {}
+        key = _catalog_entries_cache_key()
+        entries = _catalog_entries_snapshot()
+        components = [entry for entry in entries if entry.type == "component"]
+        suite_files = list(dict.fromkeys(path for entry in components for path in _suite_files(entry)))
+        files.extend(suite_files)
+        stamps.extend(_stamps(suite_files))
+        by_key = {(entry.type, entry.id): entry for entry in entries}
+        recorded = {record.id for record in records.values() if record.type == "component"}
+        suites: list[SceneSuite] = []
+        parts: dict[str, tuple] = {}
+        guided: dict[str, HubCatalogEntry] = {}
+        for entry in components:
+            try:
+                manifest: Optional[HubPluginManifest] = load_manifest("component", entry.id)
+            except Exception:
+                manifest = None
+            workspaces = _suite_webui_refs(entry, manifest)
+            suites.append(SceneSuite(
+                id=entry.id,
+                state=entry.state,
+                installed=bool(entry.installPath) or entry.id in recorded,
+                manifest=manifest,
+                workspaces=tuple(workspaces) if workspaces is not None else None,
+            ))
+            parts[entry.id] = _part_dependencies(manifest, by_key, records)
+            if entry.guidedInstall is not None:
+                guided[entry.id] = entry
+        # Installed and its workspaces not told, or installed here and gone from the catalog altogether.
+        unreadable = {suite.id for suite in suites if suite.installed and suite.workspaces is None}
+        unreadable |= recorded - {entry.id for entry in components}
+        view = _SceneView(
+            tokens=tokens,
+            files=tuple(files),
+            stamps=tuple(stamps),
+            parts=parts,
+            suites=tuple(suites),
+            by_id={suite.id: suite for suite in suites},
+            guided=guided,
+            unreadable=frozenset(unreadable),
+        )
+        if _scene_view_tokens() == tokens and _catalog_entries_cache_key() == key and _stamps(view.files) == view.stamps:
+            return view, True
+    return view, False
+
+
+def _scene_view_current(view: _SceneView, suite_id: Optional[str]) -> bool:
+    if _scene_view_tokens() != view.tokens or _stamps(view.files) != view.stamps:
+        return False
+    part = view.parts.get(suite_id) if suite_id is not None else None
+    if part is None:
+        return True
+    files, stamps, tree = part
+    return _stamps(files) == stamps and (tree is None or local.tool_discovery_signature() == tree)
+
+
+def _scene_view(suite_id: Optional[str] = None) -> _SceneView:
+    """The scene suites, read again when what they were read from moved (with *suite_id*: also
+    what that suite's state follows of its parts)."""
+    context = _scene_view_context()
+    with _SCENE_VIEWS_LOCK:
+        view = _SCENE_VIEWS.get(context)
+    if view is not None and _scene_view_current(view, suite_id):
+        return view
+    with _SCENE_VIEW_READING:
+        with _SCENE_VIEWS_LOCK:
+            view = _SCENE_VIEWS.get(context)
+        if view is not None and _scene_view_current(view, suite_id):
+            return view
+        view, settled = _read_scene_view()
+        if settled:
+            with _SCENE_VIEWS_LOCK:
+                _SCENE_VIEWS[context] = view
+                _SCENE_VIEWS.move_to_end(context)
+                while len(_SCENE_VIEWS) > 8:
+                    _SCENE_VIEWS.popitem(last=False)
+        return view
+
+
+def scene_suite(suite_id: str) -> Optional[SceneSuite]:
+    """The scene suite *suite_id* as the catalog lists it now (None when it lists none): its state,
+    whether it is installed here, its manifest, the workspaces it ships.  For what runs on every
+    request a page makes (the scene gate): only what the suite and its parts are read from is
+    looked at again."""
+    view = _scene_view(suite_id)
+    suite = view.by_id.get(suite_id)
+    entry = view.guided.get(suite_id)
+    if suite is not None and entry is not None:
+        # Installed through a Rex conversation: the product's own readiness, read now.
+        suite = suite._replace(state=_with_guided_install_state([entry])[0].state)
+    return suite
+
+
 def scene_suite_workspace_owners(excluded: Iterable[str] = ()) -> dict[str, str]:
     """Map each WebUI workspace id to the scene suite (component) that ships it.
 
@@ -1511,19 +1684,18 @@ def scene_suite_workspace_owners(excluded: Iterable[str] = ()) -> dict[str, str]
     """
     skip = set(excluded)
     owners: dict[str, str] = {}
-    for entry in _catalog_entries_snapshot():
-        if entry.type != "component" or entry.id in skip:
+    for suite in _scene_view().suites:
+        if suite.id in skip:
             continue
-        refs = _suite_webui_refs(entry)
-        for workspace_id in refs or ():
-            owners.setdefault(workspace_id, entry.id)
+        for workspace_id in suite.workspaces or ():
+            owners.setdefault(workspace_id, suite.id)
     return owners
 
 
-def _suite_webui_refs(entry: HubCatalogEntry) -> Optional[list[str]]:
+def _suite_webui_refs(entry: HubCatalogEntry, manifest: Optional[HubPluginManifest]) -> Optional[list[str]]:
     """The workspaces a suite ships: those of the copy installed here (its component.json: a newer
     version listed meanwhile may ship others, and the installed ones still run) and those of its
-    manifest; None when neither can be read."""
+    manifest (None: it cannot be read); None when neither can be read."""
     found: Optional[list[str]] = None
     if entry.installPath:
         try:
@@ -1533,10 +1705,9 @@ def _suite_webui_refs(entry: HubCatalogEntry) -> Optional[list[str]]:
                 found = [str(ref.get("id")) for ref in refs if isinstance(ref, dict) and ref.get("type") == "webui" and ref.get("id")]
         except Exception:
             found = None
-    try:
-        listed = [ref.id for ref in load_manifest("component", entry.id).components if ref.type == "webui"]
-    except Exception:
+    if manifest is None:
         return found
+    listed = [ref.id for ref in manifest.components if ref.type == "webui"]
     return list(dict.fromkeys([*(found or []), *listed]))
 
 
@@ -1547,23 +1718,10 @@ def unreadable_suites() -> set[str]:
     Installed by the install record as well as by the files: a copy whose ``component.json`` is
     gone keeps its record until the catalog is listed (or it is uninstalled), and what it shipped
     may still be on disk -- see ``leftover_suite_workspaces`` for after that.  One only listed
-    (announced, not installed here) ships nothing that is installed.
+    (announced, not installed here) ships nothing that is installed.  One installed here and no
+    longer in the catalog at all: what it ships cannot be told either.
     """
-    try:
-        records = local.load_installed_records()
-    except Exception:
-        records = {}
-    recorded = {record.id for record in records.values() if record.type == "component"}
-    unreadable: set[str] = set()
-    listed: set[str] = set()
-    for entry in _catalog_entries_snapshot():
-        if entry.type != "component":
-            continue
-        listed.add(entry.id)
-        if (entry.installPath or entry.id in recorded) and _suite_webui_refs(entry) is None:
-            unreadable.add(entry.id)
-    # Installed here and no longer in the catalog at all: what it ships cannot be told either.
-    return unreadable | (recorded - listed)
+    return set(_scene_view().unreadable)
 
 
 def leftover_suite_workspaces() -> set[str]:
