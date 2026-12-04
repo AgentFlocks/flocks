@@ -20,7 +20,7 @@ import contextvars
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, NamedTuple, Optional
 
 from pydantic import BaseModel, Field
 
@@ -1774,6 +1774,30 @@ async def runtime_gate(
     return _STATE_CHANGING, None
 
 
+class _GateEntry(NamedTuple):
+    installed: bool
+    state: str
+    workspaceId: Optional[str]
+
+
+async def _gate_entry(suite_id: str) -> Optional[_GateEntry]:
+    """The suite the gate asks about, read as :func:`_base_entries` reads it (its catalog state and
+    its own workspace) without listing every suite: the gate runs on every request a page makes.
+    None when the catalog lists no such suite."""
+    def read() -> Optional[_GateEntry]:
+        entry = next((item for item in list_catalog(plugin_type="component") if item.id == suite_id), None)
+        if entry is None:
+            return None
+        try:
+            manifest: Optional[HubPluginManifest] = load_manifest("component", suite_id)
+        except Exception:
+            manifest = None
+        meta = scene_meta_mod.scene_meta(manifest) if manifest is not None else None
+        return _GateEntry(entry.state in _INSTALLED_STATES, entry.state, meta.workspaceId if meta else None)
+
+    return await asyncio.to_thread(read)
+
+
 async def _runtime_block_once(suite_id: str, workspace_id: Optional[str]) -> Optional[tuple[int, str, str]]:
     if suite_id in _RUNNING_OPERATIONS:
         return 409, "scene_busy", BUSY
@@ -1786,7 +1810,7 @@ async def _runtime_block_once(suite_id: str, workspace_id: Optional[str]) -> Opt
         # The records cannot be reached (their database down, say): not the same as none at all.
         log.warning("hub.scenes.instance_unreachable", {"suiteId": suite_id, "error": str(exc)})
         return unknown
-    entry = next((item for item in await _all_suites() if item.id == suite_id), None)
+    entry = await _gate_entry(suite_id)
     if entry is None or not entry.installed or entry.state not in _COMPLETE_STATES:
         return 409, "scene_incomplete", "场景组件不完整，请先在场景管理补全安装。"
     if instance is not None:

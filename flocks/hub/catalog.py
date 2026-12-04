@@ -6,8 +6,10 @@ import json
 import platform
 import re
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import Future, InvalidStateError
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, wraps
 from pathlib import Path
@@ -52,6 +54,8 @@ _CATALOG_SNAPSHOTS = OrderedDict()
 _CATALOG_BUILDS = {}
 _BUILD_MEMO = ContextVar('hub_build_memo', default=None)
 _BUILD_GENERATION = ContextVar('hub_build_generation', default=None)
+_RECENT_SCAN_MAX_AGE = ContextVar('hub_recent_scan_max_age', default=None)
+_LAST_SCAN = None
 
 
 def _cache_generation():
@@ -950,10 +954,79 @@ def _build_catalog_entries(
     return tuple(entries)
 
 
+@contextmanager
+def recent_scan(max_age: float = 2.0):
+    """Within this block a catalog read may take the last scan of the plugin directories, made
+    less than *max_age* seconds before, instead of scanning them again (asyncio.to_thread carries
+    the block into the thread).
+
+    For readers that run on every request a page makes (the scene gate, the navigation).  A scan
+    of other roots (another project directory) is never taken, and these are seen at once, as
+    without it: a plugin added, removed or renamed, by whatever process (_presence_signature, looked
+    at each time), an install, uninstall, update or refresh (clear_catalog_caches), what the scene
+    gate reads (flocks.hub.scenes.clock, moved by hub_access.contents_changed too), what providers
+    and the deployment offer.  Only a file changed inside a plugin's folder (a manifest rewritten in
+    place) is seen up to *max_age* later.
+    """
+    token = _RECENT_SCAN_MAX_AGE.set(max_age)
+    try:
+        yield
+    finally:
+        _RECENT_SCAN_MAX_AGE.reset(token)
+
+
+def _presence_signature() -> tuple:
+    """What moves when a plugin is added, removed or renamed, whoever does it (the skill, workflow,
+    agent and tool pages tell the catalog nothing): the installed records, the listing of each install
+    directory (its time moves with an entry added, removed or renamed in it) and the tool tree, where
+    tools are found at any depth.  A few dozen stats; a scan stats every plugin and its manifest."""
+    return (
+        _path_signature(local._record_path()),
+        *(
+            _path_signature(local.install_root(plugin_type, scope))
+            for plugin_type in ("skill", "agent", "workflow", "webui", "component")
+            for scope in ("global", "project")
+        ),
+        *local.tool_discovery_signature(),
+    )
+
+
+def _catalog_signature(generation):
+    """_catalog_entries_cache_key(); within recent_scan the last one taken there while it is still
+    current: of the same roots (the project directory is the request's own), with no plugin added,
+    removed or renamed and nothing changed through this process since it began."""
+    global _LAST_SCAN
+    from flocks.content.managed import ManagedContent
+    from flocks.hub.scenes import clock as scene_clock
+
+    max_age = _RECENT_SCAN_MAX_AGE.get()
+    if max_age is None:
+        return _catalog_entries_cache_key()
+    mark = scene_clock.mark()
+    state = (
+        get_bundled_hub_root(),
+        tuple(extension_hub_roots()),
+        local._user_plugins_root(),
+        local._project_plugins_root(),
+        _presence_signature(),
+        generation,
+        mark,
+        providers.signature(),
+        ManagedContent.generation(),
+    )
+    started = time.monotonic()
+    last = _LAST_SCAN
+    if last is not None and not mark.busy and last[0] == state and started - last[1] <= max_age:
+        return last[2]
+    signature = _catalog_entries_cache_key()
+    _LAST_SCAN = (state, started, signature)
+    return signature
+
+
 def _catalog_entries_snapshot() -> tuple[HubCatalogEntry, ...]:
     while True:
         generation = _CATALOG_GENERATION
-        signature = _catalog_entries_cache_key()
+        signature = _catalog_signature(generation)
         key = (generation, signature)
         # The global lock protects only in-memory bookkeeping. No filesystem
         # work, parsing, logging or waits for other builders happen under it.

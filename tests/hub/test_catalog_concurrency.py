@@ -205,3 +205,108 @@ def test_background_builder_never_holds_global_lock(monkeypatch):
     monkeypatch.setattr(catalog, '_catalog_entries_cache_key', lambda: ())
     monkeypatch.setattr(catalog, '_build_catalog_entries', build)
     assert catalog._catalog_entries_snapshot() == ()
+
+
+def _counted_scans(monkeypatch):
+    """Each scan of the plugin directories, counted; every one finds them changed."""
+    scans = []
+
+    def scan():
+        scans.append(1)
+        return (('root', len(scans), 1),)
+
+    monkeypatch.setattr(catalog, '_catalog_entries_cache_key', scan)
+    monkeypatch.setattr(catalog, '_build_catalog_entries', lambda signature: signature)
+    return scans
+
+
+def test_recent_scan_reuses_the_last_scan_until_something_changes(monkeypatch):
+    from flocks.hub.scenes import clock as scene_clock
+
+    scans = _counted_scans(monkeypatch)
+    catalog._catalog_entries_snapshot()
+    catalog._catalog_entries_snapshot()
+    assert len(scans) == 2  # outside the block every read scans, as before
+    with catalog.recent_scan():
+        first = catalog._catalog_entries_snapshot()  # only a scan taken in the block is taken again
+        assert catalog._catalog_entries_snapshot() is first
+        assert len(scans) == 3
+        scene_clock.changed()  # what the scene gate reads changed through this process
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 4
+        catalog.clear_catalog_caches()  # an install, uninstall, update or refresh
+        catalog._catalog_entries_snapshot()
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 5
+        with scene_clock.changing():  # a change under way: nothing read before it counts
+            catalog._catalog_entries_snapshot()
+            catalog._catalog_entries_snapshot()
+        assert len(scans) == 7
+
+
+def test_recent_scan_sees_plugins_added_or_deleted_without_the_catalog_told(monkeypatch, isolated_hub_env):
+    """The skill, workflow, agent and tool pages add and delete plugins and tell the catalog
+    nothing: what they change is seen on the next read all the same."""
+    from flocks.hub import local
+
+    scans = _counted_scans(monkeypatch)
+    skills = local.install_root('skill', 'global')
+    provider = local.install_root('tool', 'global') / 'api' / 'vendor'
+    skills.mkdir(parents=True)
+    provider.mkdir(parents=True)
+    (provider / 'first.yaml').write_text('name: first\n', encoding='utf-8')
+    with catalog.recent_scan():
+        catalog._catalog_entries_snapshot()
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 1
+        (skills / 'new-skill').mkdir()  # a skill created or installed
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 2
+        local.remove_installed_record('skill', 'new-skill')  # what each of those pages does on delete
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 3
+        (provider / 'second.yaml').write_text('name: second\n', encoding='utf-8')  # a tool beside another
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 4
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 4
+
+
+def test_recent_scan_is_never_taken_of_another_project(monkeypatch, tmp_path):
+    from flocks.hub import local
+
+    scans = _counted_scans(monkeypatch)
+    project = {'dir': tmp_path / 'first'}
+    # The project directory is each request's own (Instance.provide).
+    monkeypatch.setattr(local, '_project_plugins_root', lambda: project['dir'] / '.flocks' / 'plugins')
+    with catalog.recent_scan():
+        catalog._catalog_entries_snapshot()
+        project['dir'] = tmp_path / 'second'
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 2
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 2
+
+
+def test_recent_scan_is_taken_again_once_older_than_its_max_age(monkeypatch):
+    import time
+
+    scans = _counted_scans(monkeypatch)
+    with catalog.recent_scan(max_age=0.05):
+        catalog._catalog_entries_snapshot()
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 1
+        time.sleep(0.1)
+        catalog._catalog_entries_snapshot()
+        assert len(scans) == 2
+
+
+@pytest.mark.asyncio
+async def test_recent_scan_reaches_reads_run_in_a_thread(monkeypatch):
+    import asyncio
+
+    scans = _counted_scans(monkeypatch)
+    with catalog.recent_scan():
+        await asyncio.to_thread(catalog._catalog_entries_snapshot)
+        await asyncio.to_thread(catalog._catalog_entries_snapshot)
+    assert len(scans) == 1

@@ -23,6 +23,8 @@ Case list (编号 | 场景):
       hand out its files (assets, save, build, API reload, export, import over
       it) nor on their pre-contract aliases: the policy's status, and the
       page's files as they were
+  AP9 every request a scene page sends and the navigation share one scan of
+      the plugin directories while nothing changed
 """
 
 from __future__ import annotations
@@ -121,10 +123,10 @@ def pages(tmp_path, monkeypatch):
 
     from flocks.hub.scenes import service as scene_service
 
-    async def installed_suites():
-        return [SimpleNamespace(id=SUITE, installed=True, state="installed", workspaceId=None)]
+    async def installed_suite(suite_id):
+        return SimpleNamespace(installed=True, state="installed", workspaceId=None) if suite_id == SUITE else None
 
-    monkeypatch.setattr(scene_service, "_all_suites", installed_suites)
+    monkeypatch.setattr(scene_service, "_gate_entry", installed_suite)
     yield store
     webui_routes.reset_route_dependencies()
 
@@ -381,3 +383,21 @@ async def test_a_refused_page_is_neither_served_nor_changed(client, acme_policy,
     resp = await client.get(f"/api/user-defined-pages/{PAGE}/export")
     assert resp.status_code == 200 and resp.headers["content-type"] == "application/zip"
     assert (await client.get(f"/api/user-defined-pages/{PAGE}/assets/logo.svg")).text == "<svg/>"
+
+
+# AP9
+@pytest.mark.asyncio
+async def test_the_requests_of_a_page_share_one_catalog_scan(client, acme_root, pages, monkeypatch):
+    """12.01 made each request a scene page sends (bundle, data, server code) and the navigation
+    scan the plugin directories again; while nothing changes they share one scan
+    (flocks.hub.catalog.recent_scan)."""
+    from flocks.hub import catalog
+
+    monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", catalog.scene_suite_workspace_owners)
+    scans: list[int] = []
+    real_scan = catalog._catalog_entries_cache_key
+    monkeypatch.setattr(catalog, "_catalog_entries_cache_key", lambda: scans.append(1) or real_scan())
+    clear_catalog_caches()
+    for method, url in [*PAGE_REQUESTS, ("GET", "/api/contracts/webui/workspaces")]:
+        assert (await client.request(method, url)).status_code == 200, url
+    assert len(scans) == 1

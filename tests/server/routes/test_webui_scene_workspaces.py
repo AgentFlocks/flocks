@@ -28,13 +28,12 @@ def suites(monkeypatch):
     monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", lambda: {"ops_ui": "ops-suite", "team_ui": "team-suite"})
 
     # Both suites installed in full: the scene manager opens their workspaces (see tests/hub/test_scene_manager.py).
-    async def installed_suites():
-        return [
-            SimpleNamespace(id=suite_id, installed=True, state="installed", workspaceId=None)
-            for suite_id in ("ops-suite", "team-suite")
-        ]
+    async def installed_suite(suite_id):
+        if suite_id in ("ops-suite", "team-suite"):
+            return SimpleNamespace(installed=True, state="installed", workspaceId=None)
+        return None
 
-    monkeypatch.setattr(scene_service, "_all_suites", installed_suites)
+    monkeypatch.setattr(scene_service, "_gate_entry", installed_suite)
 
 
 def test_scene_workspaces_carry_their_suite(suites):
