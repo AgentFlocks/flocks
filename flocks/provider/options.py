@@ -13,6 +13,7 @@ import json
 from contextvars import ContextVar
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from flocks.provider.claude_models import is_claude_4_7_or_later
 from flocks.provider.interleaved import (
     REASONING_TRANSPORT_ANTHROPIC_MESSAGES,
     REASONING_TRANSPORT_GENERIC_CHAT,
@@ -705,11 +706,18 @@ def build_provider_options(
         # real Anthropic limit (e.g. 64 000 for claude-sonnet-4-20250514).
         if reasoning_enabled is not False:
             api_limit = _get_catalog_model_max_tokens(model_id)
-            effective_budget = min(thinking_budget, api_limit // 2) if api_limit else thinking_budget
-            options["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": effective_budget,
-            }
+            if is_claude_4_7_or_later(model_id):
+                # Claude Opus 4.7 and later refuse a thinking budget with a
+                # 400; adaptive thinking is the only way to turn it on.  Their
+                # default display is "omitted" (empty thinking text), so ask
+                # for the summary that the 4.6 models return by default.
+                options["thinking"] = {"type": "adaptive", "display": "summarized"}
+            else:
+                effective_budget = min(thinking_budget, api_limit // 2) if api_limit else thinking_budget
+                options["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": effective_budget,
+                }
             options["max_tokens"] = api_limit if api_limit else (thinking_budget + DEFAULT_OUTPUT_BUFFER)
             effort = _map_reasoning_effort(
                 provider_id,
