@@ -29,6 +29,25 @@ has_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
+# $1 的属主；$1 还不存在时取它上面最近一个已存在目录的属主。
+nearest_owner() {
+  local dir="$1"
+  while [[ ! -e "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
+    dir="$(dirname "$dir")"
+  done
+  ls -ld "$dir" | awk '{print $3}'
+}
+
+# 在自己的目录里 `sudo bash install_zh.sh`，装出来是 root 的：拷贝归 root，scripts/install.sh 又把
+# flocks 命令和数据放进 root 的主目录，执行 sudo 的那个账号用不了。
+refuse_sudo_into_own_directory() {
+  local parent
+  [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] || return 0
+  parent="$(dirname "$INSTALL_DIR")"
+  [[ "$(nearest_owner "$parent")" == "${SUDO_USER}" ]] || return 0
+  fail "现在是用 sudo 以 root 身份在 ${SUDO_USER} 自己的目录（${parent}）里安装：装出来是 root 的（程序文件归 root，flocks 命令和数据在 root 的主目录），${SUDO_USER} 用不了。请去掉 sudo，用 ${SUDO_USER} 自己运行，需要管理员权限的步骤脚本会自己调用 sudo；确实要装给 root 用，先 sudo -i，再到 root 自己的目录（如 /root、/opt）里运行。"
+}
+
 cleanup() {
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
@@ -182,6 +201,7 @@ main() {
   trap cleanup EXIT
   parse_args "$@"
   ensure_dependencies
+  refuse_sudo_into_own_directory
 
   TMP_DIR="$(mktemp -d)"
   archive_path="$TMP_DIR/flocks.zip"

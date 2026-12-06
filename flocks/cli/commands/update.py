@@ -43,6 +43,9 @@ def update_command(
     --channel, an update channel an installed extension provides decides what
     gets installed.
     """
+    from flocks.cli.install_owner import refuse_root_on_foreign_install
+
+    refuse_root_on_foreign_install("update")
     if channel:
         if check:
             asyncio.run(_check_channel(channel))

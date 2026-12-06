@@ -4,6 +4,31 @@ Flocks - Flocks Python Implementation
 AI-Native SecOps Platform
 """
 
+import os as _os
+import sys as _sys
+
+
+def _no_bytecode_under_sudo_in_another_accounts_tree() -> None:
+    """``sudo`` running another account's install as root writes no ``__pycache__`` into its tree.
+
+    That account cannot remove root's cache directories: its next ``uv sync`` (``flocks update``)
+    that replaces such a package stops at "Permission denied" with the package half removed
+    (measured on Debian 12, 2026-12-04, after ``sudo ~/.local/bin/flocks restart --help``).
+    """
+    if not hasattr(_os, "geteuid") or _os.geteuid() != 0:
+        return
+    if _os.environ.get("SUDO_USER", "root") in ("", "root"):
+        return
+    try:
+        if _os.stat(__file__).st_uid != 0:
+            _sys.dont_write_bytecode = True
+    except OSError:
+        pass
+
+
+# First, before any import below can write a cache file.
+_no_bytecode_under_sudo_in_another_accounts_tree()
+
 # The process's .env first (flocks/startup_env.py): what it sets decides, among
 # other things, the database backend.  A backend other than SQLite can replace
 # runtime modules, which has to be in place before the first of them is
