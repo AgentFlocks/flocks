@@ -135,7 +135,7 @@ async def test_backfill_records_the_whole_prompt_and_the_cache_report(storage, m
         tokens=TokenUsage(input=1_808, output=16, cache=TokenCache(read=8_192, write=0, reported=True)),
     )
 
-    async def fake_list_all():
+    async def fake_list_all(**_kwargs):
         return [session]
 
     async def fake_list_messages(session_id: str, include_archived: bool = False):

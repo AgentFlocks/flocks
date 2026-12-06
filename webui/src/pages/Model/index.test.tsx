@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 
@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   listDefinitions: vi.fn(),
   createDefinition: vi.fn(),
   getModelSettings: vi.fn(),
+  listModelSettings: vi.fn(),
   updateModelSettings: vi.fn(),
   catalogList: vi.fn(),
   createProvider: vi.fn(),
@@ -106,6 +107,7 @@ beforeEach(() => {
   } });
   mocks.importModels.mockResolvedValue({ data: { added: ['remote/chat-model'], skipped: [], failed: [] } });
   mocks.getModelSettings.mockResolvedValue({ data: { enabled: true, default_parameters: {} } });
+  mocks.listModelSettings.mockResolvedValue({ data: { settings: [], total: 0 } });
   mocks.updateModelSettings.mockResolvedValue({ data: {} });
 });
 
@@ -188,6 +190,7 @@ vi.mock('@/api/provider', () => ({
     createProvider: mocks.createProvider,
   },
   modelSettingsAPI: {
+    list: mocks.listModelSettings,
     get: mocks.getModelSettings,
     update: mocks.updateModelSettings,
   },
@@ -360,6 +363,36 @@ describe('ModelPage add provider dialog', () => {
     expect(await screen.findByRole('button', { name: 'OpenAI Compatible', exact: true })).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'OpenAI Compatible', exact: true }));
     expect(screen.getByPlaceholderText('e.g. SiliconFlow, LM Studio, My API')).toBeVisible();
+  });
+
+  it('reads the token usage again while older history is still being counted', async () => {
+    const usage = (running: boolean, total: number) => ({
+      data: {
+        backfill_running: running,
+        summary: {
+          total_tokens: total, total_input_tokens: total, total_output_tokens: 0, total_cost: 0,
+          total_requests: 1, currency: 'USD', cost_by_currency: [],
+        },
+        by_provider: [], by_model: [], daily: [],
+      },
+    });
+    mocks.getSummary.mockResolvedValueOnce(usage(true, 0)).mockResolvedValue(usage(false, 34));
+    renderWithRouter(<ModelPage />);
+    await waitFor(() => expect(mocks.getSummary).toHaveBeenCalledTimes(1));
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(mocks.getSummary).toHaveBeenCalledTimes(2);
+      // Counting is done: no more reads.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(mocks.getSummary).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reloads providers after the event stream reconnects', async () => {
@@ -662,7 +695,7 @@ describe('ModelPage configure provider dialog', () => {
   it('lets saved models be selected and unselected together and persists off without deletion', async () => {
     mocks.saveModelInventory.mockImplementation(async (_id: string, draft: { models: { enabled: boolean }[] }) => {
       const enabled = draft.models[0].enabled;
-      mocks.getModelSettings.mockResolvedValue({ data: { enabled } });
+      mocks.listModelSettings.mockResolvedValue({ data: { settings: [{ provider_id: 'openai', model_id: 'gpt-4o', enabled, default_parameters: {} }], total: 1 } });
       mocks.getModelInventory.mockResolvedValue({ data: { models: [{ id: 'gpt-4o', name: 'GPT-4o', enabled }] } });
       return { data: { added: [], skipped: [], failed: [] } };
     });
@@ -693,7 +726,10 @@ describe('ModelPage configure provider dialog', () => {
   it('shows only enabled models and removes their test results when the last model is switched off', async () => {
     const hiddenModel = { ...model, id: 'hidden-model', name: 'Hidden Model' };
     mocks.listDefinitions.mockResolvedValue({ data: { models: [model, hiddenModel], total: 2 } });
-    mocks.getModelSettings.mockImplementation(async (_provider: string, id: string) => ({ data: { enabled: id !== 'hidden-model' } }));
+    mocks.listModelSettings.mockResolvedValue({ data: {
+      settings: [{ provider_id: 'openai', model_id: 'hidden-model', enabled: false, default_parameters: {} }],
+      total: 1,
+    } });
     const user = userEvent.setup(); renderWithRouter(<ModelPage />);
     expect(await screen.findByRole('heading', { name: 'GPT-4o' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
@@ -707,6 +743,37 @@ describe('ModelPage configure provider dialog', () => {
     expect(screen.queryByText('10ms')).not.toBeInTheDocument();
     expect(screen.queryByText(/detail\.success/)).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
+  });
+
+  it('reads the switches of all models with one settings request', async () => {
+    const models = Array.from({ length: 30 }, (_, index) => ({ ...model, id: `model-${index}`, name: `Model ${index}` }));
+    mocks.listDefinitions.mockResolvedValue({ data: { models, total: models.length } });
+    mocks.listModelSettings.mockResolvedValue({ data: {
+      settings: [
+        { provider_id: 'openai', model_id: 'model-3', enabled: false, default_parameters: {} },
+        { provider_id: 'openai', model_id: 'model-4', enabled: true, default_parameters: { temperature: 0.1 } },
+      ],
+      total: 2,
+    } });
+    renderWithRouter(<ModelPage />);
+
+    expect(await screen.findByRole('heading', { name: 'detail.modelList (29)' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Model 3' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Model 4' })).toBeInTheDocument();
+    expect(mocks.listModelSettings).toHaveBeenCalledTimes(1);
+    expect(mocks.listModelSettings).toHaveBeenCalledWith('openai');
+    expect(mocks.getModelSettings).not.toHaveBeenCalled();
+  });
+
+  it('keeps every model on when the settings cannot be read', async () => {
+    const second = { ...model, id: 'gpt-4o-mini', name: 'GPT-4o mini' };
+    mocks.listDefinitions.mockResolvedValue({ data: { models: [model, second], total: 2 } });
+    mocks.listModelSettings.mockRejectedValue(new Error('network down'));
+    renderWithRouter(<ModelPage />);
+
+    expect(await screen.findByRole('heading', { name: 'detail.modelList (2)' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'GPT-4o' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'GPT-4o mini' })).toBeInTheDocument();
   });
 
   it('applies Auto and explicit model edits on provider save and deletes only through trash', async () => {
@@ -956,7 +1023,7 @@ describe('ModelPage member access', () => {
 
     expect(await screen.findByText('deepseek-v4-flash', { selector: 'h4' })).toBeInTheDocument();
     await waitFor(() => {
-      expect(mocks.getModelSettings).toHaveBeenCalledWith('threatbook-cn-llm', 'deepseek-v4-flash');
+      expect(mocks.listModelSettings).toHaveBeenCalledWith('threatbook-cn-llm');
     });
     expect(screen.getByText('detail.configAdminOnly')).toBeInTheDocument();
     // Nothing that changes providers, models or the default model.

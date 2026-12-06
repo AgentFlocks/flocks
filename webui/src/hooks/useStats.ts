@@ -1,6 +1,7 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { statsApi, SystemStats } from '@/api/stats';
 import { createSharedResource, useSharedResource } from './useSharedResource';
+import { usePageVisible } from './usePageVisible';
 
 const STATS_POLL_INTERVAL_MS = 30_000;
 const STATS_STALE_TIME_MS = 5_000;
@@ -48,9 +49,20 @@ export function __resetStatsResourceForTesting(): void {
 export function useStats() {
   const { data: stats, loading, error: fetchError, refetch } = useSharedResource(statsResource);
 
+  // Polled only while on screen; coming back refreshes at once.
+  const visible = usePageVisible();
+  const missedRef = useRef(false);
   useEffect(() => {
+    if (!visible) {
+      missedRef.current = true;
+      return undefined;
+    }
+    if (missedRef.current) {
+      missedRef.current = false;
+      void statsResource.fetch({ silent: true });
+    }
     return subscribeStatsPolling();
-  }, []);
+  }, [visible]);
 
   const error = useMemo(() => {
     if (fetchError) return new Error(fetchError);

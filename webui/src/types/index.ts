@@ -696,6 +696,8 @@ export interface UsageStats {
     currency: string;
     cost_by_currency: { currency: string; total_cost: number }[];
   }[];
+  /** The one-time count of older history is still running: the totals may still grow. */
+  backfill_running?: boolean;
 }
 
 /** Custom provider creation */

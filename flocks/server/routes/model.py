@@ -320,6 +320,12 @@ class ModelDefinitionListResponse(BaseModel):
     total: int
 
 
+class ModelSettingListResponse(BaseModel):
+    """Saved settings of one provider's models"""
+    settings: List[ModelSetting]
+    total: int
+
+
 class UpdateModelSettingRequest(BaseModel):
     """Request to update model settings"""
     enabled: Optional[StrictBool] = Field(None, description="Enable or disable model")
@@ -406,6 +412,23 @@ async def get_model_definition(
             detail=f"Model '{model_id}' not found for provider '{provider_id}'",
         )
     return definition
+
+
+@router.get(
+    "/v2/settings",
+    response_model=ModelSettingListResponse,
+    summary="List a provider's model settings",
+    description=(
+        "Saved settings of every model of one provider, in one request. "
+        "Models left out have no saved settings and use the defaults (enabled)."
+    ),
+)
+async def list_model_settings(
+    provider: str = Query(..., min_length=1, description="Provider ID"),
+) -> ModelSettingListResponse:
+    """All saved model settings of one provider (the model page reads them at once)."""
+    settings = get_model_manager().list_settings(provider)
+    return ModelSettingListResponse(settings=settings, total=len(settings))
 
 
 @router.get(

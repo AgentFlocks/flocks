@@ -955,6 +955,14 @@ class TestTurnLifecycle:
                     list(parts_by_message.get(message_id, []))
                 ),
             ),
+        ), patch(
+            "flocks.session.session_loop.Message.parts_many",
+            AsyncMock(
+                side_effect=lambda _session_id, message_ids: {
+                    message_id: list(parts_by_message.get(message_id, []))
+                    for message_id in message_ids
+                },
+            ),
         ), patch.object(
             SessionLoop,
             "_push_context_usage_before_cleanup",

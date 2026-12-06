@@ -16,6 +16,7 @@ from flocks.project.project import Project
 from flocks.provider.usage_service import (
     BackfillUsageResult,
     backfill_usage_records,
+    ensure_usage_backfilled,
     get_usage_records,
     get_usage_stats,
     usage_record_reports_cache,
@@ -155,6 +156,9 @@ async def _collect_message_metrics(session_ids: Sequence[str]) -> tuple[int, Dic
 
 async def _aggregate_stats(days: Optional[int], project_filter: Optional[str]) -> SessionStats:
     """Aggregate statistics from usage_records."""
+    # The web UI's stats only start the historical backfill; a one-shot
+    # command waits for it so its totals include what it adds.
+    await ensure_usage_backfilled()
     sessions = await _resolve_project_sessions(project_filter)
     session_ids = [session.id for session in sessions]
     start_date, end_date, requested_days = _resolve_time_window(days)

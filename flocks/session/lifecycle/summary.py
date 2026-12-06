@@ -151,6 +151,9 @@ class SessionSummary:
                 return path
 
         messages = await Message.list(session_id)
+        # One read for the whole history (a per-message read is a database
+        # round trip each on the PostgreSQL runtime).
+        parts_by_message = await Message.parts_many(session_id, [msg.id for msg in messages])
         first_snapshot: Optional[str] = None
         turn_snapshot: Optional[str] = None
         patched_all: set = set()
@@ -160,7 +163,7 @@ class SessionSummary:
             role = msg.role.value if hasattr(msg.role, "value") else str(msg.role)
             if role == "user":
                 in_turn = msg.id == user_message_id
-            parts = await Message.parts(msg.id, session_id)
+            parts = parts_by_message.get(msg.id, [])
             for part in parts:
                 ptype = _field(part, "type")
                 if ptype == "snapshot":

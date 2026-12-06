@@ -60,6 +60,7 @@ const sessionApiGetMock = vi.fn();
 const sessionApiUpdateMock = vi.fn();
 const useSessionMessagesMock = vi.fn();
 const useSSEOptionsRef = vi.hoisted(() => ({ current: null as any }));
+const sseStatusMock = vi.hoisted(() => ({ current: 'connected' as string }));
 const tMock = (key: string, options?: Record<string, unknown>) => {
   const value = ({
   'chat.placeholder': '请输入消息',
@@ -193,7 +194,7 @@ vi.mock('@/hooks/useSessions', () => ({
 vi.mock('@/hooks/useSSE', () => ({
   useSSE: (options: any) => {
     useSSEOptionsRef.current = options;
-    return { status: 'connected' };
+    return { status: sseStatusMock.current };
   },
 }));
 
@@ -294,6 +295,7 @@ beforeEach(() => {
   pendingQuestionsHookMock.fetchPendingQuestions.mockResolvedValue(undefined);
   pendingQuestionsHookMock.pendingQuestions = {};
   useSSEOptionsRef.current = null;
+  sseStatusMock.current = 'connected';
   useSessionMessagesMock.mockReturnValue({
     messages: [],
     loading: false,
@@ -7607,6 +7609,12 @@ describe('SessionChat SSE reconnect recovery', () => {
 });
 
 describe('SessionChat fallback polling', () => {
+  // The polls cover for a stream that is down or quiet; with events arriving
+  // they stay off (see 'SessionChat fallback polling while events arrive').
+  beforeEach(() => {
+    sseStatusMock.current = 'reconnecting';
+  });
+
   it('reconciles pending questions while the session is busy', async () => {
     vi.useFakeTimers();
     try {
@@ -7958,6 +7966,9 @@ describe('SessionChat fallback polling', () => {
 });
 
 describe('SessionChat fallback request lifecycle', () => {
+  beforeEach(() => {
+    sseStatusMock.current = 'reconnecting';
+  });
   const finishedPage = { data: { items: [makeFetchedMessage({ id: 'done', role: 'assistant', finish: 'stop' })] } };
   const emitStatus = (sessionID: string, type: string) => {
     act(() => useSSEOptionsRef.current.onEvent({ type: 'session.status', properties: { sessionID, status: { type } } }));
@@ -8046,6 +8057,103 @@ describe('SessionChat fallback request lifecycle', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     expect(messageRequests).toBe(2);
     expect(screen.queryByTitle('chat.stopTitle')).not.toBeInTheDocument();
+  });
+});
+
+describe('SessionChat fallback polling while events arrive', () => {
+  const busy = () => act(() => {
+    useSSEOptionsRef.current.onEvent({
+      type: 'session.status',
+      properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+    });
+  });
+  const messagePolls = () => clientGetMock.mock.calls.filter(([url]) => url === '/api/session/sess-1/message');
+
+  async function mountBusyChat() {
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', live: true }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    busy();
+    clientGetMock.mockClear();
+    pendingQuestionsHookMock.fetchPendingQuestions.mockClear();
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (document as unknown as Record<string, unknown>).visibilityState;
+  });
+
+  it('leaves questions and messages to the stream while its events keep arriving', async () => {
+    vi.useFakeTimers();
+    await mountBusyChat();
+
+    for (let second = 0; second < 30; second += 3) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      busy();
+    }
+
+    expect(messagePolls()).toHaveLength(0);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).not.toHaveBeenCalled();
+  });
+
+  it('falls back to polling once the stream has been quiet for ten seconds', async () => {
+    vi.useFakeTimers();
+    await mountBusyChat();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_000);
+    });
+    expect(messagePolls()).toHaveLength(0);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(messagePolls()).toHaveLength(1);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).toHaveBeenCalledWith('sess-1');
+  });
+
+  it('polls right away while the stream is down', async () => {
+    vi.useFakeTimers();
+    sseStatusMock.current = 'reconnecting';
+    await mountBusyChat();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(messagePolls()).toHaveLength(1);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops both polls while the page is hidden and resumes when it is shown', async () => {
+    vi.useFakeTimers();
+    sseStatusMock.current = 'reconnecting';
+    await mountBusyChat();
+    act(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(messagePolls()).toHaveLength(0);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).not.toHaveBeenCalled();
+
+    act(() => {
+      delete (document as unknown as Record<string, unknown>).visibilityState;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    clientGetMock.mockClear();
+    pendingQuestionsHookMock.fetchPendingQuestions.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(messagePolls()).toHaveLength(1);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).toHaveBeenCalledTimes(2);
   });
 });
 
