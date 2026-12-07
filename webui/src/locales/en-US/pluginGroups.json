@@ -68,7 +68,9 @@
     "nameHint": "1–32 characters, not counting leading/trailing spaces; no control characters.",
     "firstPlugin": "First editable {{noun}}",
     "choosePlugin": "Select {{noun}}",
-    "destination": "Destination group"
+    "destination": "Destination group",
+    "firstPluginOptional": "First {{noun}} (optional)",
+    "noPlugin": "None yet, start with an empty group"
   },
   "validation": {
     "duplicate": "A group with this name already exists. Choose another name.",
@@ -87,13 +89,16 @@
   },
   "errors": {
     "missing": "This {{noun}} or group is unavailable. Refresh and try again.",
+    "hiddenByFilter": "The current filter hides every {{noun}} in this group; it is not empty. Clear the filter to rename or delete it.",
     "readOnlyMembers": "Groups cannot be changed for these {{nouns}}: {{items}}",
     "write": "Could not save this {{noun}}’s group.",
     "partial": "Saved {{succeeded}}; failed {{failed}}.",
     "failedItem": "{{item}}: {{reason}}",
     "changedAfterCheck": "It changed after it was checked. Refresh and try again.",
     "details": "Technical details",
-    "refresh": "Could not refresh the list. Refresh and try again."
+    "refresh": "Could not refresh the list. Refresh and try again.",
+    "list": "Could not save the group list. Try again later.",
+    "listLoad": "Could not load the group list. Refresh the page and try again."
   },
   "drag": {
     "sourceLabel": "{{name}}. Press Alt+M to move to a group.",

@@ -68,6 +68,9 @@ export function orderGroupNames(names: string[], saved: unknown): string[] {
  */
 export class GroupActionCancelled extends Error {}
 
+/** Nothing (any longer) in the group or item the change was for: there was nothing to save. */
+export class GroupMissingError extends Error {}
+
 /** A batch that did not fully succeed: `message` is for people, `details` keeps the server's own words. */
 export class GroupSaveError extends Error {
   constructor(message: string, readonly details = '') {
@@ -103,7 +106,7 @@ export async function saveGroupItems(
   kind: GroupItemKind = 'plugin',
 ): Promise<void> {
   const nouns = groupNoun(t, kind);
-  if (!items.length) throw new Error(t('pluginGroups:errors.missing', nouns));
+  if (!items.length) throw new GroupMissingError(t('pluginGroups:errors.missing', nouns));
   assertGroupItemsEditable(items, t, kind);
   if (confirmScope) {
     const target = group === null ? t('pluginGroups:ungrouped') : groupLabel(group, t);

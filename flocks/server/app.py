@@ -1460,6 +1460,7 @@ from flocks.server.routes.auth import router as auth_router
 from flocks.server.routes.admin_users import router as admin_users_router
 from flocks.server.routes.notifications import router as notifications_router
 from flocks.server.routes.device import router as device_router
+from flocks.server.routes.plugin_groups import router as plugin_groups_router
 from flocks.server.routes.license import router as license_router
 from flocks.server.routes.enterprise_upgrade import router as enterprise_upgrade_router
 from flocks.server.routes.webui import router as webui_pages_router
@@ -1531,6 +1532,7 @@ app.include_router(admin_users_router, prefix="/api/admin", tags=["Admin"])
 app.include_router(notifications_router, prefix="/api/notifications", tags=["Notifications"])
 # Device integration (named instances, SQL-backed)
 app.include_router(device_router, prefix="/api/devices", tags=["Device"])
+app.include_router(plugin_groups_router, prefix="/api/plugin-groups", tags=["PluginGroups"])
 app.include_router(webui_pages_router, prefix="/api", tags=["WebUI"])
 app.include_router(contracts_router, prefix="/api", tags=["AccessContracts"])
 
