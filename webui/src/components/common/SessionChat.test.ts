@@ -5560,6 +5560,67 @@ describe('SessionChat slash command routing', () => {
   });
 });
 
+describe('SessionChat reasoning effort', () => {
+  it('sends the composer\'s reasoning effort with a prompt, a queued prompt and a command', async () => {
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      reasoningEffort: 'xhigh',
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => { expect(await sendPrompt('plan the audit')).toBe(true); });
+    expect(clientPostMock).toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.objectContaining({
+      parts: [{ type: 'text', text: 'plan the audit' }],
+      variant: 'xhigh',
+    }));
+
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+      });
+    });
+    await act(async () => { expect(await sendPrompt('and then this')).toBe(true); });
+    expect(sessionApiEnqueuePromptMock).toHaveBeenCalledWith('sess-1', expect.objectContaining({
+      parts: [{ type: 'text', text: 'and then this' }],
+      variant: 'xhigh',
+    }));
+  });
+
+  it('sends the reasoning effort with a slash command', async () => {
+    const user = userEvent.setup();
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', reasoningEffort: 'low' }));
+    await user.type(screen.getByPlaceholderText('请输入消息'), '/tools{enter}');
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      expect.objectContaining({ command: 'tools', variant: 'low' }),
+    ));
+  });
+
+  it.each(['insert', 'steer'])('sends the reasoning effort with /%s', async (command) => {
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', reasoningEffort: 'low' }));
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: `/${command} also check B` } });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      { command, arguments: 'also check B', variant: 'low' },
+      { timeout: 0 },
+    ));
+  });
+
+  it('sends no reasoning effort when the composer has none', async () => {
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => { expect(await sendPrompt('hello')).toBe(true); });
+    const payload = clientPostMock.mock.calls.find(([url]) => url === '/api/session/sess-1/prompt_async')?.[1];
+    expect(payload).toBeDefined();
+    expect(payload).not.toHaveProperty('variant');
+  });
+});
+
 describe('truncateToolDisplayText', () => {
   it('returns short text unchanged', () => {
     expect(truncateToolDisplayText('bash')).toBe('bash');
