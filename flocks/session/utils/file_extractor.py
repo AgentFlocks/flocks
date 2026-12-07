@@ -10,12 +10,9 @@ from __future__ import annotations
 import base64
 import io
 import logging
-
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, unquote, urlparse
-
-from flocks.session.utils.attachment_content import TEXT_SAMPLE_BYTES, decode_attachment_text
 
 _log = logging.getLogger(__name__)
 
@@ -23,9 +20,6 @@ _log = logging.getLogger(__name__)
 _TEXT_EXTRACTABLE_MIMES = frozenset(
     {
         "application/json",
-        "application/jsonl",
-        "application/x-ndjson",
-        "application/ndjson",
         "application/ld+json",
         "application/xml",
         "application/yaml",
@@ -67,16 +61,15 @@ def file_download_url_to_path(url: str) -> Optional[str]:
     return path_values[0]
 
 
-def _read_local_path(path: str, max_bytes: int | None = None) -> Optional[bytes]:
+def _read_local_path(path: str) -> Optional[bytes]:
     try:
-        with Path(path).open("rb") as stream:
-            return stream.read() if max_bytes is None else stream.read(max_bytes)
+        return Path(path).read_bytes()
     except Exception as e:
         _log.debug("read_file_part_bytes: file read failed: %s (path=%s)", e, path)
         return None
 
 
-def read_file_part_bytes(url: str, *, max_bytes: int | None = None) -> Optional[bytes]:
+def read_file_part_bytes(url: str) -> Optional[bytes]:
     """Read raw bytes from a data URI, file:// URL, or local download URL.
 
     Returns None when the URL is empty, has an unsupported scheme, or the
@@ -87,24 +80,20 @@ def read_file_part_bytes(url: str, *, max_bytes: int | None = None) -> Optional[
     if url.startswith("data:"):
         try:
             _, encoded = url.split(",", 1)
-            if max_bytes is not None:
-                encoded = encoded[:((max_bytes + 2) // 3) * 4]
-            decoded = base64.b64decode(encoded)
-            return decoded if max_bytes is None else decoded[:max_bytes]
+            return base64.b64decode(encoded)
         except Exception as e:
             _log.debug("read_file_part_bytes: data URI decode failed: %s", e)
             return None
     if url.startswith("file://"):
-        return _read_local_path(file_url_to_path(url), max_bytes)
+        return _read_local_path(file_url_to_path(url))
     path = file_download_url_to_path(url)
     if path:
-        return _read_local_path(path, max_bytes)
+        return _read_local_path(path)
     return None
 
 
 def is_text_extractable_mime(mime: str) -> bool:
     """Return True when the MIME type's content can be decoded as UTF-8 text."""
-    mime = mime.partition(";")[0].strip().lower()
     return mime.startswith("text/") or mime in _TEXT_EXTRACTABLE_MIMES
 
 
@@ -156,39 +145,25 @@ def extract_file_text(
     mime: str,
     filename: str,
     url: str,
-    max_chars: int = _DEFAULT_MAX_CHARS,
 ) -> Optional[str]:
     """Read a file and return its text representation.
 
-    Detects text by content regardless of suffix or MIME, and handles PDF
-    separately. Binary files remain available to tools via the file reference.
-    ``max_chars`` bounds the body preview; labels and full-file links are extra.
+    Supports plain-text MIME types and PDF. Returns None when the file
+    cannot be read or has no extractable text content.
     """
-    max_chars = min(_DEFAULT_MAX_CHARS, max(0, max_chars))
-    if max_chars == 0:
-        return None
-    mime = mime.partition(";")[0].strip().lower()
-    # PDF needs its complete document; plain/unknown attachments only need a
-    # bounded preview. Keep the original file intact for subsequent tool reads.
-    data = read_file_part_bytes(url, max_bytes=None if mime == "application/pdf" else TEXT_SAMPLE_BYTES + 1)
+    data = read_file_part_bytes(url)
     if not data:
         return None
 
     extracted: Optional[str] = None
-    if mime == "application/pdf":
-        extracted = extract_pdf_text_from_bytes(data, max_chars=max_chars)
-        if extracted and url.startswith("file:") and len(url) <= 4096:
-            extracted += f"\n[Read the full attachment with file tools]({url})"
-    else:
-        byte_truncated = len(data) > TEXT_SAMPLE_BYTES
-        decoded = decode_attachment_text(data[:TEXT_SAMPLE_BYTES], final=not byte_truncated)
-        if decoded is not None:
-            truncated, was_truncated = truncate_extracted_text(decoded, max_chars=max_chars)
-            if truncated:
-                suffix = "\n\n[Text content truncated]" if was_truncated or byte_truncated else ""
-                if suffix and url.startswith("file:") and len(url) <= 4096:
-                    suffix += f"\n[Read the full attachment with file tools]({url})"
-                extracted = truncated + suffix
+    if is_text_extractable_mime(mime):
+        decoded = data.decode("utf-8", errors="replace")
+        truncated, was_truncated = truncate_extracted_text(decoded)
+        if truncated:
+            suffix = "\n\n[Text content truncated]" if was_truncated else ""
+            extracted = truncated + suffix
+    elif mime == "application/pdf":
+        extracted = extract_pdf_text_from_bytes(data)
 
     if not extracted:
         return None

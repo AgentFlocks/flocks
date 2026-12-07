@@ -171,6 +171,11 @@ export function useReaStatus({ enabled = true, watch = false }: { enabled?: bool
   };
 }
 
+/** Samples of any file type can be attached once REA is usable. */
+export function reaAcceptsSamples(status: ReaStatus | null | undefined): boolean {
+  return status?.state === 'ready';
+}
+
 export function __resetReaStateForTesting(): void {
   __resetReaCardStateForTesting();
   pollers.forEach((poller) => window.clearInterval(poller.timer));

@@ -349,12 +349,13 @@
       "regenerateFailed": "Failed to regenerate message"
     },
     "upload": {
-      "select": "Upload files",
+      "select": "Upload documents",
       "selectWithImage": "Upload files or images",
       "remove": "Remove file",
       "retry": "Retry upload",
       "dropHint": "Drop to upload files, images or folders",
       "waiting": "Files are still uploading. Please wait before sending.",
+      "invalidType": "Only txt, md, json, yaml, yml, xml, csv, pdf, doc, docx, html, htm, ppt, pptx, xls, xlsx, and zip files are supported",
       "errorGeneric": "Upload failed. Please try again.",
       "imageNotSupported": "The current model does not support image analysis. Please select a vision-capable model in the model settings.",
       "folderLimit": "Upload up to {{count}} files at a time. Please select a smaller folder.",

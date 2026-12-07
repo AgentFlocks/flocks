@@ -1313,17 +1313,14 @@ class SessionRunner:
         mime: str,
         filename: str,
         url: str,
-        text_budget_chars: Optional[int] = None,
-    ) -> int:
+    ) -> None:
         """Append an appropriate content block for *url* into *blocks*.
 
         Images are embedded as base64 for multimodal-capable providers; other
         file types are extracted as text. We *never* spill a raw ``data:`` URL
         into the text fallback — doing so previously caused OpenAI to tokenize
         the entire base64 payload (~250k tokens for a single screenshot,
-        blowing past the model's context window). Return the preview characters
-        consumed from this user message's shared attachment budget. References
-        stay available even when no preview budget remains.
+        blowing past the model's context window).
         """
         is_image = mime.startswith("image/")
         multimodal_ok = self._supports_multimodal_user_content()
@@ -1362,7 +1359,7 @@ class SessionRunner:
                     "mimeType": mime,
                     "data": _b64.b64encode(data).decode("utf-8"),
                 })
-                return 0
+                return
             log.warn("runner.file_part.image_decode_failed", {
                 "provider_id": self.provider_id,
                 "filename": filename,
@@ -1370,18 +1367,11 @@ class SessionRunner:
             # Image bytes could not be read — fall through to placeholder
             # (which is intentionally tiny, never the raw URL).
 
-        preview_budget = 12_000 if text_budget_chars is None else max(0, text_budget_chars)
-        extracted_text = (
-            extract_file_text(mime=mime, filename=filename, url=url, max_chars=preview_budget)
-            if not is_image and preview_budget > 0
-            else None
-        )
+        extracted_text = extract_file_text(mime=mime, filename=filename, url=url) if not is_image else None
         if extracted_text:
             text_fallbacks.append(extracted_text)
             blocks.append({"type": "text", "text": extracted_text})
-            # Charge the wrapper conservatively too, without ever slicing its
-            # filename, truncation notice or full-file reference.
-            return min(len(extracted_text), preview_budget)
+            return
 
         # Final fallback — for images we either lack vision support or could
         # not decode the bytes. Either way, refuse to embed the raw URL when
@@ -1391,7 +1381,7 @@ class SessionRunner:
         MAX_PLACEHOLDER_CHARS = 200
         # A local file URL is the model's only way to reach a binary
         # attachment (a sample to reverse engineer, an archive), so it is
-        # kept whole. Budgeted message conversions also retain the full name.
+        # kept whole; only an overlong display name is shortened.
         MAX_LOCAL_URL_CHARS = 4096
         MAX_FILENAME_CHARS = 120
         if is_image:
@@ -1410,17 +1400,16 @@ class SessionRunner:
             if safe_url.startswith("file:") and len(safe_url) <= MAX_LOCAL_URL_CHARS:
                 # The filename is optional on file parts.
                 name = filename or "file"
-                if text_budget_chars is None and len(name) > MAX_FILENAME_CHARS:
+                if len(name) > MAX_FILENAME_CHARS:
                     name = name[:MAX_FILENAME_CHARS] + "…"
                 text_fallbacks.append(f"[File: {name}]({safe_url})")
-                return 0
+                return
             placeholder = (
                 f"[File: {filename}]({safe_url})" if safe_url else f"[File: {filename}]"
             )
         if len(placeholder) > MAX_PLACEHOLDER_CHARS:
             placeholder = placeholder[:MAX_PLACEHOLDER_CHARS] + "…"
         text_fallbacks.append(placeholder)
-        return 0
 
     @classmethod
     async def loop(cls, session_id: str) -> Optional['MessageInfo']:
@@ -4351,11 +4340,6 @@ class SessionRunner:
                 is_queued_user_turn = msg.id in queued_user_message_ids
                 user_content_parts = []
                 user_content_blocks: list[dict[str, Any]] = []
-                # Share one preview budget across this message's attachments.
-                # Count characters conservatively (CJK can cost a token each),
-                # leaving most of the window for prompts, history and output.
-                # The conversion cache already includes ctx_window_tokens.
-                attachment_text_remaining = min(12_000, max(0, ctx_window_tokens // 8))
                 for part in parts:
                     if hasattr(part, 'type'):
                         if part.type == "text" and hasattr(part, 'text'):
@@ -4388,25 +4372,13 @@ class SessionRunner:
                                         "text": stub,
                                     })
                                 else:
-                                    previous_blocks = len(user_content_blocks)
-                                    previous_texts = len(user_content_parts)
-                                    consumed = self._append_file_content_block(
+                                    self._append_file_content_block(
                                         user_content_blocks,
                                         user_content_parts,
                                         mime=mime,
                                         filename=filename,
                                         url=url,
-                                        text_budget_chars=attachment_text_remaining,
                                     )
-                                    attachment_text_remaining -= consumed
-                                    # File references normally use the plain-text
-                                    # fallback. Mixed image messages send blocks,
-                                    # so carry these references there as well.
-                                    if len(user_content_blocks) == previous_blocks:
-                                        user_content_blocks.extend(
-                                            {"type": "text", "text": text}
-                                            for text in user_content_parts[previous_texts:]
-                                        )
                         elif part.type == "compaction":
                             user_content_parts.append("What did we do so far?")
                             user_content_blocks.append({

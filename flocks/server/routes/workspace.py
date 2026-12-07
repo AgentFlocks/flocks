@@ -72,6 +72,13 @@ log = Log.create(service="workspace.routes")
 # without restarting the process.
 _DEFAULT_MAX_UPLOAD_MB = 100
 _DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
+_ALLOWED_UPLOAD_EXTENSIONS = {
+    ".txt", ".md", ".json", ".yaml", ".yml", ".xml", ".csv",
+    ".pdf", ".doc", ".docx", ".html", ".htm", ".ppt", ".pptx", ".xls", ".xlsx", ".zip",
+}
+_ALLOWED_UPLOAD_LABEL = (
+    "txt, md, json, yaml, yml, xml, csv, pdf, doc, docx, html, htm, ppt, pptx, xls, xlsx, zip"
+)
 _ALLOWED_PREVIEW_MEDIA_TYPES = {
     "application/pdf",
     "image/png",
@@ -114,6 +121,27 @@ def _get_manager() -> WorkspaceManager:
 def _workspace_root(mgr: WorkspaceManager) -> Path:
     """Return the canonical workspace root used for relative path rendering."""
     return mgr.get_workspace_dir().resolve()
+
+
+def _is_allowed_upload_filename(filename: str) -> bool:
+    return Path(filename).suffix.lower() in _ALLOWED_UPLOAD_EXTENSIONS
+
+
+def _reverse_samples_allowed() -> bool:
+    """With the REA plugin installed and verified, chat uploads also take samples.
+
+    Reverse-engineering targets (executables, libraries, packages, firmware,
+    often without an extension) are attached to the conversation like
+    documents; Flocks only stores them in the session's upload directory.
+    """
+
+    try:
+        from flocks.rea import runtime
+
+        return runtime.is_ready()
+    except Exception as exc:
+        log.debug("workspace.chat_upload.rea_check_failed", {"error": str(exc)})
+        return False
 
 
 def _node_from_path(path: Path, root: Path) -> WorkspaceNode:
@@ -237,9 +265,9 @@ def _read_text_preview_sync(path: Path, max_bytes: int) -> tuple[str, bool]:
     return data.decode("utf-8", errors="replace"), truncated
 
 
-def _inline_preview_response(target: Path, *, media_type: str | None = None) -> FileResponse:
+def _inline_preview_response(target: Path) -> FileResponse:
     require_http_private_path_access(target)
-    media_type = media_type or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    media_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
     if media_type not in _ALLOWED_PREVIEW_MEDIA_TYPES:
         raise HTTPException(
             status_code=415,
@@ -418,14 +446,20 @@ async def upload_files(
             continue
 
         if purpose == "chat":
-            from flocks.session.files import create_chat_upload_target, discard_staged_chat_upload, store_upload
-            from flocks.session.utils.attachment_content import classify_chat_attachment
+            from flocks.session.files import create_chat_upload_target, remove_staged_chat_upload, store_upload
             from flocks.utils.id import Identifier
 
             filename = sanitize_filename(unquote(raw_name), fallback="")
             if not filename:
                 results.append({"name": "", "error": "Filename is invalid"})
                 continue
+            if not _is_allowed_upload_filename(filename) and not _reverse_samples_allowed():
+                results.append({
+                    "name": filename,
+                    "error": f"Unsupported file type (allowed: {_ALLOWED_UPLOAD_LABEL})",
+                })
+                continue
+
             upload_id = Identifier.ascending("part")
             target = None
             completed = False
@@ -447,9 +481,6 @@ async def upload_files(
                 if total > max_bytes:
                     results.append({"name": filename, "error": f"File too large (max {max_mb} MB)"})
                     continue
-                # Classification can fail while reading the staged file. Keep
-                # that failure local to this item, before creating a mirror.
-                mime_type, is_text = classify_chat_attachment(target)
                 # Kept through the file store as well, like every upload.
                 await store_upload(target)
                 completed = True
@@ -460,16 +491,10 @@ async def upload_files(
                 # Also runs for CancelledError. A failed create must never
                 # remove an existing upload with the same ID.
                 if target is not None and not completed:
-                    try:
-                        await asyncio.shield(discard_staged_chat_upload(current_user.id, upload_id))
-                    except Exception as exc:
-                        # A cleanup outage must not discard successful items
-                        # or replace the original upload/cancellation error.
-                        log.warn("workspace.chat_file.cleanup_failed", {
-                            "upload_id": upload_id,
-                            "error_type": type(exc).__name__,
-                        })
+                    remove_staged_chat_upload(current_user.id, upload_id)
 
+            is_text = WorkspaceManager.is_text_file(target)
+            mime_type = upload.content_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
             log.info("workspace.chat_file.staged", {
                 "upload_id": upload_id,
                 "name": filename,
