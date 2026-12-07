@@ -238,6 +238,7 @@ vi.mock('@/components/common/SessionChat', () => ({
     model,
     executionMode,
     reasoningEffort,
+    resolveReasoningEffort,
     onExecutionModeAccepted,
     supportsVision,
     contextWindowTokens,
@@ -277,6 +278,7 @@ vi.mock('@/components/common/SessionChat', () => ({
     model?: { providerID: string; modelID: string } | null;
     executionMode?: 'build' | 'plan' | 'goal';
     reasoningEffort?: string | null;
+    resolveReasoningEffort?: () => Promise<string | null>;
     onExecutionModeAccepted?: (mode: 'build' | 'plan' | 'goal') => void;
     supportsVision?: boolean;
     contextWindowTokens?: number | null;
@@ -311,6 +313,8 @@ vi.mock('@/components/common/SessionChat', () => ({
       setInput(composerPrefill.text);
       onComposerPrefillApplied?.(composerPrefill.id);
     }, [composerPrefill, onComposerPrefillApplied]);
+    // What resolveReasoningEffort gave when a send asked for it ('none' for no level).
+    const [resolvedReasoningEffort, setResolvedReasoningEffort] = React.useState('');
     const delivered = React.useRef(false);
     React.useEffect(() => {
       if (!initialActionProbe.enabled || !initialMessage || delivered.current) return;
@@ -326,6 +330,7 @@ vi.mock('@/components/common/SessionChat', () => ({
         data-model={model ? `${model.providerID}/${model.modelID}` : ''}
         data-execution-mode={executionMode ?? ''}
         data-reasoning-effort={reasoningEffort ?? ''}
+        data-resolved-reasoning-effort={resolvedReasoningEffort}
         data-supports-vision={String(Boolean(supportsVision))}
         data-context-window={contextWindowTokens ?? ''}
         data-collapse-intermediate={String(Boolean(display?.collapseIntermediateSteps))}
@@ -345,6 +350,14 @@ vi.mock('@/components/common/SessionChat', () => ({
         <button type="button" onClick={() => onSSEEvent?.({ type: 'session.context.updated', properties: { sessionID: sessionId } })}>mock-context-updated</button>
         <button type="button" onClick={() => onSSEEvent?.({ type: 'session.context.updated', properties: { sessionID: 'unrelated-session' } })}>mock-other-context-updated</button>
         <button type="button" onClick={() => onSseStatusChange?.('connected')}>mock-connected</button>
+        <button
+          type="button"
+          onClick={() => {
+            void resolveReasoningEffort?.().then((level) => setResolvedReasoningEffort(level ?? 'none'));
+          }}
+        >
+          mock-resolve-reasoning-effort
+        </button>
         <button type="button" onClick={() => onSseStatusChange?.('disconnected')}>mock-disconnected</button>
         <button type="button" onClick={() => onComposerAddMenuOpenChange?.(true)}>
           mock-open-add-menu
@@ -3148,6 +3161,124 @@ describe('SessionPage session actions menu', () => {
           expect.not.objectContaining({ variant: expect.anything() }),
         );
       });
+    });
+
+    it('waits for the model\'s levels before a new chat sent right after loading carries the draft\'s level', async () => {
+      const levels = deferred<{ data: { reasoning_effort_options: typeof gptEffort | null } }>();
+      modelSettingsAPI.get.mockImplementation((providerId: string) => providerId === 'openai'
+        ? levels.promise
+        : Promise.resolve({ data: { reasoning_effort_options: null } }));
+      localStorage.setItem('flocks:session-reasoning-effort:draft', 'high');
+      const user = userEvent.setup();
+      useSessions.mockReturnValue({
+        sessions: [],
+        loading: false,
+        error: null,
+        refetch: refetchSessions,
+        updateSessionTitle,
+        removeSession,
+        removeSessions,
+        addSession,
+      });
+      renderSessionPage();
+
+      await waitFor(() => expect(modelSettingsAPI.get).toHaveBeenCalledWith('openai', 'gpt-4o', { reasoning: true }));
+      await user.click(screen.getByRole('button', { name: 'mock-create-and-send' }));
+      await waitFor(() => expect(client.post).toHaveBeenCalledWith('/api/session', expect.anything()));
+      expect(client.post).not.toHaveBeenCalledWith('/api/session/session-2/prompt_async', expect.anything());
+
+      await act(async () => { levels.resolve({ data: { reasoning_effort_options: gptEffort } }); await levels.promise; });
+      await waitFor(() => expect(client.post).toHaveBeenCalledWith(
+        '/api/session/session-2/prompt_async',
+        expect.objectContaining({ variant: 'high' }),
+      ));
+    });
+
+    it('reads the levels of the model a new chat was sent with, even if the model changes while the chat is created', async () => {
+      const created = deferred<{ data: typeof secondSession }>();
+      client.post.mockImplementation((url: string) => url === '/api/session'
+        ? created.promise
+        : Promise.resolve({ data: {} }));
+      localStorage.setItem('flocks:session-reasoning-effort:draft', 'high');
+      const user = userEvent.setup();
+      useSessions.mockReturnValue({
+        sessions: [],
+        loading: false,
+        error: null,
+        refetch: refetchSessions,
+        updateSessionTitle,
+        removeSession,
+        removeSessions,
+        addSession,
+      });
+      renderSessionPage();
+
+      await screen.findByRole('button', { name: 'reasoningPicker.chipTitle' });
+      await user.click(screen.getByRole('button', { name: 'mock-create-and-send' }));
+      // MiniMax M3 takes no level; the chat was sent with GPT-4o, which offers 高.
+      await user.click(screen.getByRole('button', { name: /GPT-4o/i }));
+      await user.click(screen.getByRole('button', { name: /MiniMax M3/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: /reasoningPicker/ })).not.toBeInTheDocument();
+      });
+      await act(async () => { created.resolve({ data: secondSession }); await created.promise; });
+
+      await waitFor(() => expect(client.post).toHaveBeenCalledWith(
+        '/api/session/session-2/prompt_async',
+        expect.objectContaining({ variant: 'high' }),
+      ));
+      await waitFor(() => {
+        expect(localStorage.getItem('flocks:session-reasoning-effort:session-2')).toBe('high');
+      });
+    });
+
+    it('waits for the model\'s levels before a prompt in a just-opened session carries its level', async () => {
+      const levels = deferred<{ data: { reasoning_effort_options: typeof gptEffort | null } }>();
+      modelSettingsAPI.get.mockImplementation((providerId: string) => providerId === 'openai'
+        ? levels.promise
+        : Promise.resolve({ data: { reasoning_effort_options: null } }));
+      localStorage.setItem('flocks:session-reasoning-effort:session-1', 'high');
+      const user = userEvent.setup();
+      renderSessionPage('/sessions?session=session-1');
+
+      await waitFor(() => expect(modelSettingsAPI.get).toHaveBeenCalledWith('openai', 'gpt-4o', { reasoning: true }));
+      // Nothing is sent yet while the levels load (the old behaviour sent no level here).
+      expect(screen.getByTestId('session-chat')).toHaveAttribute('data-reasoning-effort', '');
+      await user.click(screen.getByRole('button', { name: 'mock-resolve-reasoning-effort' }));
+      expect(screen.getByTestId('session-chat')).toHaveAttribute('data-resolved-reasoning-effort', '');
+
+      await act(async () => { levels.resolve({ data: { reasoning_effort_options: gptEffort } }); await levels.promise; });
+      await waitFor(() => {
+        expect(screen.getByTestId('session-chat')).toHaveAttribute('data-resolved-reasoning-effort', 'high');
+      });
+      expect(screen.getByRole('button', { name: 'reasoningPicker.chipTitle' })).toBeInTheDocument();
+    });
+
+    it('says so and follows the model when the levels cannot be read, and reads them again on click', async () => {
+      modelSettingsAPI.get.mockImplementation(async (providerId: string) => {
+        if (providerId === 'openai') throw new Error('offline');
+        return { data: { reasoning_effort_options: null } };
+      });
+      localStorage.setItem('flocks:session-reasoning-effort:session-1', 'high');
+      const user = userEvent.setup();
+      renderSessionPage('/sessions?session=session-1');
+
+      const failed = await screen.findByRole('button', { name: 'reasoningPicker.failedTitle' });
+      await user.click(screen.getByRole('button', { name: 'mock-resolve-reasoning-effort' }));
+      await waitFor(() => {
+        expect(screen.getByTestId('session-chat')).toHaveAttribute('data-resolved-reasoning-effort', 'none');
+      });
+      expect(toast.warning).toHaveBeenCalledWith('reasoningPicker.failedSend');
+      expect(localStorage.getItem('flocks:session-reasoning-effort:session-1')).toBe('high');
+
+      const calls = modelSettingsAPI.get.mock.calls.length;
+      modelSettingsAPI.get.mockImplementation(async (providerId: string) => ({
+        data: { reasoning_effort_options: providerId === 'openai' ? gptEffort : null },
+      }));
+      await user.click(failed);
+      expect(await screen.findByRole('button', { name: 'reasoningPicker.chipTitle' })).toBeInTheDocument();
+      expect(modelSettingsAPI.get.mock.calls.length).toBeGreaterThan(calls);
+      expect(screen.getByTestId('session-chat')).toHaveAttribute('data-reasoning-effort', 'high');
     });
   });
 

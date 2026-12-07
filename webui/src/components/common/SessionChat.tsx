@@ -310,6 +310,12 @@ export interface SessionChatProps {
   executionMode?: SessionExecutionMode;
   /** Reasoning effort sent with prompts, queued prompts and commands (as `variant`); none keeps the model's setting. */
   reasoningEffort?: string | null;
+  /**
+   * Gives the reasoning effort a send carries, when it may still be loading
+   * (the model's levels are read asynchronously); used instead of
+   * `reasoningEffort`, and awaited before each prompt, queued prompt and command.
+   */
+  resolveReasoningEffort?: () => Promise<string | null>;
   /** Called after a prompt using the current execution mode is accepted. */
   onExecutionModeAccepted?: (mode: SessionExecutionMode) => void;
   /** Persist Auto failover before sending through an existing session. */
@@ -2004,6 +2010,7 @@ export default function SessionChat({
   model,
   executionMode = 'build',
   reasoningEffort = null,
+  resolveReasoningEffort,
   onExecutionModeAccepted,
   modelAuto = false,
   display,
@@ -2078,6 +2085,10 @@ export default function SessionChat({
     });
     autoModelSessionRef.current = sessionId;
   }, [modelAuto, sessionId]);
+  // The `variant` a request sent now carries (waits for a level still loading).
+  const reasoningEffortToSend = async (): Promise<string | null> => (
+    resolveReasoningEffort ? resolveReasoningEffort() : reasoningEffort
+  );
   // Restore any persisted draft on first mount so navigating away (e.g.
   // sidebar → Agents → back to Sessions) doesn't wipe the user's half-typed
   // message. Subsequent session changes are re-hydrated by the effect below.
@@ -3956,6 +3967,8 @@ export default function SessionChat({
    */
   const sendCommand = async (command: string, args: string) => {
     if (!sessionId) return;
+    // The level for the model and choice as they are now, when the user sends.
+    const variantForSend = reasoningEffortToSend();
     sessionStatusRevisionRef.current += 1;
 
     abortingRef.current = false;
@@ -3963,7 +3976,6 @@ export default function SessionChat({
     suppressStreamingUntilIdleRef.current = false;
     isAtBottomRef.current = true;
     setSending(true);
-    setIsStreaming(true);
 
     const displayText = args ? `/${command} ${args}` : `/${command}`;
     const messageId = createMessageId();
@@ -3977,12 +3989,16 @@ export default function SessionChat({
 
     try {
       await ensureAutoModelSession();
+      const variant = await variantForSend;
+      // Stop is offered only once the command really goes out: a stop while
+      // the level loads would have nothing to stop and the command would still be sent.
+      setIsStreaming(true);
       await client.post(`/api/session/${sessionId}/command`, {
         command,
         arguments: args,
         agent: agentName,
         messageID: messageId,
-        ...(reasoningEffort ? { variant: reasoningEffort } : {}),
+        ...(variant ? { variant } : {}),
       });
       if (command === 'goal' && args.trim()) {
         goalHydrationVersionRef.current += 1;
@@ -4013,9 +4029,14 @@ export default function SessionChat({
     options?: PromptDisplayOptions,
     uploadSubmission?: UploadSubmission,
     promptExecutionMode = executionMode,
+    resolvedReasoningEffort?: string | null,
   ) => {
     if (!sessionId) return;
     const effectiveAgent = agentOverride || agentName;
+    // The level for the model and choice as they are now, when the user sends. A
+    // prompt handed over by enqueueText brings its level and has done both waits.
+    const handedOver = resolvedReasoningEffort !== undefined;
+    const variantForSend = handedOver ? null : reasoningEffortToSend();
     sessionStatusRevisionRef.current += 1;
     // Clear abort state immediately so SSE events for the new stream are not suppressed
     abortingRef.current = false;
@@ -4024,7 +4045,6 @@ export default function SessionChat({
     // Force scroll to bottom when user sends a new message
     isAtBottomRef.current = true;
     setSending(true);
-    setIsStreaming(true);
     setPendingAgentName(effectiveAgent || 'rex');
 
     const messageId = createMessageId();
@@ -4061,7 +4081,8 @@ export default function SessionChat({
     addMessage(optimisticMessage);
 
     try {
-      await ensureAutoModelSession();
+      // Sent at once when handed over, so it stays ahead of prompts the user sent after it.
+      if (!handedOver) await ensureAutoModelSession();
       const payload: Record<string, unknown> = {
         parts: buildPromptParts(text, fileParts),
         messageID: messageId,
@@ -4070,7 +4091,10 @@ export default function SessionChat({
       if (model) payload.model = model;
       if (options?.displayText) payload.displayText = options.displayText;
       payload.executionMode = promptExecutionMode;
-      if (reasoningEffort) payload.variant = reasoningEffort;
+      const variant = variantForSend ? await variantForSend : resolvedReasoningEffort;
+      if (variant) payload.variant = variant;
+      // Stop is offered only once the prompt really goes out (see sendCommand).
+      setIsStreaming(true);
 
       uploadSubmission?.start();
       await client.post(`/api/session/${sessionId}/prompt_async`, payload);
@@ -4119,8 +4143,20 @@ export default function SessionChat({
   ) => {
     if (!sessionId) return;
     const effectiveAgent = agentOverride || agentName;
+    const wasBusy = sessionBusyRef.current;
+    // The level for the model and choice as they are now, when the user sends.
+    const variantForSend = reasoningEffortToSend();
+    let sentDirectly = false;
     try {
       await ensureAutoModelSession();
+      const variant = await variantForSend;
+      if (wasBusy && !sessionBusyRef.current) {
+        // The turn ended (and its queue drained) while the level loaded: a prompt
+        // queued now would wait for a turn that is not coming, so send it.
+        sentDirectly = true;
+        await sendText(text, fileParts, agentOverride, options, uploadSubmission, promptExecutionMode, variant);
+        return;
+      }
       uploadSubmission?.start();
       await sessionApi.enqueuePrompt(sessionId, {
         parts: buildPromptParts(text, fileParts),
@@ -4128,7 +4164,7 @@ export default function SessionChat({
         ...(model ? { model } : {}),
         ...(options?.displayText ? { displayText: options.displayText } : {}),
         executionMode: promptExecutionMode,
-        ...(reasoningEffort ? { variant: reasoningEffort } : {}),
+        ...(variant ? { variant } : {}),
       });
       // Acceptance transfers ownership before the queue refresh or a parent
       // callback can switch/unmount this composer.
@@ -4137,6 +4173,8 @@ export default function SessionChat({
       setQueueExpanded(true);
       onExecutionModeAccepted?.(promptExecutionMode);
     } catch (err: any) {
+      // sendText has already told the user why the direct send failed.
+      if (sentDirectly) throw err;
       const statusCode = err?.response?.status;
       const message = statusCode === 409
         ? t('chat.queue.full')
@@ -4321,9 +4359,11 @@ export default function SessionChat({
       setSending(true);
       const targetSessionId = sessionId;
       try {
+        // /fork only copies the history: it takes no level, so it does not wait for one.
+        const variant = parsed.command === 'fork' ? null : await reasoningEffortToSend();
         const result = await client.post(`/api/session/${targetSessionId}/command`, {
           command: parsed.command, arguments: parsed.args,
-          ...(reasoningEffort ? { variant: reasoningEffort } : {}),
+          ...(variant ? { variant } : {}),
         }, { timeout: 0 });
         if (activeControlSession.current !== targetSessionId) return;
         if (result.data.action === 'fork') {

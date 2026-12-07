@@ -796,10 +796,28 @@ export default function SessionPage() {
   const effectiveSupportsVision = effectiveModelOption?.supportsVision ?? supportsVision;
   const {
     options: reasoningEffortOptions,
+    status: reasoningEffortStatus,
     refresh: refreshReasoningEffortOptions,
+    settle: settleReasoningEffortOptions,
   } = useModelReasoningEffort(effectiveModelOption);
   // Sent with each prompt only when the current model offers the level and its requests would use it.
   const promptReasoningEffort = sendableReasoningEffort(reasoningEffortChoice, reasoningEffortOptions);
+  const reasoningEffortChoiceRef = useRef(reasoningEffortChoice);
+  reasoningEffortChoiceRef.current = reasoningEffortChoice;
+  // The level a prompt sent now carries (by default for the model and choice the
+  // page shows; a send started earlier passes its own). Just after a refresh or a
+  // model switch the model's levels may still be loading: wait for them rather
+  // than drop the session's level. If they cannot be read the prompt follows the
+  // model's setting, and the user is told so.
+  const resolvePromptReasoningEffort = useCallback(async (
+    sending?: { model: { providerID: string; modelID: string } | null; choice: ReasoningEffortChoice },
+  ): Promise<string | null> => {
+    const choice = sending ? sending.choice : reasoningEffortChoiceRef.current;
+    if (!choice) return null;
+    const read = await settleReasoningEffortOptions(sending?.model);
+    if (read?.status === 'failed') toast.warning(t('reasoningPicker.failedSend'));
+    return sendableReasoningEffort(choice, read?.options);
+  }, [settleReasoningEffortOptions, t, toast]);
   const autoStatusLabel = !autoSelectionAllowed
     ? t('modelPicker.autoUserSessionsOnly')
     : primaryModelOption
@@ -1584,6 +1602,12 @@ export default function SessionPage() {
     executionModeOverride?: SessionExecutionMode,
   ) => {
     const navigationKey = navigationRef.current.key;
+    // Read for the model and choice this chat is sent with, even if the page
+    // shows another model by the time the session exists.
+    const reasoningEffortForChat = resolvePromptReasoningEffort({
+      model: !selectedModelAuto && modelOverride ? modelOverride : effectiveModelOption,
+      choice: reasoningEffortChoice,
+    });
     try {
       const effectiveExecutionMode = executionModeOverride || selectedExecutionMode;
       const createdSession = await createInitializedSession();
@@ -1618,7 +1642,8 @@ export default function SessionPage() {
       if (!selectedModelAuto && modelOverride) payload.model = modelOverride;
       if (options?.displayText) payload.displayText = options.displayText;
       payload.executionMode = effectiveExecutionMode;
-      if (promptReasoningEffort) payload.variant = promptReasoningEffort;
+      const reasoningEffort = await reasoningEffortForChat;
+      if (reasoningEffort) payload.variant = reasoningEffort;
 
       await client.post(`/api/session/${newSessionId}/prompt_async`, payload);
       // The session keeps the draft's level even if the user has moved on.
@@ -1676,8 +1701,9 @@ export default function SessionPage() {
     searchQuery,
     selectedAgent,
     selectedExecutionMode,
-    promptReasoningEffort,
+    resolvePromptReasoningEffort,
     reasoningEffortChoice,
+    effectiveModelOption,
     selectedModelAuto,
     selectedProjectIDForCreate,
     toast,
@@ -1967,6 +1993,7 @@ export default function SessionPage() {
           agentName={selectedAgent}
           executionMode={selectedExecutionMode}
           reasoningEffort={promptReasoningEffort}
+          resolveReasoningEffort={resolvePromptReasoningEffort}
           onExecutionModeAccepted={handleExecutionModeAccepted}
           mentionAgents={chatAgents}
           className="min-w-0 flex-1 min-h-0"
@@ -2498,6 +2525,7 @@ export default function SessionPage() {
               </div>
               <ReasoningEffortPicker
                 options={reasoningEffortOptions}
+                status={reasoningEffortStatus}
                 choice={reasoningEffortChoice}
                 onChoose={handleChooseReasoningEffort}
                 onOpen={refreshReasoningEffortOptions}
