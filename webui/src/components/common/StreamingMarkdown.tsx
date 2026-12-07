@@ -353,6 +353,13 @@ const MATH_OPEN = /^ {0,3}(\${2,})[^$]*$/;
 const HTML_START = /^ {0,3}<[A-Za-z/!?]/;
 /** An HTML tag or comment opened anywhere in a line (autolinks do not match). */
 const HTML_OPEN = /<!--|<([A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|$)/g;
+/**
+ * A link reference or footnote definition (`[ref]: url`, `[^1]: note`), also
+ * inside a quote or a list: it serves blocks before it as well as after. Its
+ * label may wrap onto following lines, but not past a blank one, and holds
+ * at most 999 characters, as in CommonMark.
+ */
+const DEFINITION = /^[\t ]*(?:(?:>|[-+*]|\d{1,9}[.)])[\t ]*)*\[(?:[^\]\\\n]|\\.|\n(?![\t ]*(?:>[\t ]*)*\r?(?:\n|$))){1,999}\]:/m;
 /** Elements that cannot wrap what follows. */
 const VOID_ELEMENTS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr',
@@ -432,10 +439,13 @@ function opensHtml(line: string): boolean {
  * line, at a line that is not indented (so not a continuation). Conservative
  * on purpose, because each piece is parsed on its own while streaming:
  * never inside fenced code or a math block, never between items of one list,
- * and nothing after raw HTML (it can wrap what follows). The finished message
- * is rendered whole again, so a coarser split only costs speed.
+ * nothing after raw HTML (it can wrap what follows), and not at all once a
+ * link or footnote definition appears (a block parsed without it showed
+ * `[文档][ref]` as text). The finished message is rendered whole again, so a
+ * coarser split only costs speed.
  */
 export function splitSettledMarkdown(value: string): SettledMarkdown {
+  if (DEFINITION.test(value)) return { settled: [], tail: value };
   const settled: { start: number; text: string }[] = [];
   let blockStart = 0;
   let blockHasContent = false;
