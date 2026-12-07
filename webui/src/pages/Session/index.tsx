@@ -47,7 +47,7 @@ import { sessionApi, type SessionContextFile, type SessionContextSnapshot } from
 import ExtensionSlot from '@/components/extensions/ExtensionSlot';
 import type { SessionStartHook } from '@/extensions/registry';
 import { hubAPI, type HubInstallProgressEvent } from '@/api/hub';
-import { currentReaIdentity, reaAcceptsSamples, useReaStatus } from '@/features/rea/useRea';
+import { currentReaIdentity, useReaStatus } from '@/features/rea/useRea';
 import { ReaShortcut } from '@/features/rea/ReaCards';
 import {
   consumeReaEntryNavigation,
@@ -1961,8 +1961,6 @@ export default function SessionPage() {
             setPendingInitialDisplayText(null);
           }}
           supportsVision={effectiveSupportsVision}
-          // Reverse-engineering samples can be attached once REA is usable.
-          allowAnyUpload={reaAcceptsSamples(reaStatus)}
           composerPrefill={reaComposerPrefill?.sessionId === (activeChatSessionId ?? null) ? reaComposerPrefill : null}
           onComposerPrefillApplied={handleReaComposerPrefillApplied}
           cacheUsageContainer={cacheUsageContainer?.dataset.sessionId === activeChatSessionId ? cacheUsageContainer : null}

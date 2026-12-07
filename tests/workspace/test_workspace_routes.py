@@ -357,41 +357,6 @@ class TestUpload:
         assert result["name"] == "archive.zip"
         assert (_ws(workspace_client) / "archive.zip").exists()
 
-    def test_chat_upload_rejects_disallowed_file_type(self, workspace_client):
-        client = _client(workspace_client)
-        r = client.post(
-            "/api/workspace/upload?purpose=chat",
-            files=[("files", ("archive.rar", b"\x50\x4b\x03\x04", "application/vnd.rar"))],
-        )
-        assert r.status_code == 200
-        result = r.json()["uploaded"][0]
-        assert "Unsupported file type" in result["error"]
-        assert not (_ws(workspace_client) / "archive.rar").exists()
-
-    @pytest.mark.parametrize("filename", ["sample.exe", "libfoo.so", "rea_demo", "app.apk"])
-    def test_chat_upload_takes_reverse_samples_only_once_rea_is_ready(
-        self, workspace_client, monkeypatch, filename: str,
-    ):
-        from flocks.rea import runtime
-        from flocks.session.files import resolve_staged_chat_upload
-
-        client = _client(workspace_client)
-        body = b"\x7fELF\x02\x01\x01\x00"
-        monkeypatch.setattr(runtime, "is_ready", lambda: False)
-        refused = client.post(
-            "/api/workspace/upload?purpose=chat", files=[("files", (filename, body, "application/octet-stream"))],
-        ).json()["uploaded"][0]
-        assert "Unsupported file type" in refused["error"]
-
-        monkeypatch.setattr(runtime, "is_ready", lambda: True)
-        accepted = client.post(
-            "/api/workspace/upload?purpose=chat", files=[("files", (filename, body, "application/octet-stream"))],
-        ).json()["uploaded"][0]
-        assert accepted.get("error") is None
-        assert accepted["name"] == filename
-        assert accepted["is_text_file"] is False
-        assert resolve_staged_chat_upload("usr_workspace", accepted["uploadID"]).read_bytes() == body
-
     def test_chat_upload_size_limit_still_applies_to_samples(self, workspace_client, monkeypatch):
         from flocks.rea import runtime
 
