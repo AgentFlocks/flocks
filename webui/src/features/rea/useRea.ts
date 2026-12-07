@@ -1,8 +1,9 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { reaApi, type ReaState, type ReaStatus } from '@/api/rea';
 import { useOptionalAuth } from '@/contexts/authState';
 import { __resetReaCardStateForTesting, setReaCardIdentity } from './cardState';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
+import { usePageVisible } from '@/hooks/usePageVisible';
 import {
   createSharedResource,
   useRefreshOnResume,
@@ -121,7 +122,10 @@ export function useReaStatus({ enabled = true, watch = false }: { enabled?: bool
   const snapshot = useSharedResource(resource, { enabled });
   const state = snapshot.data?.state;
   const busy = Boolean(state && REA_BUSY_STATES.has(state));
-  const watching = Boolean(enabled && watch && snapshot.data && !busy);
+  // Off screen (another pane, a background tab) the status is not polled;
+  // coming back re-reads it at once (see below).
+  const visible = usePageVisible();
+  const watching = Boolean(enabled && watch && snapshot.data && !busy && visible);
 
   useSSE({
     url: '/api/event',
@@ -131,11 +135,11 @@ export function useReaStatus({ enabled = true, watch = false }: { enabled?: bool
   });
 
   useEffect(() => {
-    if (!enabled || !busy) return undefined;
+    if (!enabled || !busy || !visible) return undefined;
     return retainPoller(`status:${identity}`, STATUS_POLL_MS, () => {
       void resource.fetch({ force: true, silent: true });
     });
-  }, [busy, enabled, identity, resource]);
+  }, [busy, enabled, identity, resource, visible]);
 
   useEffect(() => {
     if (!watching) return undefined;
@@ -144,8 +148,17 @@ export function useReaStatus({ enabled = true, watch = false }: { enabled?: bool
     });
   }, [identity, resource, watching]);
 
+  // Whether the pane or the tab came back, one re-read right away; window
+  // focus re-reads only what is on screen.
   const refreshOnResume = useCallback(() => refetch(resource), [resource]);
-  useRefreshOnResume(refreshOnResume, { enabled: Boolean(enabled && watch) });
+  const resumeEnabled = Boolean(enabled && watch);
+  const wasVisibleRef = useRef(visible);
+  useEffect(() => {
+    const cameBack = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (cameBack && resumeEnabled) void refreshOnResume();
+  }, [refreshOnResume, resumeEnabled, visible]);
+  useRefreshOnResume(refreshOnResume, { enabled: resumeEnabled && visible });
 
   const refresh = useCallback(() => refetch(resource, true), [resource]);
 

@@ -19,6 +19,7 @@ import EntitySheet from '@/components/common/EntitySheet';
 import { useAuth } from '@/contexts/AuthContext';
 import { useProviders, type EnrichedProvider } from '@/hooks/useProviders';
 import { useSSE } from '@/hooks/useSSE';
+import { useVisibleInterval } from '@/hooks/usePageVisible';
 import { MODEL_CHANGED_EVENT } from '@/hooks/useDefaultModelVision';
 import {
   providerAPI, modelV2API, usageAPI,
@@ -51,6 +52,9 @@ import type {
 } from '@/types';
 
 // ==================== Provider Auth Helpers ====================
+
+/** How often the token usage is read again while older history is still counted. */
+const USAGE_BACKFILL_POLL_MS = 5000;
 
 /**
  * Providers whose API Key field can be left empty.
@@ -246,6 +250,10 @@ export default function ModelPage() {
     return () => { usageLoadSeqRef.current += 1; };
   }, [loadUsage]);
 
+  // Right after an upgrade the totals come back while older history is still
+  // being counted: read them again until that is done.
+  useVisibleInterval(() => void loadUsage(), usageStats?.backfill_running ? USAGE_BACKFILL_POLL_MS : null);
+
   // Fetch dashboard data on mount and validate default model
   useEffect(() => {
     void loadFallbackModels();
@@ -348,25 +356,27 @@ export default function ModelPage() {
       const models = modelsRes.data.models || [];
       setProviderModels(models);
 
-      const enabledMap: Record<string, boolean> = {};
-      const [credentialsResult] = await Promise.allSettled([
+      const [credentialsResult, settingsResult] = await Promise.allSettled([
         // Credentials are only used by the admin configure dialog; members would just get a 403.
         isAdminRef.current
           ? providerAPI.getCredentials(provider.id).then(res => res.data)
           : Promise.resolve(null),
-        Promise.allSettled(
-          models.map(async (m) => {
-            try {
-              const res = await modelSettingsAPI.get(provider.id, m.id);
-              enabledMap[`${provider.id}/${m.id}`] = res.data.enabled !== false;
-            } catch {
-              enabledMap[`${provider.id}/${m.id}`] = true;
-            }
-          })
-        ),
+        // One request for the whole provider: asking per model sent hundreds for big providers.
+        modelSettingsAPI.list(provider.id).then(res => res.data.settings ?? []),
       ]);
 
       if (providerLoadSeqRef.current !== requestSeq) return;
+
+      // Models without saved settings, and every model when the settings cannot be read, stay enabled.
+      const disabledIds = new Set(
+        settingsResult.status === 'fulfilled'
+          ? settingsResult.value.filter(setting => setting.enabled === false).map(setting => setting.model_id)
+          : [],
+      );
+      const enabledMap: Record<string, boolean> = {};
+      models.forEach((m) => {
+        enabledMap[`${provider.id}/${m.id}`] = !disabledIds.has(m.id);
+      });
 
       setCredentials(credentialsResult.status === 'fulfilled' ? credentialsResult.value : null);
       setModelEnabledMap(prev => ({ ...prev, ...enabledMap }));

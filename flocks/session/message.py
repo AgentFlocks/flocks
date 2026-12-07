@@ -3382,13 +3382,14 @@ class UploadSweep:
     async def _named_on(db: Any, candidates: Dict[str, str]) -> set:
         tokens = {relative: _tokens(relative) for relative in candidates}
         fragments = sorted({f"/{session_id}/" for session_id in candidates.values()})
+        parts_where, parts_params = Storage._prefix_range(f"{Message._PARTS_PREFIX}:")
         named: set = set()
         for start in range(0, len(fragments), _FRAGMENTS_PER_QUERY):
             chunk = fragments[start:start + _FRAGMENTS_PER_QUERY]
             mentions = " OR ".join("instr(value, ?) > 0" for _ in chunk)
             async with db.execute(
-                f"SELECT value FROM storage WHERE {Storage._like_prefix_clause()} AND ({mentions})",
-                (Storage._like_prefix_pattern(f"{Message._PARTS_PREFIX}:"), *chunk),
+                f"SELECT value FROM storage WHERE {parts_where} AND ({mentions})",
+                (*parts_params, *chunk),
             ) as cursor:
                 async for (body,) in cursor:
                     for relative, forms in tokens.items():

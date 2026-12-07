@@ -567,10 +567,52 @@ class SessionPrompt:
         """
         del policy, apply_safety_margin  # legacy parameters, kept for ABI
 
+        prefetched = await cls._prefetch_uncached_parts(session_id, messages)
         total = 0
         for msg in messages:
-            total += await cls._tokens_for_message(session_id, msg)
+            total += await cls._tokens_for_message(session_id, msg, prefetched)
         return total
+
+    @staticmethod
+    def _message_id_and_finish(msg: Any) -> tuple[Any, Any]:
+        if isinstance(msg, dict):
+            return msg.get('id'), msg.get('finish')
+        return getattr(msg, 'id', None), getattr(msg, 'finish', None)
+
+    @classmethod
+    async def _prefetch_uncached_parts(
+        cls,
+        session_id: str,
+        messages: list,
+    ) -> Optional[Dict[str, list]]:
+        """Parts of every message the token cache cannot answer, read at once.
+
+        ``Message.parts`` validates the session cache on every call; on the
+        PostgreSQL runtime that is a database round trip, so asking per
+        message cost one round trip per history entry on every agent step.
+        Returns ``None`` when the batch read fails, so each message falls back
+        to its own read (and its own error handling).
+        """
+        from flocks.session.message import Message
+
+        message_ids: list[str] = []
+        for msg in messages:
+            msg_id, finish = cls._message_id_and_finish(msg)
+            cacheable = bool(msg_id) and finish is not None and finish != "streaming"
+            if cacheable and msg_id in cls._message_token_cache:
+                continue
+            message_ids.append(msg_id or "")
+        if not message_ids:
+            return {}
+        try:
+            return await Message.parts_many(session_id, message_ids)
+        except Exception as exc:
+            log.debug("prompt.token_estimate.parts_many_failed", {
+                "session_id": session_id,
+                "count": len(message_ids),
+                "error": str(exc),
+            })
+            return None
 
     @classmethod
     async def estimate_tool_result_tokens(
@@ -617,7 +659,12 @@ class SessionPrompt:
         return total
 
     @classmethod
-    async def _tokens_for_message(cls, session_id: str, msg: Any) -> int:
+    async def _tokens_for_message(
+        cls,
+        session_id: str,
+        msg: Any,
+        prefetched: Optional[Dict[str, list]] = None,
+    ) -> int:
         """Return the token contribution of a single message (E6).
 
         Cached by ``msg.id`` for messages that have finished streaming
@@ -628,11 +675,14 @@ class SessionPrompt:
         flag (currently ``pruning.prune`` and
         ``pruning.truncate_oversized_tool_outputs``) MUST invalidate the
         affected ``msg.id`` via :meth:`invalidate_message_cache`.
+
+        ``prefetched`` maps message id to parts already read in one batch
+        (:meth:`_prefetch_uncached_parts`); a message missing from it is read
+        on its own.
         """
         from flocks.session.message import Message
 
-        msg_id = getattr(msg, 'id', None) if not isinstance(msg, dict) else msg.get('id')
-        finish = getattr(msg, 'finish', None) if not isinstance(msg, dict) else msg.get('finish')
+        msg_id, finish = cls._message_id_and_finish(msg)
         # ``finish is None`` means the message is still being streamed.
         cacheable = bool(msg_id) and finish is not None and finish != "streaming"
         if cacheable and msg_id in cls._message_token_cache:
@@ -652,7 +702,10 @@ class SessionPrompt:
         # Message parts (tool inputs/outputs, text parts, reasoning)
         parts: list = []
         try:
-            parts = await Message.parts(msg_id or "", session_id)
+            if prefetched is not None and (msg_id or "") in prefetched:
+                parts = prefetched[msg_id or ""]
+            else:
+                parts = await Message.parts(msg_id or "", session_id)
             for part in parts:
                 if part.type == "text":
                     if getattr(part, "ignored", False):

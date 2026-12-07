@@ -333,6 +333,12 @@ export const customAPI = {
 // ==================== Model Settings API ====================
 
 export const modelSettingsAPI = {
+  /** Saved settings of every model of one provider; a model left out uses the defaults (enabled). */
+  list: (providerId: string) =>
+    client.get<{ settings: ModelSettingV2[]; total: number }>('/api/model/v2/settings', {
+      params: { provider: providerId },
+    }),
+
   /** Get model settings; ``reasoning`` also describes the reasoning-effort choice (the model sheet only). */
   get: (providerId: string, modelId: string, options?: { reasoning?: boolean }) => {
     const url = `/api/model/v2/settings/${encodeURIComponent(providerId)}/${encodeURIComponent(modelId)}`;

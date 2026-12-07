@@ -72,6 +72,7 @@ import { TodoList, buildTodoSummary, pickTodoEntries } from './TodoList';
 export { buildTodoSummary } from './TodoList';
 import { useSessionMessages } from '@/hooks/useSessions';
 import { useSSE, type SSEConnectionStatus } from '@/hooks/useSSE';
+import { usePageVisible } from '@/hooks/usePageVisible';
 import { useReasoningToggle } from '@/hooks/useReasoningToggle';
 import { sessionApi, type ContextUsageSnapshot, type QueuedPrompt } from '@/api/session';
 import { permissionApi, type PendingPermission } from '@/api/permission';
@@ -1634,6 +1635,9 @@ const ABORT_SSE_SETTLE_DELAY = 2000;
 const SCROLL_BOTTOM_THRESHOLD_PX = 80;
 const FALLBACK_POLL_MS = 5_000;
 const PENDING_QUESTION_RECONCILE_MS = 2_000;
+// The two pollers above only cover for lost events: they stay quiet while the
+// stream is connected and this session had an event this recently.
+const SSE_LIVE_WINDOW_MS = 10_000;
 const WORKSPACE_UPLOAD_DEST = 'uploads';
 const FILE_INPUT_ACCEPT_DOCS = '.txt,.md,.json,.yaml,.yml,.xml,.csv,.pdf,.doc,.docx,.html,.htm,.ppt,.pptx,.xls,.xlsx,.zip';
 const FILE_INPUT_ACCEPT_ALL = `${FILE_INPUT_ACCEPT_DOCS},${FILE_INPUT_ACCEPT_IMAGES}`;
@@ -2405,6 +2409,7 @@ export default function SessionChat({
   const abortingRef = useRef(false);
   const sessionBusyRef = useRef(false);
   const sessionStatusRevisionRef = useRef(0);
+  const lastSessionEventAtRef = useRef(0);
   const goalHydrationVersionRef = useRef(0);
   // ID of the assistant message that was aborted; used to ignore its finish event
   const abortedMessageIdRef = useRef<string | null>(null);
@@ -3022,6 +3027,7 @@ export default function SessionChat({
       }
 
       const action = resolveSessionChatSSEAction(event, sessionId);
+      if (action.kind !== 'ignore') lastSessionEventAtRef.current = Date.now();
 
       switch (action.kind) {
         case 'ignore':
@@ -3390,6 +3396,19 @@ export default function SessionChat({
     onSseStatusChange?.(sseStatus);
   }, [sseStatus, onSseStatusChange]);
 
+  const sseStatusRef = useRef(sseStatus);
+  const pageVisible = usePageVisible();
+  const pageVisibleRef = useRef(pageVisible);
+  useEffect(() => {
+    sseStatusRef.current = sseStatus;
+    pageVisibleRef.current = pageVisible;
+  }, [sseStatus, pageVisible]);
+  /** Events are arriving: the fallback polls have nothing to recover. */
+  const streamIsLive = useCallback(() => (
+    sseStatusRef.current === 'connected'
+    && Date.now() - lastSessionEventAtRef.current < SSE_LIVE_WINDOW_MS
+  ), []);
+
   // Auto-scroll when messages update
   useEffect(() => {
     scrollToBottom();
@@ -3461,6 +3480,8 @@ export default function SessionChat({
     abortedMessageIdRef.current = null;
     suppressStreamingUntilIdleRef.current = false;
     sessionBusyRef.current = false;
+    // Events of the previous session say nothing about this one's stream.
+    lastSessionEventAtRef.current = 0;
     sessionStatusRevisionRef.current += 1;
     statusCheckedRef.current = null;
     isAtBottomRef.current = true;
@@ -3603,12 +3624,13 @@ export default function SessionChat({
   useEffect(() => {
     if (!sessionId || (!isStreaming && !sending)) return;
     const timer = setInterval(() => {
+      if (!pageVisibleRef.current || streamIsLive()) return;
       fetchPendingQuestions(sessionId).catch((err) => {
         console.warn('[SessionChat] Failed to reconcile pending questions:', err);
       });
     }, PENDING_QUESTION_RECONCILE_MS);
     return () => clearInterval(timer);
-  }, [sessionId, isStreaming, sending, fetchPendingQuestions]);
+  }, [sessionId, isStreaming, sending, fetchPendingQuestions, streamIsLive]);
 
   // Refetch when page becomes visible again
   useEffect(() => {
@@ -4607,7 +4629,7 @@ export default function SessionChat({
     const controller = new AbortController();
     let pollInFlight = false;
     const timer = setInterval(async () => {
-      if (pollInFlight) return;
+      if (pollInFlight || !pageVisibleRef.current || streamIsLive()) return;
       pollInFlight = true;
       const statusRevision = sessionStatusRevisionRef.current;
       const isCurrentPoll = () => !controller.signal.aborted
@@ -4694,7 +4716,7 @@ export default function SessionChat({
       controller.abort();
       clearInterval(timer);
     };
-  }, [isStreaming, sessionId, refetch]);
+  }, [isStreaming, sessionId, refetch, streamIsLive]);
 
   // Copy text to clipboard
   const handleCopy = useCallback((text: string) => {

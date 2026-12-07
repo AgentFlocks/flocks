@@ -14,6 +14,7 @@ import {
   type TextDiffHunk,
 } from '@/utils/textDiff';
 import { extractErrorMessage } from '@/utils/error';
+import { usePageVisible } from '@/hooks/usePageVisible';
 import FlowCanvas from '../WorkflowDetail/FlowCanvas';
 import CreateTopBar from './CreateTopBar';
 import CreateRightPanel from './CreateRightPanel';
@@ -31,6 +32,21 @@ interface EditDocDiff {
 }
 
 const WORKFLOW_REFRESH_MS = 3000;
+
+/**
+ * A refresh that brought nothing new keeps the object already shown: the
+ * canvas lays the graph out again and fits the view for every new object,
+ * which threw away the user's zoom every 3 seconds.
+ */
+export function keepUnchangedWorkflow(current: Workflow | null, next: Workflow): Workflow {
+  if (!current) return next;
+  if (JSON.stringify(current) === JSON.stringify(next)) return current;
+  // New run stats, same graph (after a test run): keep the graph object too.
+  if (JSON.stringify(current.workflowJson) === JSON.stringify(next.workflowJson)) {
+    return { ...next, workflowJson: current.workflowJson };
+  }
+  return next;
+}
 const CREATE_DRAFT_STORAGE_KEY = 'flocks.workflow.create.draft.v1';
 
 const EMPTY_WORKFLOW_JSON: WorkflowJSON = {
@@ -267,14 +283,15 @@ export default function WorkflowCreate() {
     setWorkflow(updatedWorkflow);
   }, []);
 
+  const pageVisible = usePageVisible();
   useEffect(() => {
-    if (!workflow) return;
+    if (!workflow || !pageVisible) return;
     let disposed = false;
     const timer = window.setInterval(async () => {
       try {
         const response = await workflowAPI.get(workflow.id);
         if (!disposed) {
-          setWorkflow(response.data);
+          setWorkflow((current) => keepUnchangedWorkflow(current, response.data));
         }
       } catch {
         // The workflow may still be settling on disk; the next poll can recover.
@@ -284,7 +301,7 @@ export default function WorkflowCreate() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [workflow?.id]);
+  }, [workflow?.id, pageVisible]);
 
   useEffect(() => {
     if (!workflow) {

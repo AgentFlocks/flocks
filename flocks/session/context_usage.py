@@ -584,17 +584,21 @@ async def _estimate_message_breakdown(session_id: str, messages: List[Any]) -> t
         "agentDelegation": 0,
     }
     latest_compacted_part_ms = 0
+    # One read for the whole history: per-message ``Message.parts`` costs a
+    # database round trip each on the PostgreSQL runtime.
+    message_ids = [str(_field_value(message, "id")) for message in messages if _field_value(message, "id")]
+    parts_by_message: Dict[str, List[Any]] = {}
+    if message_ids:
+        try:
+            parts_by_message = await Message.parts_many(session_id, message_ids)
+        except Exception as exc:
+            log.debug("context_usage.breakdown_parts_failed", {
+                "session_id": session_id,
+                "error": str(exc),
+            })
     for message in messages:
         message_id = _field_value(message, "id")
-        parts: List[Any] = []
-        if message_id:
-            try:
-                parts = await Message.parts(message_id, session_id)
-            except Exception as exc:
-                log.debug("context_usage.breakdown_parts_failed", {
-                    "message_id": message_id,
-                    "error": str(exc),
-                })
+        parts: List[Any] = list(parts_by_message.get(str(message_id), [])) if message_id else []
         if not parts:
             # Same rule as SessionPrompt._tokens_for_message: an in-memory
             # assistant message repeats its text part as ``content``.

@@ -26,6 +26,11 @@ from flocks.utils.log import Log
 log = Log.create(service="usage-service")
 _auto_backfill_complete = False
 _auto_backfill_lock = asyncio.Lock()
+_auto_backfill_task: Optional[asyncio.Task] = None
+# The last background run ended in an error (see _start_usage_backfill).
+_auto_backfill_failed = False
+# Storage key recording that the historical backfill ran for a version.
+_AUTO_BACKFILL_MARKER = "usage:backfill:auto"
 
 # Rows whose provider reported cache usage.  Rows written before this was
 # tracked (NULL) are left out: their input_tokens may or may not include the
@@ -139,6 +144,9 @@ class UsageStatsResponse(BaseModel):
     by_provider: List[ProviderUsageSummary]
     by_model: List[ModelUsageSummary]
     daily: List[DailyUsageSummary]
+    # The one-time backfill of older history is still counting: the totals may
+    # still grow (the model page reads them again until it is done).
+    backfill_running: bool = False
 
 
 class BackfillUsageResult(BaseModel):
@@ -401,17 +409,89 @@ async def _get_recorded_message_ids(session_id: str) -> set[str]:
     return {row[0] for row in rows if row[0]}
 
 
-async def ensure_usage_backfilled() -> None:
-    """Run a one-time historical backfill before serving stats."""
+def _backfill_version() -> str:
+    from flocks import __version__
+
+    return str(__version__)
+
+
+async def _run_auto_backfill() -> None:
+    """The historical backfill, at most once per installation and version.
+
+    Usage is recorded as it happens; the backfill only picks up what older
+    versions left in message metadata.  It reads every session's messages
+    (tens of seconds with ten thousand sessions), so the fact that it ran is
+    kept in storage rather than only in this process, which repeated it after
+    every restart.
+    """
     global _auto_backfill_complete
-    if _auto_backfill_complete:
-        return
     async with _auto_backfill_lock:
         if _auto_backfill_complete:
             return
-        result = await backfill_usage_records()
+        version = _backfill_version()
+        marker = await Storage.get(_AUTO_BACKFILL_MARKER)
+        if isinstance(marker, dict) and marker.get("version") == version:
+            _auto_backfill_complete = True
+            return
+        # It covers the whole installation and is then recorded as done, so it
+        # must not run as the account whose request happened to start it
+        # (session listing only shows that account's sessions).
+        from flocks.auth.context import reset_current_auth_user, set_current_auth_user
+
+        token = set_current_auth_user(None)
+        try:
+            result = await backfill_usage_records()
+        finally:
+            reset_current_auth_user(token)
         log.info("usage.backfill.auto_complete", result.model_dump())
+        try:
+            await Storage.set(
+                _AUTO_BACKFILL_MARKER,
+                {"version": version, "completed_at": datetime.now(UTC).isoformat(), **result.model_dump()},
+                "json",
+            )
+        except Exception as exc:
+            log.warn("usage.backfill.marker_write_failed", {"error": str(exc)})
         _auto_backfill_complete = True
+
+
+async def ensure_usage_backfilled() -> None:
+    """Run the historical backfill if it is still due, and wait for it."""
+    if not _auto_backfill_complete:
+        await _run_auto_backfill()
+
+
+async def _run_auto_backfill_in_background() -> None:
+    global _auto_backfill_failed
+    try:
+        await _run_auto_backfill()
+    except Exception as exc:
+        _auto_backfill_failed = True
+        log.warn("usage.backfill.auto_failed", {"error": str(exc)})
+
+
+def _start_usage_backfill() -> bool:
+    """Start the historical backfill if it is still due, without waiting.
+
+    Stats requests answer from the rows recorded so far: waiting for the
+    backfill outlasted the web UI's 30-second request timeout on large
+    installations, and the page showed no usage at all.
+
+    Returns whether totals read from now on may still grow, which the model
+    page answers by reading them again.  It is decided before the caller
+    reads: a backfill finishing during the read leaves partial totals.  A run
+    restarted after a failed one is not reported, so the page does not
+    restart a failing backfill every few seconds; its next visit retries.
+    """
+    global _auto_backfill_task, _auto_backfill_failed
+    if _auto_backfill_complete:
+        return False
+    if _auto_backfill_task is not None and not _auto_backfill_task.done():
+        return True
+    retry = _auto_backfill_failed
+    _auto_backfill_failed = False
+    _auto_backfill_task = asyncio.create_task(_run_auto_backfill_in_background())
+    return not retry
 
 
 async def record_usage(req: RecordUsageRequest) -> UsageRecord:
@@ -527,7 +607,7 @@ async def get_usage_records(
     session_ids: Optional[Sequence[str]] = None,
 ) -> List[UsageRecord]:
     """Return raw usage rows for callers that need custom aggregation."""
-    await ensure_usage_backfilled()
+    _start_usage_backfill()
     await Storage._ensure_init()
     where_sql, params = _build_filters(
         start_date=start_date,
@@ -561,7 +641,7 @@ async def get_usage_stats(
     session_ids: Optional[Sequence[str]] = None,
 ) -> UsageStatsResponse:
     """Query aggregated usage stats from SQLite."""
-    await ensure_usage_backfilled()
+    backfill_running = _start_usage_backfill()
     await Storage._ensure_init()
     where_sql, params = _build_filters(
         start_date=start_date,
@@ -754,6 +834,7 @@ async def get_usage_stats(
         by_provider=by_provider,
         by_model=by_model,
         daily=daily,
+        backfill_running=backfill_running,
     )
 
 
@@ -797,7 +878,9 @@ async def backfill_usage_records(
     start_dt = datetime.fromisoformat(start_date) if start_date else None
     end_dt = datetime.fromisoformat(end_date) if end_date else None
 
-    sessions = await Session.list_all()
+    # An unreadable session list must fail the backfill, not count as empty:
+    # the automatic one would be recorded as done for the installation.
+    sessions = await Session.list_all(strict=True)
     selected_session_ids = set(session_ids) if session_ids is not None else None
 
     for session in sessions:
