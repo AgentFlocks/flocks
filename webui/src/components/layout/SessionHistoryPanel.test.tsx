@@ -252,6 +252,37 @@ describe('SessionHistoryPanel', () => {
     expect(toastMock.success).not.toHaveBeenCalled();
   });
 
+  it('copies a folder path on a page opened over plain http, where the browser gives no clipboard', async () => {
+    const copied: string[] = [];
+    const saved = (['isSecureContext', 'clipboard', 'execCommand'] as const).map((name) => {
+      const target = name === 'isSecureContext' ? window : name === 'clipboard' ? navigator : document;
+      return [target, name, Object.getOwnPropertyDescriptor(target, name)] as const;
+    });
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: false });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: vi.fn((command: string) => {
+        copied.push((document.activeElement as HTMLTextAreaElement).value);
+        return command === 'copy';
+      }),
+    });
+    try {
+      renderPanel();
+      await waitFor(() => expect(screen.getByText('产品设计')).toBeInTheDocument());
+      fireEvent.click(screen.getByRole('button', { name: 'history.folderActions:产品设计' }));
+      fireEvent.click(screen.getByRole('button', { name: 'history.copyPath' }));
+      await waitFor(() => expect(toastMock.success).toHaveBeenCalledWith('history.pathCopied'));
+      expect(copied).toEqual(['/root/a']);
+      expect(toastMock.error).not.toHaveBeenCalled();
+    } finally {
+      for (const [target, name, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(target, name, descriptor);
+        else delete (target as unknown as Record<string, unknown>)[name];
+      }
+    }
+  });
+
   it('removes a folder while keeping its sessions', async () => {
     renderPanel();
     await waitFor(() => expect(screen.getByText('产品设计')).toBeInTheDocument());

@@ -38,6 +38,7 @@ import { exportSessionJson } from '@/utils/sessionExport';
 import ProjectFolderDialog, { pathBasename, type ProjectFolderSummary } from './ProjectFolderDialog';
 import { announceProjectsChanged, onProjectsChanged } from '@/utils/projectEvents';
 import { requestClock } from '@/utils/sharedRequest';
+import { copyText } from '@/utils/clipboard';
 import { extractErrorMessage } from '@/utils/error';
 
 // Sessions outside any registered folder are grouped as "未分类".
@@ -545,7 +546,7 @@ export default function SessionHistoryPanel({ collapsed, onExpandSidebar, onNavi
   const copyFolderPath = async (folder: FolderInfo) => {
     closeMenu();
     try {
-      await navigator.clipboard.writeText(folder.worktree);
+      await copyText(folder.worktree);
       toast.success(t('history.pathCopied'));
     } catch (err: any) {
       toast.error(t('history.copyFailed'), err?.message);
