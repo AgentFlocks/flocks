@@ -143,3 +143,42 @@ async def test_a_read_of_several_lines_says_how_to_use_column_values(tool_contex
 
     assert not result.success
     assert message in result.error
+
+
+@pytest.mark.asyncio
+async def test_text_is_read_in_the_encoding_it_was_written_in(tool_context, tmp_path):
+    gbk = tmp_path / "告警导出"
+    gbk.write_bytes("第一行：外联告警\n第二行：已处置\n".encode("gbk"))
+    utf16 = tmp_path / "events.dat"
+    utf16.write_bytes("Windows 事件\r\n第二条\r\n".encode("utf-16"))
+
+    for target, expected in [(gbk, "00002| 第二行：已处置"), (utf16, "00002| 第二条")]:
+        result = await ToolRegistry.execute("read", ctx=tool_context, filePath=str(target))
+        assert result.success is True, result.error
+        assert expected in result.output
+        assert "�" not in result.output
+
+    column = await ToolRegistry.execute(
+        "read", ctx=tool_context, filePath=str(gbk), offset=1, limit=1, columnOffset=0, columnLimit=3,
+    )
+    assert '"text": "第二行"' in column.output
+
+
+@pytest.mark.asyncio
+async def test_images_and_text_are_told_apart_by_their_bytes(tool_context, tmp_path):
+    png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+    image = tmp_path / "upl_screenshot"
+    image.write_bytes(png)
+    result = await ToolRegistry.execute("read", ctx=tool_context, filePath=str(image))
+    assert result.success is True and result.output == "Image read successfully"
+    assert result.attachments[0]["mime"] == "image/png"
+
+    text = tmp_path / "photo.png"
+    text.write_text("not a picture\n", encoding="utf-8")
+    result = await ToolRegistry.execute("read", ctx=tool_context, filePath=str(text))
+    assert result.success is True and "00001| not a picture" in result.output
+
+    binary = tmp_path / "notes.txt"
+    binary.write_bytes(b"\x7fELF\x02\x01\x01\x00" + bytes(range(256)))
+    result = await ToolRegistry.execute("read", ctx=tool_context, filePath=str(binary))
+    assert result.success is False and "ELF executable" in result.error

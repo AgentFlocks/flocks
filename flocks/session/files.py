@@ -20,6 +20,7 @@ from typing import Any, Iterable
 
 from flocks.config.config import Config
 from flocks.session.utils.file_extractor import file_url_to_path
+from flocks.utils.content_type import ContentType, detect_path, read_text_sample
 from flocks.utils.log import Log
 from flocks.utils.http_file_read_guard import assert_http_private_path_access, http_private_path_is_blocked
 from flocks.workspace.manager import WorkspaceManager, WorkspaceOutputScope
@@ -38,6 +39,7 @@ _INLINE_PREVIEW_MIME_TYPES = {
     "image/jpeg",
     "image/gif",
     "image/webp",
+    "image/bmp",
     "image/svg+xml",
 }
 
@@ -730,7 +732,43 @@ def _message_created_at(message: Any) -> int | None:
         return None
 
 
-def _preview_info(path: Path, mime_type: str, *, exists: bool) -> tuple[bool, bool, str]:
+def _content_type_of(path: Path, filename: str) -> ContentType | None:
+    try:
+        return detect_path(path, filename=filename)
+    except OSError:
+        return None
+
+
+def upload_content_type(resource: ResolvedSessionFile) -> ContentType | None:
+    """The type of an uploaded file found in its bytes; None when it cannot be read."""
+    return _content_type_of(resource.path, resource.filename)
+
+
+def read_upload_text_preview(resource: ResolvedSessionFile, max_bytes: int) -> tuple[str, bool]:
+    """Up to ``max_bytes`` of an uploaded text file in its own encoding, and whether more follows.
+
+    Raises ValueError when the bytes are not text, whatever the file is called.
+    """
+    found = upload_content_type(resource)
+    if found is None or not found.is_text:
+        raise ValueError("File type is not supported for text preview")
+    return read_text_sample(resource.path, found, max_bytes)
+
+
+def _preview_info(
+    path: Path,
+    mime_type: str,
+    *,
+    exists: bool,
+    found: ContentType | None = None,
+) -> tuple[bool, bool, str]:
+    if found is not None:
+        # Uploads: what the bytes are decides, the name does not.
+        if found.is_text:
+            return True, True, "text"
+        if found.mime in _INLINE_PREVIEW_MIME_TYPES:
+            return True, False, "inline"
+        return False, False, "unsupported"
     is_text = exists and WorkspaceManager.is_text_file(path)
     if is_text:
         return True, True, "text"
@@ -772,7 +810,10 @@ def _resource_descriptor(
             )
         )
         status = "changed" if changed else "ready"
-    can_preview, is_text, preview_status = _preview_info(path, mime_type, exists=exists)
+    found = _content_type_of(path, filename) if exists and origin == "user_upload" else None
+    if found is not None:
+        mime_type = found.mime
+    can_preview, is_text, preview_status = _preview_info(path, mime_type, exists=exists, found=found)
     file_key = hashlib.sha256(f"{origin}:{os.path.normcase(str(path))}".encode("utf-8")).hexdigest()
     return {
         "resourceID": resource_id,
@@ -1214,12 +1255,12 @@ async def build_session_context(
         all_parts.extend(message.parts)
         for resource in _message_resources(session, message):
             resources_by_path[(resource.origin, resource.path)] = resource
+    visible = [resource for resource in resources_by_path.values() if not http_private_path_is_blocked(resource.path)]
+    # Describing an upload reads the start of it to learn its type.
+    descriptors = await asyncio.to_thread(lambda: [session_resource_metadata(resource) for resource in visible])
     outputs = []
     context_files = []
-    for resource in resources_by_path.values():
-        if http_private_path_is_blocked(resource.path):
-            continue
-        descriptor = session_resource_metadata(resource)
+    for resource, descriptor in zip(visible, descriptors):
         (outputs if resource.origin == "agent_output" else context_files).append(descriptor)
 
     from flocks.session.features.todo import Todo

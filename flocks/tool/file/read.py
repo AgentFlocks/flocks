@@ -29,6 +29,7 @@ from flocks.tool.tool_output_limits import (
     get_read_max_bytes,
     get_read_max_line_length,
 )
+from flocks.utils.content_type import IMAGE, PDF, SAMPLE_BYTES, detect_bytes
 from flocks.utils.log import Log
 from flocks.utils.id import Identifier
 
@@ -56,15 +57,15 @@ def _rewind(fd):
         pass  # a pipe or a device: read on from where it is
 
 
-def _open_text(source):
+def _open_text(source, encoding="utf-8"):
     """A text stream over ``source``: a path, or an open descriptor read from its start.
 
     A descriptor is left open for its owner.
     """
     if isinstance(source, int):
         _rewind(source)
-        return open(source, "r", encoding="utf-8", errors="replace", closefd=False)
-    return open(source, "r", encoding="utf-8", errors="replace")
+        return open(source, "r", encoding=encoding, errors="replace", closefd=False)
+    return open(source, "r", encoding=encoding, errors="replace")
 
 
 def _read_from_start(fd, size):
@@ -74,7 +75,7 @@ def _read_from_start(fd, size):
         return stream.read(size)
 
 
-def _read_text_window(filepath, offset, limit, max_bytes, max_line_length):
+def _read_text_window(filepath, offset, limit, max_bytes, max_line_length, encoding="utf-8"):
     """Read a bounded window without materializing the rest of the file.
 
     ``filepath`` may also be a descriptor the caller opened.
@@ -85,7 +86,7 @@ def _read_text_window(filepath, offset, limit, max_bytes, max_line_length):
     output_bytes = 0
     shortened = False
     deadline = time.monotonic() + MAX_TEXT_SCAN_SECONDS
-    with _open_text(filepath) as stream:
+    with _open_text(filepath, encoding) as stream:
         while True:
             if time.monotonic() >= deadline or consumed >= MAX_TEXT_SCAN_CHARS:
                 raise ValueError("Requested offset/window exceeds the read scan budget; use search or a smaller file")
@@ -122,7 +123,7 @@ def _read_text_window(filepath, offset, limit, max_bytes, max_line_length):
             index += 1
 
 
-def _read_line_slice(filepath, line_index, column_start, column_count):
+def _read_line_slice(filepath, line_index, column_start, column_count, encoding="utf-8"):
     """Read one character slice of one line without materializing the file.
 
     Returns ``(selected, total_columns)``, or ``None`` when the file has no
@@ -141,7 +142,7 @@ def _read_line_slice(filepath, line_index, column_start, column_count):
         consumed += len(segment)
         return segment
 
-    with _open_text(filepath) as stream:
+    with _open_text(filepath, encoding) as stream:
         segment = next_segment()
         while segment and index < line_index:
             if segment.endswith("\n"):
@@ -440,14 +441,17 @@ def _read_open_file(ctx, fd, filepath, title, offset, limit, columnOffset, colum
         error = IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), filepath)
         return ToolResult(success=False, error=f"Failed to read file: {error}", title=title)
 
-    # Get MIME type
-    mime_type = get_mime_type(filepath)
-    
-    # Handle images (excluding SVG)
-    is_image = (
-        mime_type.startswith('image/') and 
-        mime_type not in ('image/svg+xml', 'image/vnd.fastbidsheet')
-    )
+    # What the file is comes from its bytes: an image or a PDF whatever it is
+    # called, and text in the encoding it was written in.
+    try:
+        head = _read_from_start(fd, SAMPLE_BYTES + 1)
+    except OSError:
+        head = b""
+    found = detect_bytes(head, filename=Path(filepath).name)
+    mime_type = found.mime if found.kind in (IMAGE, PDF) else ""
+
+    # Handle images (SVG is text)
+    is_image = found.kind == IMAGE
     
     if is_image:
         try:
@@ -514,13 +518,16 @@ def _read_open_file(ctx, fd, filepath, title, offset, limit, columnOffset, colum
                 title=title
             )
     
-    # Check if binary
-    if _is_binary_open_file(fd, filepath):
+    # Check if binary; text in another encoding (UTF-16, GBK ...) is not.
+    if not found.is_text and (
+        Path(filepath).suffix.lower() in BINARY_EXTENSIONS or _looks_binary(head[:4096])
+    ):
         return ToolResult(
             success=False,
-            error=f"Cannot read binary file: {filepath}",
+            error=f"Cannot read binary file: {filepath} ({found.label})",
             title=title
         )
+    encoding = found.encoding if found.is_text and found.encoding else "utf-8"
     
     if (offset is not None and offset < 0) or (limit is not None and limit < 0):
         return ToolResult(
@@ -567,14 +574,14 @@ def _read_open_file(ctx, fd, filepath, title, offset, limit, columnOffset, colum
         if read_offset < 0 or column_start < 0 or column_count < 1:
             return ToolResult(success=False, error="Column mode requires nonnegative offset/columnOffset, positive columnLimit and a single line.", title=title)
         try:
-            found = _read_line_slice(
-                fd, read_offset, column_start, min(column_count, effective_max_bytes),
+            line_slice = _read_line_slice(
+                fd, read_offset, column_start, min(column_count, effective_max_bytes), encoding,
             )
         except Exception as exc:
             return ToolResult(success=False, error=f"Failed to read file: {exc}", title=title)
-        if found is None:
+        if line_slice is None:
             return ToolResult(success=False, error="Line offset is beyond the end of the file.", title=title)
-        chunk, total_columns = found
+        chunk, total_columns = line_slice
         if column_start > total_columns:
             return ToolResult(success=False, error="Column offset is beyond the end of the line.", title=title)
         # Bound each response by the existing byte budget; the next column makes
@@ -593,7 +600,7 @@ def _read_open_file(ctx, fd, filepath, title, offset, limit, columnOffset, colum
 
     try:
         raw_lines, has_more_lines, total_lines, truncated_by_bytes, long_lines = _read_text_window(
-            fd, read_offset, read_limit, effective_max_bytes, effective_max_line_length,
+            fd, read_offset, read_limit, effective_max_bytes, effective_max_line_length, encoding,
         )
     except Exception as exc:
         return ToolResult(success=False, error=f"Failed to read file: {exc}", title=title)
