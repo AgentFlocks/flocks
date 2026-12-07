@@ -3996,6 +3996,46 @@ async def _undo_goal_rewind(session_id: str, rewind: _GoalRewind) -> None:
         await GoalManager.save(session_id, rewind.previous)
 
 
+async def _todos_at_replay_point(session_id: str, message_id: str) -> Optional[List[Any]]:
+    """The todo list as it stood at ``message_id``, or None to leave it alone.
+
+    The todo list is kept beside the messages, so a replay that drops the
+    replies after ``message_id`` would leave the plan they wrote behind, and
+    the replayed run read it back and carried on with the old work. The first
+    todo write among the dropped messages recorded the list it replaced
+    (``oldTodos``): the list at ``message_id``. Without such a write the
+    dropped replies did not change the list, and it stays as it is.
+
+    Messages older than the session were copied in by a fork: their writes
+    recorded the source session's list, not this one's, so they are skipped.
+    """
+    from flocks.session.features.todo import TodoInfo
+    from flocks.session.message import Message
+
+    messages = await Message.list(session_id)
+    message_ids = [message.id for message in messages]
+    if message_id not in message_ids:
+        return None
+    session = await Session.get_by_id(session_id)
+    session_created = session.time.created if session else 0
+    for later in messages[message_ids.index(message_id) + 1:]:
+        if (getattr(later, "time", None) or {}).get("created", session_created) < session_created:
+            continue
+        for part in await Message.parts(later.id, session_id):
+            if getattr(part, "tool", None) != "todo":
+                continue
+            state = getattr(part, "state", None)
+            metadata = getattr(state, "metadata", None)
+            if (
+                getattr(state, "status", None) == "completed"
+                and isinstance(metadata, dict)
+                and metadata.get("action") == "write"
+                and isinstance(metadata.get("oldTodos"), list)
+            ):
+                return [TodoInfo(**item) for item in metadata["oldTodos"]]
+    return None
+
+
 def _edited_part_metadata(part: Any, display_text: Optional[str]) -> Optional[Dict[str, Any]]:
     """Metadata for a text part whose text was edited.
 
@@ -4175,6 +4215,7 @@ async def resend_session_message(
     from flocks.project.bootstrap import instance_bootstrap
     from flocks.project.instance import Instance
     from flocks.server.routes.event import publish_event
+    from flocks.session.features.todo import Todo
     from flocks.session.goal import GoalManager
     from flocks.session.lifecycle.revert import SessionRevert
     from flocks.session.message import Message
@@ -4226,6 +4267,7 @@ async def resend_session_message(
     async def _handle_resend() -> None:
         runtime = await _prepare_replay_runtime(sessionID, message)
         await _stop_replay_execution(sessionID)
+        todos = await _todos_at_replay_point(sessionID, messageID)
         rewind = await _rewind_goal_for_replay(
             sessionID,
             messageID,
@@ -4237,6 +4279,8 @@ async def resend_session_message(
         try:
             updated_session = await SessionRevert.revert(sessionID, messageID)
             await Message.update_part(sessionID, messageID, text_part.id, text=stored_text, metadata=metadata)
+            if todos is not None:
+                await Todo.update_active(sessionID, todos)
         except BaseException:
             await _undo_goal_rewind(sessionID, rewind)
             raise
@@ -4287,6 +4331,7 @@ async def regenerate_session_message(
     from flocks.project.bootstrap import instance_bootstrap
     from flocks.project.instance import Instance
     from flocks.server.routes.event import publish_event
+    from flocks.session.features.todo import Todo
     from flocks.session.lifecycle.revert import SessionRevert
     from flocks.session.message import Message
     from flocks.session.session_loop import SessionLoop
@@ -4349,6 +4394,7 @@ async def regenerate_session_message(
     async def _handle_regenerate() -> None:
         runtime = await _prepare_replay_runtime(sessionID, parent_message)
         await _stop_replay_execution(sessionID)
+        todos = await _todos_at_replay_point(sessionID, parent_message_id)
         rewind = await _rewind_goal_for_replay(
             sessionID,
             parent_message_id,
@@ -4356,6 +4402,8 @@ async def regenerate_session_message(
         )
         try:
             updated_session = await SessionRevert.revert(sessionID, parent_message_id)
+            if todos is not None:
+                await Todo.update_active(sessionID, todos)
         except BaseException:
             await _undo_goal_rewind(sessionID, rewind)
             raise
