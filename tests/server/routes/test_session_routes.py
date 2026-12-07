@@ -2948,6 +2948,188 @@ class TestSessionReplayCancellation:
         ]
 
 
+class TestSessionReplayTodos:
+    """A replay takes the todo list back with the history (INC-B08AE540)."""
+
+    @pytest.fixture
+    async def replay_history(self, session_id, monkeypatch):
+        from flocks.session.agent_inbox import AgentInbox
+        from flocks.session.session_loop import SessionLoop
+
+        monkeypatch.setattr(AgentInbox, "_inboxes", {})
+        monkeypatch.setattr(AgentInbox, "_children", {})
+        monkeypatch.setattr(AgentInbox, "_wakes", {})
+        monkeypatch.setattr(SessionLoop, "_active_loops", {})
+        monkeypatch.setattr(session_routes, "_prepare_replay_runtime", AsyncMock(return_value={"agent_name": "rex"}))
+        monkeypatch.setattr("flocks.snapshot.Snapshot.track", AsyncMock(return_value=None))
+        user = await Message.create(session_id, MessageRole.USER, "Original question")
+        assistant = await Message.create(session_id, MessageRole.ASSISTANT, "Old answer", parentID=user.id)
+        return user, assistant
+
+    @staticmethod
+    async def _todo_write(session_id, message_id, call_id, old, new):
+        await Message.store_part(session_id, message_id, ToolPart(
+            sessionID=session_id, messageID=message_id, callID=call_id, tool="todo",
+            state=ToolStateCompleted(
+                input={"action": "write", "todos": new}, output="", title=f"{len(new)} todos",
+                metadata={"action": "write", "todos": new, "oldTodos": old, "newTodos": new},
+                time={"start": 1, "end": 2},
+            ),
+        ))
+
+    @staticmethod
+    async def _replay(client, session_id, monkeypatch, action, target_id):
+        from flocks.session.lifecycle.revert import SessionRevert
+
+        scheduled = []
+        monkeypatch.setattr(session_routes, "_schedule_background_coro", lambda coro, **kw: scheduled.append(coro))
+
+        async def provide(*, directory, init, fn):
+            return await fn()
+
+        async def replay(session_id, session, user_message, working_directory, runtime=None):
+            await SessionRevert.cleanup(session)
+
+        monkeypatch.setattr("flocks.project.instance.Instance.provide", provide)
+        monkeypatch.setattr(session_routes, "_run_existing_user_message", replay)
+        response = await client.post(
+            f"/api/session/{session_id}/message/{target_id}/{action}",
+            json={"text": "Edited question"},
+        )
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert len(scheduled) == 1
+        await scheduled.pop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["resend", "regenerate"])
+    async def test_replay_drops_the_plan_written_by_dropped_replies(
+        self, client, session_id, replay_history, monkeypatch, action,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        old_plan = [
+            {"id": "old-1", "content": "Scan the old target", "status": "in_progress", "priority": "medium"},
+            {"id": "old-2", "content": "Report on the old target", "status": "pending", "priority": "medium"},
+        ]
+        await self._todo_write(session_id, assistant.id, "todo-old", [], old_plan)
+        # As a stopped run leaves it: the step in progress goes back to pending.
+        await Todo.update(session_id, [TodoInfo(**{**item, "status": "pending"}) for item in old_plan])
+
+        target = user if action == "resend" else assistant
+        await self._replay(client, session_id, monkeypatch, action, target.id)
+
+        assert await Message.get(session_id, assistant.id) is None
+        assert await Todo.get_snapshot(session_id) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["resend", "regenerate"])
+    async def test_replay_brings_back_the_plan_of_the_kept_history(
+        self, client, session_id, replay_history, monkeypatch, action,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        first_plan = [{"id": "a", "content": "Earlier step", "status": "pending", "priority": "medium"}]
+        await self._todo_write(session_id, assistant.id, "todo-first", [], first_plan)
+        second_user = await Message.create(session_id, MessageRole.USER, "Second question")
+        second_assistant = await Message.create(
+            session_id, MessageRole.ASSISTANT, "Second answer", parentID=second_user.id,
+        )
+        second_plan = [
+            {"id": "a", "content": "Earlier step", "status": "completed", "priority": "medium"},
+            {"id": "b", "content": "Later step", "status": "in_progress", "priority": "medium"},
+        ]
+        await self._todo_write(session_id, second_assistant.id, "todo-second", first_plan, second_plan)
+        await Todo.update(session_id, [TodoInfo(**item) for item in second_plan])
+
+        target = second_user if action == "resend" else second_assistant
+        await self._replay(client, session_id, monkeypatch, action, target.id)
+
+        assert await Todo.get_snapshot(session_id) == [TodoInfo(**first_plan[0])]
+        assert [await Message.get_text_content(m) for m in await Message.list(session_id)][:2] == [
+            "Original question", "Old answer",
+        ]
+
+    async def _fork_after_two_planned_turns(self, client, session_id, user, assistant):
+        """Two turns that each wrote the plan, then a fork of the whole history."""
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        first_plan = [{"id": "a", "content": "Earlier step", "status": "pending", "priority": "medium"}]
+        await self._todo_write(session_id, assistant.id, "todo-first", [], first_plan)
+        second_user = await Message.create(session_id, MessageRole.USER, "Second question")
+        second_assistant = await Message.create(
+            session_id, MessageRole.ASSISTANT, "Second answer", parentID=second_user.id,
+        )
+        second_plan = [
+            {"id": "a", "content": "Earlier step", "status": "completed", "priority": "medium"},
+            {"id": "b", "content": "Later step", "status": "pending", "priority": "medium"},
+        ]
+        await self._todo_write(session_id, second_assistant.id, "todo-second", first_plan, second_plan)
+        await Todo.update(session_id, [TodoInfo(**item) for item in second_plan])
+        await asyncio.sleep(0.01)  # a fork is made after the history it copies
+        response = await client.post(f"/api/session/{session_id}/fork", json={})
+        assert response.status_code == status.HTTP_200_OK
+        fork_id = response.json()["id"]
+        copied = await Message.list(fork_id)
+        assert [await Message.get_text_content(m) for m in copied] == [
+            "Original question", "Old answer", "Second question", "Second answer",
+        ]
+        # The fork's plan is its own: it starts without one.
+        assert await Todo.get_snapshot(fork_id) is None
+        return fork_id, copied
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["resend", "regenerate"])
+    async def test_replay_in_a_fork_leaves_out_plans_copied_from_the_source(
+        self, client, session_id, replay_history, monkeypatch, action,
+    ):
+        from flocks.session.features.todo import Todo
+
+        user, assistant = replay_history
+        fork_id, copied = await self._fork_after_two_planned_turns(client, session_id, user, assistant)
+
+        target = copied[2] if action == "resend" else copied[3]
+        await self._replay(client, fork_id, monkeypatch, action, target.id)
+
+        assert not await Todo.get_snapshot(fork_id)
+
+    @pytest.mark.asyncio
+    async def test_replay_in_a_fork_goes_back_to_the_plan_the_fork_had(
+        self, client, session_id, replay_history, monkeypatch,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        fork_id, copied = await self._fork_after_two_planned_turns(client, session_id, user, assistant)
+        own_user = await Message.create(fork_id, MessageRole.USER, "Question asked in the fork")
+        own_assistant = await Message.create(
+            fork_id, MessageRole.ASSISTANT, "Answer in the fork", parentID=own_user.id,
+        )
+        own_plan = [{"id": "c", "content": "Step of the fork", "status": "in_progress", "priority": "medium"}]
+        await self._todo_write(fork_id, own_assistant.id, "todo-fork", [], own_plan)
+        await Todo.update(fork_id, [TodoInfo(**{**own_plan[0], "status": "pending"})])
+
+        await self._replay(client, fork_id, monkeypatch, "resend", copied[2].id)
+
+        assert await Todo.get_snapshot(fork_id) == []
+
+    @pytest.mark.asyncio
+    async def test_replay_keeps_the_plan_when_dropped_replies_did_not_write_it(
+        self, client, session_id, replay_history, monkeypatch,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        kept = [TodoInfo(id="kept", content="Plan made before", status="pending")]
+        await Todo.update(session_id, kept)
+
+        await self._replay(client, session_id, monkeypatch, "resend", user.id)
+
+        assert await Message.get(session_id, assistant.id) is None
+        assert await Todo.get_snapshot(session_id) == kept
+
+
 class TestSessionUtilities:
     """clear, abort, status, metrics, recent endpoints."""
 
