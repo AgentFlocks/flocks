@@ -8,6 +8,7 @@ and historical backfill without depending on HTTP route modules.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -27,8 +28,10 @@ log = Log.create(service="usage-service")
 _auto_backfill_complete = False
 _auto_backfill_lock = asyncio.Lock()
 _auto_backfill_task: Optional[asyncio.Task] = None
-# The last background run ended in an error (see _start_usage_backfill).
-_auto_backfill_failed = False
+# When the last background run ended in an error (time.monotonic()), if it did.
+_auto_backfill_failed_at: Optional[float] = None
+# A failed backfill is started again no sooner than this (see _start_usage_backfill).
+_AUTO_BACKFILL_RETRY_DELAY_S = 60.0
 # Storage key recording that the historical backfill ran for a version.
 _AUTO_BACKFILL_MARKER = "usage:backfill:auto"
 
@@ -462,11 +465,11 @@ async def ensure_usage_backfilled() -> None:
 
 
 async def _run_auto_backfill_in_background() -> None:
-    global _auto_backfill_failed
+    global _auto_backfill_failed_at
     try:
         await _run_auto_backfill()
     except Exception as exc:
-        _auto_backfill_failed = True
+        _auto_backfill_failed_at = time.monotonic()
         log.warn("usage.backfill.auto_failed", {"error": str(exc)})
 
 
@@ -477,21 +480,26 @@ def _start_usage_backfill() -> bool:
     backfill outlasted the web UI's 30-second request timeout on large
     installations, and the page showed no usage at all.
 
-    Returns whether totals read from now on may still grow, which the model
-    page answers by reading them again.  It is decided before the caller
-    reads: a backfill finishing during the read leaves partial totals.  A run
-    restarted after a failed one is not reported, so the page does not
-    restart a failing backfill every few seconds; its next visit retries.
+    Returns whether a backfill is running, so totals read from now on may
+    still grow; the model page answers by reading them again, a retry as much
+    as the first run.  It is decided before the caller reads: a backfill
+    finishing during the read leaves partial totals.  A failed backfill is
+    started again only once _AUTO_BACKFILL_RETRY_DELAY_S has passed: the page
+    reads every few seconds while one runs, and must not restart a failing
+    one on each read.  Until then nothing runs and the page stops reading.
     """
-    global _auto_backfill_task, _auto_backfill_failed
+    global _auto_backfill_task
     if _auto_backfill_complete:
         return False
     if _auto_backfill_task is not None and not _auto_backfill_task.done():
         return True
-    retry = _auto_backfill_failed
-    _auto_backfill_failed = False
+    if (
+        _auto_backfill_failed_at is not None
+        and time.monotonic() - _auto_backfill_failed_at < _AUTO_BACKFILL_RETRY_DELAY_S
+    ):
+        return False
     _auto_backfill_task = asyncio.create_task(_run_auto_backfill_in_background())
-    return not retry
+    return True
 
 
 async def record_usage(req: RecordUsageRequest) -> UsageRecord:

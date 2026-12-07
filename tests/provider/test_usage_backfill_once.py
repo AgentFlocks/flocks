@@ -17,7 +17,7 @@ from flocks.storage.storage import Storage
 async def storage(tmp_path, monkeypatch):
     monkeypatch.setattr(usage_service, "_auto_backfill_complete", False)
     monkeypatch.setattr(usage_service, "_auto_backfill_task", None)
-    monkeypatch.setattr(usage_service, "_auto_backfill_failed", False, raising=False)
+    monkeypatch.setattr(usage_service, "_auto_backfill_failed_at", None, raising=False)
     monkeypatch.setattr(usage_service, "_auto_backfill_lock", asyncio.Lock())
     Storage._initialized = False
     Storage._db_path = None
@@ -108,6 +108,8 @@ async def test_failed_background_backfill_is_retried_by_the_next_request(storage
         raise RuntimeError("database went away")
 
     monkeypatch.setattr(usage_service, "backfill_usage_records", failing_backfill)
+    # A failed backfill waits a while before it is started again; skip the wait.
+    monkeypatch.setattr(usage_service, "_AUTO_BACKFILL_RETRY_DELAY_S", 0, raising=False)
 
     await usage_service.get_usage_stats()
     await asyncio.wait_for(usage_service._auto_backfill_task, timeout=5)
@@ -222,25 +224,54 @@ async def test_stats_say_while_the_backfill_is_still_counting(storage, monkeypat
     assert (await usage_service.get_usage_stats()).backfill_running is False
 
 
-async def test_a_failed_backfill_is_not_reported_as_still_counting(storage, monkeypatch):
-    calls, retried = [], asyncio.Event()
+async def test_a_running_retry_is_reported_as_still_counting(storage, monkeypatch):
+    """The page keeps reading while a retry runs, and gets the totals it adds (INC-6FD342E6)."""
+    calls, release_retry = [], asyncio.Event()
+
+    async def flaky_backfill(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("database went away")
+        await release_retry.wait()
+        return usage_service.BackfillUsageResult()
+
+    monkeypatch.setattr(usage_service, "backfill_usage_records", flaky_backfill)
+    monkeypatch.setattr(usage_service, "_AUTO_BACKFILL_RETRY_DELAY_S", 0, raising=False)
+    assert (await usage_service.get_usage_stats()).backfill_running is True
+    await asyncio.wait_for(usage_service._auto_backfill_task, timeout=5)
+
+    # The next read starts the retry, and the reads while it runs say so.
+    try:
+        assert (await usage_service.get_usage_stats()).backfill_running is True
+        assert (await usage_service.get_usage_stats()).backfill_running is True
+    finally:
+        release_retry.set()
+    await asyncio.wait_for(usage_service._auto_backfill_task, timeout=5)
+    assert usage_service._auto_backfill_complete is True
+    assert (await usage_service.get_usage_stats()).backfill_running is False
+    assert len(calls) == 2
+
+
+async def test_a_failing_backfill_is_not_restarted_on_every_read(storage, monkeypatch):
+    """Right after a failure the page's reads neither restart it nor ask for more reads."""
+    calls = []
 
     async def failing_backfill(**kwargs):
         calls.append(kwargs)
-        if len(calls) > 1:
-            await retried.wait()  # the retry is still running when the page reads
         raise RuntimeError("database went away")
 
     monkeypatch.setattr(usage_service, "backfill_usage_records", failing_backfill)
     assert (await usage_service.get_usage_stats()).backfill_running is True
     await asyncio.wait_for(usage_service._auto_backfill_task, timeout=5)
 
-    # The page's next read retries it once without asking for another read, so
-    # a backfill that keeps failing is not restarted every five seconds.
-    try:
-        assert (await usage_service.get_usage_stats()).backfill_running is False
-    finally:
-        retried.set()
+    assert (await usage_service.get_usage_stats()).backfill_running is False
+    assert (await usage_service.get_usage_stats()).backfill_running is False
+    await asyncio.sleep(0.05)
+    assert len(calls) == 1
+
+    # Once the delay has passed, the next read (a later visit) retries it.
+    monkeypatch.setattr(usage_service, "_AUTO_BACKFILL_RETRY_DELAY_S", 0, raising=False)
+    assert (await usage_service.get_usage_stats()).backfill_running is True
     await asyncio.wait_for(usage_service._auto_backfill_task, timeout=5)
     assert len(calls) == 2
 

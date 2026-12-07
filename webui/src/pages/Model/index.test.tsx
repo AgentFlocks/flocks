@@ -765,15 +765,37 @@ describe('ModelPage configure provider dialog', () => {
     expect(mocks.getModelSettings).not.toHaveBeenCalled();
   });
 
-  it('keeps every model on when the settings cannot be read', async () => {
+  it('lists no model as on when the switches cannot be read', async () => {
     const second = { ...model, id: 'gpt-4o-mini', name: 'GPT-4o mini' };
     mocks.listDefinitions.mockResolvedValue({ data: { models: [model, second], total: 2 } });
     mocks.listModelSettings.mockRejectedValue(new Error('network down'));
     renderWithRouter(<ModelPage />);
 
-    expect(await screen.findByRole('heading', { name: 'detail.modelList (2)' })).toBeInTheDocument();
+    expect(await screen.findByText('detail.settingsUnavailable')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'detail.modelList (0)' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'GPT-4o' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'GPT-4o mini' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the switches already read when reading them again fails', async () => {
+    const hiddenModel = { ...model, id: 'hidden-model', name: 'Hidden Model' };
+    mocks.listDefinitions.mockResolvedValue({ data: { models: [model, hiddenModel], total: 2 } });
+    mocks.listModelSettings.mockResolvedValueOnce({ data: {
+      settings: [{ provider_id: 'openai', model_id: 'hidden-model', enabled: false, default_parameters: {} }],
+      total: 1,
+    } });
+    renderWithRouter(<ModelPage />);
+    expect(await screen.findByRole('heading', { name: 'GPT-4o' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
+
+    // The page reads the switches again after the event stream reconnects; that read fails.
+    mocks.listModelSettings.mockRejectedValue(new Error('network down'));
+    act(() => mocks.sseOptions!.onReconnect!());
+
+    expect(await screen.findByText('detail.settingsUnavailable', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(mocks.listModelSettings).toHaveBeenCalledTimes(2);
     expect(screen.getByRole('heading', { name: 'GPT-4o' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'GPT-4o mini' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
   });
 
   it('applies Auto and explicit model edits on provider save and deletes only through trash', async () => {

@@ -171,6 +171,8 @@ export default function ModelPage() {
 
   // Model enabled/disabled states (maps "provider/model" -> enabled)
   const [modelEnabledMap, setModelEnabledMap] = useState<Record<string, boolean>>({});
+  /** Providers whose model settings could not be read the last time. */
+  const [settingsUnavailable, setSettingsUnavailable] = useState<Record<string, boolean>>({});
   // Pending provider to auto-select after providers list refreshes (e.g. after adding a new provider)
   const [pendingSelectId, setPendingSelectId] = useState<string | null>(null);
 
@@ -367,19 +369,21 @@ export default function ModelPage() {
 
       if (providerLoadSeqRef.current !== requestSeq) return;
 
-      // Models without saved settings, and every model when the settings cannot be read, stay enabled.
-      const disabledIds = new Set(
-        settingsResult.status === 'fulfilled'
-          ? settingsResult.value.filter(setting => setting.enabled === false).map(setting => setting.model_id)
-          : [],
-      );
-      const enabledMap: Record<string, boolean> = {};
-      models.forEach((m) => {
-        enabledMap[`${provider.id}/${m.id}`] = !disabledIds.has(m.id);
-      });
-
       setCredentials(credentialsResult.status === 'fulfilled' ? credentialsResult.value : null);
-      setModelEnabledMap(prev => ({ ...prev, ...enabledMap }));
+      // Settings that cannot be read say nothing about the switches: the ones
+      // already read stay, and the rest are not taken to be on.
+      setSettingsUnavailable(prev => ({ ...prev, [provider.id]: settingsResult.status === 'rejected' }));
+      if (settingsResult.status === 'fulfilled') {
+        // Models without saved settings stay enabled.
+        const disabledIds = new Set(
+          settingsResult.value.filter(setting => setting.enabled === false).map(setting => setting.model_id),
+        );
+        const enabledMap: Record<string, boolean> = {};
+        models.forEach((m) => {
+          enabledMap[`${provider.id}/${m.id}`] = !disabledIds.has(m.id);
+        });
+        setModelEnabledMap(prev => ({ ...prev, ...enabledMap }));
+      }
     } catch {
       if (providerLoadSeqRef.current !== requestSeq) return;
       setProviderModels([]);
@@ -678,6 +682,7 @@ export default function ModelPage() {
               models={providerModels}
               loadingModels={loadingModels}
               modelEnabledMap={modelEnabledMap}
+              settingsUnavailable={!!settingsUnavailable[selectedProvider.id]}
               connStatus={connectionStatus[selectedProvider.id] || 'unknown'}
               canEdit={isAdmin}
               onToggleModel={isAdmin ? handleToggleModel : undefined}
@@ -1010,13 +1015,15 @@ type ModelTestStatus = {
 
 function ProviderDetail({
   provider, models, loadingModels,
-  modelEnabledMap, connStatus, canEdit, onToggleModel, onDeleteModel,
+  modelEnabledMap, settingsUnavailable = false, connStatus, canEdit, onToggleModel, onDeleteModel,
   onOpenModelDetail, onConnectionStatusChange,
 }: {
   provider: EnrichedProvider;
   models: ModelDefinitionV2[];
   loadingModels: boolean;
   modelEnabledMap: Record<string, boolean>;
+  /** The model settings could not be read: a switch not read before is unknown. */
+  settingsUnavailable?: boolean;
   connStatus: 'unknown' | 'connected' | 'failed';
   /** Members test models but change nothing; the page says so. */
   canEdit: boolean;
@@ -1032,8 +1039,12 @@ function ProviderDetail({
 
   const batchResultsRef = useRef<Record<string, ModelTestStatus>>({});
   const enabledModels = useMemo(
-    () => models.filter(model => modelEnabledMap[`${provider.id}/${model.id}`] !== false),
-    [models, modelEnabledMap, provider.id],
+    () => models.filter((model) => {
+      const enabled = modelEnabledMap[`${provider.id}/${model.id}`];
+      // An unknown switch is not taken to be on.
+      return enabled === undefined ? !settingsUnavailable : enabled;
+    }),
+    [models, modelEnabledMap, provider.id, settingsUnavailable],
   );
 
   const handleTestSingleModel = async (modelId: string): Promise<ModelTestStatus> => {
@@ -1130,11 +1141,15 @@ function ProviderDetail({
           </div>
         </div>
 
+        {!loadingModels && settingsUnavailable && (
+          <p role="alert" className="mb-2 text-xs text-amber-700">{t('detail.settingsUnavailable')}</p>
+        )}
+
         {loadingModels ? (
           <div className="flex items-center justify-center py-8">
             <LoadingSpinner />
           </div>
-        ) : enabledModels.length === 0 ? (
+        ) : enabledModels.length === 0 && settingsUnavailable ? null : enabledModels.length === 0 ? (
           <EmptyState
             icon={<Brain className="w-10 h-10" />}
             title={t('detail.noModels')}

@@ -86,6 +86,16 @@ describe('splitSettledMarkdown', () => {
     expect(settledTexts('A <b`c`> is no tag.\n\nNext\n\nAfter\n')).toEqual(['A <b`c`> is no tag.\n\n', 'Next\n\n']);
   });
 
+  it('keeps a reply whole while it has link or footnote definitions', () => {
+    // A definition applies to the whole document: the block using it must be parsed with it.
+    expect(settledTexts('See [the doc][ref].\n\nMore text.\n\n[ref]: https://example.com/doc\n\nAfter\n')).toEqual([]);
+    expect(settledTexts('A claim[^1].\n\nMore text.\n\n[^1]: The source.\n\nAfter\n')).toEqual([]);
+    // The definition line is still being written.
+    expect(settledTexts('See [the doc][ref].\n\nMore text.\n\n[ref]: https://exa')).toEqual([]);
+    // Brackets that define nothing still let the reply settle.
+    expect(settledTexts('Use [x] and [a][b] here.\n\nNext\n\nAfter\n')).toEqual(['Use [x] and [a][b] here.\n\n', 'Next\n\n']);
+  });
+
   it('reads CRLF lines like LF lines', () => {
     expect(settledTexts('1. First\r\n\r\n2.\r\n\r\nAfter\r\n')).toEqual(['1. First\r\n\r\n2.\r\n\r\n']);
     expect(settledTexts('- a\r\n\r\n-')).toEqual([]);
@@ -167,6 +177,8 @@ describe('StreamingMarkdown while streaming', () => {
     ['a CRLF list with an empty item', 'Intro\r\n\r\n1. First\r\n\r\n2.\r\n\r\nAfter'],
     ['a tag shown as code', 'Use `<details>` and \\<b>.\n\nBody.\n\nAfter'],
     ['inline math with a less-than sign', 'Where \\(x<y\\) holds.\n\nBody.\n\nAfter'],
+    ['a reference link defined in a later paragraph', 'See [文档][ref].\n\nBody.\n\n[ref]: https://example.com/doc\n\nAfter'],
+    ['a footnote defined in a later paragraph', 'A claim[^1].\n\nBody.\n\n[^1]: The source.\n\nAfter'],
   ])('renders %s the same as the finished message', (_name, doc) => {
     const squash = (html: string) => html.replace(/>\s+</g, '><');
 
@@ -174,6 +186,29 @@ describe('StreamingMarkdown while streaming', () => {
     const finished = render(<StreamingMarkdown content={doc} isStreaming={false} />);
 
     expect(squash(streaming.container.innerHTML)).toBe(squash(finished.container.innerHTML));
+  });
+
+  it('shows a reference link as a link once its definition streams in', () => {
+    const doc = 'See [文档][ref].\n\nBody.\n\n[ref]: https://example.com/doc\n';
+    const { container } = render(<StreamingMarkdown content={doc} isStreaming />);
+
+    const link = container.querySelector('a');
+    expect(link?.getAttribute('href')).toBe('https://example.com/doc');
+    expect(link?.textContent).toBe('文档');
+    expect(container.textContent).not.toContain('[文档][ref]');
+  });
+
+  it.each([
+    ['a paragraph (LF)', '[deployment\nguide]: https://example.com/doc\n'],
+    ['a paragraph (CRLF)', '[deployment\r\nguide]: https://example.com/doc\r\n'],
+    ['a quote', '> [deployment\n> guide]: https://example.com/doc\n'],
+    ['a list item', '- [deployment\n  guide]: https://example.com/doc\n'],
+  ])('shows the link while streaming when its definition label wraps inside %s', (_name, definition) => {
+    const doc = `See [the docs][deployment guide].\n\nBody.\n\n${definition}`;
+    expect(splitSettledMarkdown(doc).settled).toEqual([]);
+    const { container } = render(<StreamingMarkdown content={doc} isStreaming />);
+
+    expect(container.querySelector('a')?.getAttribute('href')).toBe('https://example.com/doc');
   });
 
   it('parses a finished block once while the reply keeps growing', () => {
