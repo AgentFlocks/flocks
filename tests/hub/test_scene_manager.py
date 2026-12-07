@@ -48,6 +48,13 @@ Case list (编号 | 场景):
        as it said; with no policy nothing is deletable; a deleted private scene is not named
   SM51 a group order names each group once: one naming a group twice is refused (a group deleted
        meanwhile is passed over); a group an earlier version stored twice reads, and is kept, once
+  SM52 the page gate (run on every request a scene page sends) reads only the suite asked about,
+       read again only when a file that suite or its parts are read from moved: a part's manifest
+       removed or put back in place is seen on the next request, another plugin added is not looked at
+  SM53 ... also a dependency the skill page deletes (it tells the catalog nothing: it removes the
+       folder and the record), and one put back as an install does
+  SM54 ... also a tool part losing the last payload below its folder (folder and record kept), and
+       one put back there
 """
 
 from __future__ import annotations
@@ -906,10 +913,12 @@ async def test_sm15_hidden_and_unconfigured_workspaces(scene_root, monkeypatch):
 
     catalog_state = {"state": "installed"}
 
-    async def suites():
-        return [SimpleNamespace(id=SUITE, installed=True, state=catalog_state["state"], workspaceId="demo_ui")]
+    async def suite(suite_id):
+        if suite_id != SUITE:
+            return None
+        return SimpleNamespace(installed=True, state=catalog_state["state"], workspaceId="demo_ui")
 
-    monkeypatch.setattr(scene_service, "_all_suites", suites)
+    monkeypatch.setattr(scene_service, "_gate_entry", suite)
     await scene_store.update_instance(SUITE, lambda current: SceneInstance(suiteId=SUITE, configState="pending"))
     policy = _HideFromEveryone({("webui", "Private_UI"), ("component", "private-scene")})
     register_hub_access_policy(policy)
@@ -1821,16 +1830,135 @@ async def test_sm35_pages_and_use_share_one_gate(scene_root, secrets, monkeypatc
             await Storage.set(key, good)
 
         # The workspace switched off on its own (this test suite has none: give it one).
-        real_suites = scene_service._all_suites
+        real_entry = scene_service._gate_entry
 
-        async def with_workspace():
-            return [entry.model_copy(update={"workspaceId": "demo_ui"}) if entry.id == SUITE else entry
-                    for entry in await real_suites()]
+        async def with_workspace(suite_id):
+            entry = await real_entry(suite_id)
+            return entry._replace(workspaceId="demo_ui") if entry is not None and suite_id == SUITE else entry
 
-        monkeypatch.setattr(scene_service, "_all_suites", with_workspace)
+        monkeypatch.setattr(scene_service, "_gate_entry", with_workspace)
         monkeypatch.setattr(scene_service, "_workspace_switched_off", lambda workspace_id: workspace_id == "demo_ui")
         block = await scene_service.runtime_block(SUITE)
         assert block is not None and block[1] == "scene_disabled", block
+
+
+async def test_sm52_the_page_gate_reads_its_suite_again_only_when_its_files_move(scene_root, secrets, monkeypatch):
+    """12.01: every request a scene page sends runs this gate, which listed every suite (each one's
+    manifest, every workspace folder, every instance) and scanned every plugin's files again each
+    time.  It reads the suite asked about (flocks.hub.catalog.scene_suite), again only when a file
+    that suite or its parts are read from moved -- whoever moved it, telling the catalog nothing --
+    and not because another plugin's files did."""
+    from flocks.contracts.webui.store import WebUIPagesStore
+    from flocks.hub import catalog, local
+    from flocks.hub.scenes import service as scene_service
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    await _left_waiting()
+
+    def listed(*_args, **_kwargs):
+        raise AssertionError("the gate lists every suite or workspace")
+
+    monkeypatch.setattr(scene_service, "_all_suites", listed)
+    monkeypatch.setattr(WebUIPagesStore, "list_workspaces", listed)
+    scans: list[int] = []
+    readings: list[int] = []
+    real_scan, real_reading = catalog._catalog_entries_cache_key, catalog._read_scene_view
+    monkeypatch.setattr(catalog, "_catalog_entries_cache_key", lambda: scans.append(1) or real_scan())
+    monkeypatch.setattr(catalog, "_read_scene_view", lambda: readings.append(1) or real_reading())
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
+    assert len(readings) == 1
+    scanned = len(scans)
+    for _ in range(5):
+        assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
+    assert len(readings) == 1 and len(scans) == scanned  # no scan of every plugin per request
+    # Another plugin added beside the suite's own: not looked at.
+    other = local.install_dir("skill", "unrelated-skill", "global")
+    other.mkdir(parents=True)
+    (other / "SKILL.md").write_text("---\nname: unrelated-skill\ndescription: x\n---\n", encoding="utf-8")
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
+    assert len(readings) == 1
+    # A part's manifest removed in place (its folder stays), with no one telling the catalog.
+    manifest = Path(local.get_record("skill", SKILL).installPath) / "SKILL.md"
+    kept = manifest.read_bytes()
+    manifest.unlink()
+    try:
+        assert (await scene_service.runtime_block(SUITE))[1] == "scene_incomplete"
+        assert len(readings) == 2
+    finally:
+        manifest.write_bytes(kept)
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
+    assert len(readings) == 3
+
+
+async def test_sm53_a_dependency_deleted_from_its_own_page_closes_the_gate_at_once(scene_root, secrets):
+    """The skill, workflow, agent and tool pages remove a plugin without telling the catalog: they
+    delete its folder and its record.  The gate sees the scene incomplete on the first request
+    after, and complete again on the first one after the skill is back."""
+    import shutil
+
+    from flocks.hub import local
+    from flocks.hub.scenes import service as scene_service
+    from flocks.server.routes import skill as skill_routes
+
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    await _left_waiting()
+    skills = FastAPI()
+    skills.include_router(skill_routes.router)
+    skills.dependency_overrides[require_user] = lambda: ADMIN
+    record = local.get_record("skill", SKILL)
+    folder = Path(record.installPath)
+    kept = folder.with_name(".kept-" + SKILL)
+    shutil.copytree(folder, kept)
+    clear_catalog_caches()
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
+    async with AsyncClient(transport=ASGITransport(app=skills), base_url="http://test") as client:
+        assert (await client.delete(f"/skills/{SKILL}")).status_code == 204
+    assert not folder.exists() and local.get_record("skill", SKILL) is None
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_incomplete"
+    # Put back as an install does: the folder, then its record.
+    kept.rename(folder)
+    local.save_installed_record(record)
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
+
+
+async def test_sm54_a_tool_part_losing_the_last_payload_below_its_folder_closes_the_gate_at_once(scene_root, secrets):
+    """A tool is installed while a payload is anywhere below its folder (local.has_install_payload).
+    The last one removed from a subfolder -- the tool's folder and record kept, no one telling the
+    catalog -- leaves the scene incomplete on the first request after; one put back there completes
+    it on the first request after."""
+    from flocks.hub import local
+    from flocks.hub.scenes import service as scene_service
+
+    tool = "demo-tool"
+    async with _client() as client:
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+    await _left_waiting()
+    # The suite also needs a tool, installed here with its payload in a subfolder.
+    manifest_file = scene_root / "plugins/components" / SUITE / "manifest.json"
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    manifest["components"].append({"type": "tool", "id": tool})
+    manifest_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    tool_manifest = _manifest("tool", tool, entrypoints=["nested/query.py"])
+    (scene_root / "plugins/tools" / tool).mkdir(parents=True)
+    (scene_root / "plugins/tools" / tool / "manifest.json").write_text(json.dumps(tool_manifest, ensure_ascii=False), encoding="utf-8")
+    index = json.loads((scene_root / "index.json").read_text(encoding="utf-8"))
+    index["plugins"].append({key: tool_manifest[key] for key in ("id", "type", "name", "nameCn", "version", "category", "tags", "useCases", "trust", "edition")}
+                            | {"manifestPath": f"plugins/tools/{tool}/manifest.json"})
+    (scene_root / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+    folder = local.install_dir("tool", tool)
+    payload = folder / "nested" / "query.py"
+    payload.parent.mkdir(parents=True)
+    payload.write_text("# demo tool\n", encoding="utf-8")
+    local.save_installed_record(local.make_record(plugin_type="tool", plugin_id=tool, version="1.0.0",
+                                                  source="bundled:fixture", install_path=folder))
+    clear_catalog_caches()
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
+    payload.unlink()  # the tool's folder does not move; its subfolder does
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_incomplete"
+    (payload.parent / "restored.py").write_text("# demo tool\n", encoding="utf-8")
+    assert (await scene_service.runtime_block(SUITE))[1] == "scene_not_configured"
 
 
 def _add_scene(root: Path, suite_id: str) -> None:
@@ -2446,12 +2574,12 @@ async def test_sm35_the_workspace_asked_for_is_the_one_checked(scene_root, monke
     from flocks.hub.scenes import service as scene_service
     from flocks.server.routes import webui as webui_routes
 
-    async def installed_suites():
+    async def installed_suite(suite_id):
         from types import SimpleNamespace
 
-        return [SimpleNamespace(id=SUITE, installed=True, state="installed", workspaceId="first_ui")]
+        return SimpleNamespace(installed=True, state="installed", workspaceId="first_ui") if suite_id == SUITE else None
 
-    monkeypatch.setattr(scene_service, "_all_suites", installed_suites)
+    monkeypatch.setattr(scene_service, "_gate_entry", installed_suite)
     monkeypatch.setattr(scene_service, "_workspace_switched_off", lambda workspace_id: workspace_id == "second_ui")
     closed = await webui_routes._closed_scene_workspaces({"first_ui", "second_ui"}, {"first_ui": SUITE, "second_ui": SUITE})
     assert set(closed) == {"second_ui"} and closed["second_ui"][1] == "scene_disabled", closed
@@ -2521,8 +2649,8 @@ def test_sm35_an_installed_suite_whose_manifest_is_unreadable_still_owns_its_wor
     installed = tmp_path / "installed-suite"
     installed.mkdir()
     (installed / "component.json").write_text(json.dumps({"id": "sealed-suite", "components": [{"type": "webui", "id": "sealed_ui"}]}), encoding="utf-8")
-    entries = [SimpleNamespace(type="component", id="sealed-suite", installPath=str(installed)),
-               SimpleNamespace(type="component", id="announced-suite", installPath=None)]
+    entries = [SimpleNamespace(type="component", id="sealed-suite", installPath=str(installed), state="installed", guidedInstall=None),
+               SimpleNamespace(type="component", id="announced-suite", installPath=None, state="available", guidedInstall=None)]
     monkeypatch.setattr(catalog, "_catalog_entries_snapshot", lambda: entries)
 
     def unreadable(_kind, _plugin_id):
@@ -2761,7 +2889,7 @@ def test_sm35_an_installed_workspace_keeps_its_suite_when_a_newer_version_ships_
     installed = tmp_path / "installed-suite"
     installed.mkdir()
     (installed / "component.json").write_text(json.dumps({"id": "moving-suite", "components": [{"type": "webui", "id": "old_ui"}]}), encoding="utf-8")
-    monkeypatch.setattr(catalog, "_catalog_entries_snapshot", lambda: [SimpleNamespace(type="component", id="moving-suite", installPath=str(installed))])
+    monkeypatch.setattr(catalog, "_catalog_entries_snapshot", lambda: [SimpleNamespace(type="component", id="moving-suite", installPath=str(installed), state="installed", guidedInstall=None)])
     monkeypatch.setattr(catalog, "load_manifest", lambda _kind, _plugin_id: SimpleNamespace(components=[SimpleNamespace(type="webui", id="new_ui")]))
     assert catalog.scene_suite_workspace_owners() == {"old_ui": "moving-suite", "new_ui": "moving-suite"}
 
@@ -2978,13 +3106,13 @@ async def test_sm42_the_gate_reads_its_state_as_of_one_moment(scene_root, monkey
     await scene_store.update_instance(SUITE, lambda _current: SceneInstance(suiteId=SUITE, configState="validated"))
     reads: list[int] = []
 
-    async def suites():
+    async def suite(suite_id):
         reads.append(1)
         if len(reads) == 1:
             await scene_store.update_instance(SUITE, lambda current: current.model_copy(update={"configState": "failed"}))
-        return [SimpleNamespace(id=SUITE, installed=True, state="installed", workspaceId=None)]
+        return SimpleNamespace(installed=True, state="installed", workspaceId=None)
 
-    monkeypatch.setattr(scene_service, "_all_suites", suites)
+    monkeypatch.setattr(scene_service, "_gate_entry", suite)
     block = await scene_service.runtime_block(SUITE)
     assert block is not None and block[1] == "scene_not_configured", block
     assert len(reads) == 2
@@ -3193,7 +3321,7 @@ def test_sm44_an_installed_suite_without_its_manifest_or_copy_keeps_its_workspac
 
     from flocks.hub import catalog, local
 
-    entries = [SimpleNamespace(type="component", id="sealed-suite", installPath=None)]
+    entries = [SimpleNamespace(type="component", id="sealed-suite", installPath=None, state="available", guidedInstall=None)]
     monkeypatch.setattr(catalog, "_catalog_entries_snapshot", lambda: entries)
 
     def unreadable(_kind, _plugin_id):
