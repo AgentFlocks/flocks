@@ -307,6 +307,8 @@ export interface SessionChatProps {
   model?: { providerID: string; modelID: string } | null;
   /** Execution mode to include in prompt and queue requests. */
   executionMode?: SessionExecutionMode;
+  /** Reasoning effort sent with prompts, queued prompts and commands (as `variant`); none keeps the model's setting. */
+  reasoningEffort?: string | null;
   /** Called after a prompt using the current execution mode is accepted. */
   onExecutionModeAccepted?: (mode: SessionExecutionMode) => void;
   /** Persist Auto failover before sending through an existing session. */
@@ -1997,6 +1999,7 @@ export default function SessionChat({
   agentName,
   model,
   executionMode = 'build',
+  reasoningEffort = null,
   onExecutionModeAccepted,
   modelAuto = false,
   display,
@@ -3957,6 +3960,7 @@ export default function SessionChat({
         arguments: args,
         agent: agentName,
         messageID: messageId,
+        ...(reasoningEffort ? { variant: reasoningEffort } : {}),
       });
       if (command === 'goal' && args.trim()) {
         goalHydrationVersionRef.current += 1;
@@ -4044,6 +4048,7 @@ export default function SessionChat({
       if (model) payload.model = model;
       if (options?.displayText) payload.displayText = options.displayText;
       payload.executionMode = promptExecutionMode;
+      if (reasoningEffort) payload.variant = reasoningEffort;
 
       uploadSubmission?.start();
       await client.post(`/api/session/${sessionId}/prompt_async`, payload);
@@ -4101,6 +4106,7 @@ export default function SessionChat({
         ...(model ? { model } : {}),
         ...(options?.displayText ? { displayText: options.displayText } : {}),
         executionMode: promptExecutionMode,
+        ...(reasoningEffort ? { variant: reasoningEffort } : {}),
       });
       // Acceptance transfers ownership before the queue refresh or a parent
       // callback can switch/unmount this composer.
@@ -4295,6 +4301,7 @@ export default function SessionChat({
       try {
         const result = await client.post(`/api/session/${targetSessionId}/command`, {
           command: parsed.command, arguments: parsed.args,
+          ...(reasoningEffort ? { variant: reasoningEffort } : {}),
         }, { timeout: 0 });
         if (activeControlSession.current !== targetSessionId) return;
         if (result.data.action === 'fork') {

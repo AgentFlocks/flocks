@@ -161,6 +161,37 @@
     "contextUnknown": "Context window: Unknown",
     "addModel": "Add model"
   },
+  "reasoningPicker": {
+    "title": "Reasoning effort",
+    "hint": "This session only",
+    "offStillApplies": "Reasoning is off, but this model still sends the level chosen here",
+    "chip": "Effort: {{level}}",
+    "chipTitle": "Reasoning effort: {{level}} (chosen for this session)",
+    "chipTitleFollow": "Reasoning effort: {{level}} (the model's setting)",
+    "follow": "Use the model's setting",
+    "followDescription": "Now {{level}}; change under Models",
+    "off": "Off",
+    "offTitle": "Reasoning is off for this model, so the effort has no effect. Turn reasoning on under Models to choose one.",
+    "pinned": "Fixed",
+    "pinnedTitle": "This model's extra_body fixes reasoning_effort at {{level}}, and every request sends that; it can't be chosen here.",
+    "pinnedEmptyTitle": "This model's extra_body sets reasoning_effort to an empty value, and every request sends that; it can't be chosen here.",
+    "levels": {
+      "minimal": "Minimal",
+      "low": "Low",
+      "medium": "Medium",
+      "high": "High",
+      "xhigh": "Extra high",
+      "max": "Max"
+    },
+    "descriptions": {
+      "minimal": "Barely thinks; fastest replies",
+      "low": "Thinks a little; faster replies",
+      "medium": "Balances speed and quality",
+      "high": "Thinks it through; for complex tasks",
+      "xhigh": "Thinks longer; more tokens",
+      "max": "Thinks longest; most tokens"
+    }
+  },
   "welcome": {
     "title": "Start a new conversation",
     "description": "AI-native security operations assistant — threat analysis, incident response, and security orchestration",

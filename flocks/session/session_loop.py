@@ -3320,6 +3320,13 @@ class SessionLoop:
                                 if getattr(last_user, "executionMode", None)
                                 else {}
                             ),
+                            # Likewise the turn's reasoning effort, for
+                            # plan_exit's switch to Build to copy.
+                            **(
+                                {"variant": last_user.variant}
+                                if getattr(last_user, "variant", None)
+                                else {}
+                            ),
                             synthetic=True,
                             part_metadata={
                                 "goalContinuation": True,

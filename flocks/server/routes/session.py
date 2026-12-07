@@ -3161,7 +3161,13 @@ class PromptRequest(BaseModel):
     mockReply: Optional[str] = Field(None, description="Inject a mock assistant message after noReply user message")
     tools: Optional[Dict[str, bool]] = Field(None, description="Tool settings (deprecated)")
     system: Optional[str] = Field(None, description="System prompt override")
-    variant: Optional[str] = Field(None, description="Model variant")
+    variant: Optional[str] = Field(
+        None,
+        description=(
+            "Reasoning effort for this turn (minimal, low, medium, high, xhigh, max); "
+            "any other value keeps the model's configured level"
+        ),
+    )
     execution_mode: SessionExecutionMode = Field(
         SessionExecutionMode.BUILD,
         alias="executionMode",
@@ -4991,6 +4997,11 @@ async def _process_session_message_impl(
     display_metadata = display_metadata or None
 
     _is_no_reply = bool(request.noReply)
+    # The reasoning effort picked for this turn; the runner reads it back from
+    # the message (a name that is no level is not kept).
+    from flocks.provider.options import normalize_reasoning_effort
+
+    turn_reasoning_effort = normalize_reasoning_effort(getattr(request, "variant", None))
     user_message = await _persist_active_session_write(
         sessionID,
         lambda: Message.create(
@@ -5001,6 +5012,7 @@ async def _process_session_message_impl(
             time={"created": now_ms},
             agent=agent_name,
             model={"providerID": provider_id, "modelID": model_id},
+            variant=turn_reasoning_effort,
             executionMode=request.execution_mode,
             system=request.system,
             part_id=user_part_id,
@@ -5891,6 +5903,7 @@ async def _dispatch_sse_input(sessionID: str, session, event, working_directory:
         agent_override: Optional[str] = None,
         ignored: Optional[bool] = None,
     ) -> str:
+        from flocks.provider.options import normalize_reasoning_effort
         from flocks.session import turn_receipt
 
         now_ms = int(_time.time() * 1000)
@@ -5909,6 +5922,7 @@ async def _dispatch_sse_input(sessionID: str, session, event, working_directory:
                 agent=message_agent,
                 executionMode=event.execution_mode,
                 **({"model": model_info} if model_info else {}),
+                variant=normalize_reasoning_effort(event.variant),
                 ignored=ignored,
                 part_id=user_part_id,
             ),
@@ -6471,7 +6485,10 @@ class CommandRequest(BaseModel):
     messageID: Optional[str] = Field(None, description="Message ID")
     agent: Optional[str] = Field(None, description="Agent name")
     model: Optional[str] = Field(None, description="Model string (provider/model)")
-    variant: Optional[str] = Field(None, description="Model variant")
+    variant: Optional[str] = Field(
+        None,
+        description="Reasoning effort for the turn the command starts (see PromptRequest.variant)",
+    )
     parts: Optional[List[Dict[str, Any]]] = Field(None, description="Additional parts")
     turn_id: Optional[str] = Field(
         None,
@@ -6548,7 +6565,7 @@ async def send_session_command(sessionID: str, request: CommandRequest, http_req
             return {"status": "accepted", "sessionID": child.id, "action": "btw"}
         if not text:
             raise HTTPException(status_code=400, detail=f"/{request.command} requires a message")
-        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model)
+        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model, variant=request.variant)
         if request.command == "insert":
             prompt.parts[0]["metadata"] = {"insertPending": True}
             # The direct message path persists now; the existing loop detects it

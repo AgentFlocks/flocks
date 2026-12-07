@@ -981,29 +981,38 @@ class SessionRunner:
             return False
         return any(getattr(part, "type", None) in ("text", "file") for part in parts)
 
+    async def _deciding_user_message(
+        self,
+        last_user: MessageInfo,
+        messages: Optional[List[MessageInfo]],
+    ) -> MessageInfo:
+        """The user message whose choices a step runs with.
+
+        The newest one that decides (_decides_execution_mode); it gives the
+        step its execution mode and its reasoning-effort choice (``variant``).
+        A message the system appended after the user queued a new one (a
+        DSML resend, a compaction or goal follow-up, a sub-agent's report)
+        copied the older turn's choices; the user's newer message wins, so a
+        Plan request is never run in an older turn's Build mode.  Without any
+        such message, ``last_user`` itself.
+        """
+        if await self._decides_execution_mode(last_user):
+            return last_user
+        for message in reversed(messages or []):
+            if self._message_role_value(message) != "user" or message.id == last_user.id:
+                continue
+            if await self._decides_execution_mode(message):
+                return message
+        return last_user
+
     async def _step_execution_mode(
         self,
         last_user: MessageInfo,
         messages: Optional[List[MessageInfo]],
     ) -> SessionExecutionMode:
-        """The execution mode a step runs in.
-
-        The newest user message that decides it (_decides_execution_mode).
-        A message the system appended after the user queued a new one (a
-        DSML resend, a compaction or goal follow-up, a sub-agent's report)
-        copied the older turn's mode; the user's newer message wins, so a Plan
-        request is never run in an older turn's Build mode.  Without any such
-        message the step keeps ``last_user``'s own mode.
-        """
-        mode = runtime_execution_mode(getattr(last_user, "executionMode", None))
-        if await self._decides_execution_mode(last_user):
-            return mode
-        for message in reversed(messages or []):
-            if self._message_role_value(message) != "user" or message.id == last_user.id:
-                continue
-            if await self._decides_execution_mode(message):
-                return runtime_execution_mode(getattr(message, "executionMode", None))
-        return mode
+        """The execution mode a step runs in: its deciding message's (_deciding_user_message)."""
+        deciding = await self._deciding_user_message(last_user, messages)
+        return runtime_execution_mode(getattr(deciding, "executionMode", None))
 
     @staticmethod
     def _execution_mode_from_messages(
@@ -1946,8 +1955,14 @@ class SessionRunner:
     ) -> StepResult:
         """Process a single step in the loop with retry logic."""
         self._attempt_state = LlmAttemptState()
-        turn_execution_mode = await self._step_execution_mode(last_user, messages)
+        from flocks.provider.options import normalize_reasoning_effort
+
+        deciding_user = await self._deciding_user_message(last_user, messages)
+        turn_execution_mode = runtime_execution_mode(getattr(deciding_user, "executionMode", None))
         self._turn_execution_mode = turn_execution_mode
+        # The reasoning effort the user picked in the composer for this turn;
+        # None keeps the model's configured level.
+        self._turn_reasoning_effort = normalize_reasoning_effort(getattr(deciding_user, "variant", None))
         from flocks.project.instance import Instance
 
         self._turn_plan_file = session_plan_file(
@@ -4839,7 +4854,13 @@ class SessionRunner:
         
         # Build provider options (thinking / reasoning / max_tokens)
         from flocks.provider.options import build_provider_options
-        provider_options = build_provider_options(self.provider_id, self.model_id)
+        # A turn without its own choice builds exactly the request it built before.
+        turn_reasoning_effort = getattr(self, "_turn_reasoning_effort", None)
+        provider_options = build_provider_options(
+            self.provider_id,
+            self.model_id,
+            **({"turn_reasoning_effort": turn_reasoning_effort} if turn_reasoning_effort else {}),
+        )
         provider_tools = None if self._should_use_text_tool_call_mode() else (tools if tools else None)
 
         # Clean up any leftover reasoning state from a previous (failed) call

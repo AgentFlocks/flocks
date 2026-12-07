@@ -29,6 +29,7 @@ import { useLocation, useNavigate, useSearchParams, useParams } from 'react-rout
 import SceneUseDock from '@/features/scene/SceneUseDock';
 import { sceneUseState } from '@/pages/SceneSuites/useScene';
 import SessionComposerMenu, { SessionComposerMenuHeader, SessionModeOption } from './SessionComposerMenu';
+import ReasoningEffortPicker from './ReasoningEffortPicker';
 import { sessionPath } from '@/utils/sessionUrl';
 import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
@@ -88,6 +89,14 @@ import {
   type PersistentSessionExecutionMode,
   type SessionExecutionMode,
 } from '@/utils/sessionExecutionMode';
+import {
+  promoteDraftReasoningEffort,
+  readSessionReasoningEffort,
+  sendableReasoningEffort,
+  writeSessionReasoningEffort,
+  type ReasoningEffortChoice,
+} from '@/utils/sessionReasoningEffort';
+import { useModelReasoningEffort } from '@/hooks/useModelReasoningEffort';
 
 const LAST_SELECTED_SESSION_STORAGE_KEY = 'flocks:last-selected-session';
 const SESSION_PAGE_VISITED_STORAGE_KEY = 'flocks:sessions:visited';
@@ -518,6 +527,10 @@ export default function SessionPage() {
     () => readSessionExecutionMode(null),
   );
   const [showExecutionModeOptions, setShowExecutionModeOptions] = useState(false);
+  // The composer's reasoning effort for this session; null follows the model's setting.
+  const [reasoningEffortChoice, setReasoningEffortChoice] = useState<ReasoningEffortChoice>(
+    () => readSessionReasoningEffort(null),
+  );
   const executionModeSelectorRef = useRef<HTMLDivElement>(null);
   const executionModeHandoffRef = useRef<{
     sessionId: string;
@@ -781,6 +794,12 @@ export default function SessionPage() {
       ? { providerID: selectedModelOption.providerID, modelID: selectedModelOption.modelID }
       : null;
   const effectiveSupportsVision = effectiveModelOption?.supportsVision ?? supportsVision;
+  const {
+    options: reasoningEffortOptions,
+    refresh: refreshReasoningEffortOptions,
+  } = useModelReasoningEffort(effectiveModelOption);
+  // Sent with each prompt only when the current model offers the level and its requests would use it.
+  const promptReasoningEffort = sendableReasoningEffort(reasoningEffortChoice, reasoningEffortOptions);
   const autoStatusLabel = !autoSelectionAllowed
     ? t('modelPicker.autoUserSessionsOnly')
     : primaryModelOption
@@ -1244,6 +1263,10 @@ export default function SessionPage() {
   }, [selectedSessionId]);
 
   useEffect(() => {
+    setReasoningEffortChoice(readSessionReasoningEffort(selectedSessionId));
+  }, [selectedSessionId]);
+
+  useEffect(() => {
     // Do not reuse a list-external detail after leaving its route (it may
     // have been archived or its sharing permissions may have changed).
     setSelectedSessionFallback(current => current?.id === selectedSessionId ? current : null);
@@ -1395,6 +1418,11 @@ export default function SessionPage() {
     }
   }, [selectedSessionId]);
 
+  const handleChooseReasoningEffort = useCallback((choice: ReasoningEffortChoice) => {
+    setReasoningEffortChoice(choice);
+    writeSessionReasoningEffort(selectedSessionId, choice);
+  }, [selectedSessionId]);
+
   const handleExecutionModeAccepted = useCallback((mode: SessionExecutionMode) => {
     if (mode !== 'goal') return;
     setSelectedExecutionMode(DEFAULT_SESSION_EXECUTION_MODE);
@@ -1535,6 +1563,7 @@ export default function SessionPage() {
         addSession(session);
         setSelectedSessionFallback(session);
         promoteDraftExecutionMode(main!, selectedExecutionMode === 'goal' ? DEFAULT_SESSION_EXECUTION_MODE : selectedExecutionMode);
+        promoteDraftReasoningEffort(main!, reasoningEffortChoice);
         selectSession(main);
       }
       const result = await client.post(`/api/session/${main}/command`, {
@@ -1589,8 +1618,11 @@ export default function SessionPage() {
       if (!selectedModelAuto && modelOverride) payload.model = modelOverride;
       if (options?.displayText) payload.displayText = options.displayText;
       payload.executionMode = effectiveExecutionMode;
+      if (promptReasoningEffort) payload.variant = promptReasoningEffort;
 
       await client.post(`/api/session/${newSessionId}/prompt_async`, payload);
+      // The session keeps the draft's level even if the user has moved on.
+      writeSessionReasoningEffort(newSessionId, reasoningEffortChoice);
 
       addSession(response.data);
       void fetchProjects(undefined, searchQuery).catch(() => {});
@@ -1612,6 +1644,7 @@ export default function SessionPage() {
           effectiveExecutionMode as PersistentSessionExecutionMode,
         );
       }
+      promoteDraftReasoningEffort(newSessionId, reasoningEffortChoice);
       setSelectedModelKey(selectedModelAuto ? AUTO_MODEL_KEY : null);
       setPendingOptimisticMessage({
         id: messageId,
@@ -1643,6 +1676,8 @@ export default function SessionPage() {
     searchQuery,
     selectedAgent,
     selectedExecutionMode,
+    promptReasoningEffort,
+    reasoningEffortChoice,
     selectedModelAuto,
     selectedProjectIDForCreate,
     toast,
@@ -1931,6 +1966,7 @@ export default function SessionPage() {
           }}
           agentName={selectedAgent}
           executionMode={selectedExecutionMode}
+          reasoningEffort={promptReasoningEffort}
           onExecutionModeAccepted={handleExecutionModeAccepted}
           mentionAgents={chatAgents}
           className="min-w-0 flex-1 min-h-0"
@@ -2310,7 +2346,7 @@ export default function SessionPage() {
             // The model picker gives way first on a narrow composer (its name truncates);
             // on phones the permission picker can drop to the next line (longer English labels).
             <div className="flex min-w-0 items-center gap-1 max-md:flex-wrap">
-              <div ref={modelSelectorRef} className="relative w-[132px] min-w-[72px] shrink" data-model-selector>
+              <div ref={modelSelectorRef} className="relative min-w-[72px] max-w-[132px] shrink" data-model-selector>
               <button
                 type="button"
                 onClick={() => {
@@ -2460,6 +2496,12 @@ export default function SessionPage() {
                 </SessionComposerMenu>
               )}
               </div>
+              <ReasoningEffortPicker
+                options={reasoningEffortOptions}
+                choice={reasoningEffortChoice}
+                onChoose={handleChooseReasoningEffort}
+                onOpen={refreshReasoningEffortOptions}
+              />
               <ExtensionSlot name="session.settings" context={sessionSettingsSlotContext} />
             </div>
           }
