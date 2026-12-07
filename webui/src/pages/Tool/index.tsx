@@ -59,6 +59,7 @@ import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { canDirectlyTestTool, listAllToolPages, toolAPI, Tool, ToolFixture } from '@/api/tool';
 import { mcpAPI, MCPServer } from '@/api/mcp';
 import { providerAPI } from '@/api/provider';
+import { asPluginGroupList, pluginGroupAPI } from '@/api/pluginGroups';
 import client from '@/api/client';
 import type { MCPServerDetail, MCPCredentials, MCPCredentialInput, MCPCatalogEntry, MCPCatalogCategory } from '@/types';
 import { MCPSheet, APISheet, GenerateToolSheet, MCPFormFields, buildMCPFormDataFromConfig, mcpTestFailure, mcpTestOutcome, type MCPTestResult } from './ToolSheets';
@@ -377,6 +378,9 @@ export default function ToolPage() {
     const { data } = await toolAPI.listPage({ offset: 0, limit: 1 });
     if (!data.facets.group) throw new Error(t('pluginGroups:errors.refresh'));
     if (!(data.facets.group[toolGroup] > 0)) {
+      // Nor is it gone while the page's list of groups keeps it.
+      const kept = await pluginGroupAPI.get('tool').then(({ data: list }) => !!asPluginGroupList(list)?.groups.includes(toolGroup), () => false);
+      if (kept) return;
       setToolGroup((current) => current === toolGroup ? null : current);
       setCurrentPage(1);
     }
@@ -392,9 +396,10 @@ export default function ToolPage() {
     if (!data.facets.group) throw new Error(t('pluginGroups:errors.refresh'));
     if ((data.facets.group[name] ?? 0) > 0) throw new Error(t('pluginGroups:validation.duplicate'));
   };
-  const createToolGroup = async (key: string, group: string) => {
+  const createToolGroup = async (key: string | null, group: string) => {
     await ensureNewToolGroup(group);
-    await moveToolGroup(key, group);
+    // Without a first tool only the name is checked: the group starts empty.
+    if (key !== null) await moveToolGroup(key, group);
   };
   const changeToolGroup = async (from: string, to: string | null) => {
     if (to !== null) await ensureNewToolGroup(to);
@@ -406,7 +411,11 @@ export default function ToolPage() {
     const members = hasToolInventoryFilters
       ? await listAllToolPages({ ...toolPageParams, group: from }, { requireComplete: true })
       : wholeGroup;
+    // A filter hiding every tool in it does not make the group empty: nothing changes then.
+    if (!members.length && wholeGroup.length) throw new Error(t('pluginGroups:errors.hiddenByFilter', groupNoun(t, 'tool')));
     await saveGroupItems(members.map(asGroupItem), to, saveToolGroup, reloadToolGroups, t, true, 'tool');
+    // The tools the filter hid stay in the group, under its name.
+    return members.length === wholeGroup.length;
   };
   const selectToolGroup = useCallback((name: GroupSelection) => {
     setToolGroup(name);
@@ -414,7 +423,7 @@ export default function ToolPage() {
   }, []);
   // A failed first request has no facets, not an authoritative empty inventory.
   // Do not let it clear the selected group and silently fall back to All.
-  const toolGroupNav = toolFacets.group ? <GroupNav itemKind="tool" preferenceKey={`tools.${activeTab}`} {...nativeGroupNav} items={toolGroupItems}
+  const toolGroupNav = toolFacets.group ? <GroupNav itemKind="tool" scope="tool" preferenceKey={`tools.${activeTab}`} {...nativeGroupNav} items={toolGroupItems}
     selection={toolGroup} onSelect={selectToolGroup} onMove={moveToolGroup} onCreate={createToolGroup} onRename={changeToolGroup}
     onDelete={(name) => changeToolGroup(name, null)} {...toolGroupDrag} /> : null;
 
