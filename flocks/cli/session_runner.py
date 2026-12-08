@@ -374,7 +374,7 @@ class CLISessionRunner:
         
         if not provider_id or not model_id:
             provider_id = provider_id or os.getenv("LLM_PROVIDER", "anthropic")
-            model_id = model_id or os.getenv("LLM_MODEL", "claude-sonnet-4-20250514")
+            model_id = model_id or os.getenv("LLM_MODEL", "claude-sonnet-4-6")
 
         # Resolve agent
         agent_name = self.agent_name or await Agent.default_agent()

@@ -8,7 +8,7 @@ runner.py, session_loop.py, and message.py.
 import os
 
 _DEFAULT_PROVIDER = "anthropic"
-_DEFAULT_MODEL = "claude-sonnet-4-20250514"
+_DEFAULT_MODEL = "claude-sonnet-4-6"
 
 
 def fallback_provider_id() -> str:
