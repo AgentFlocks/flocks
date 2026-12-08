@@ -256,6 +256,18 @@ async def test_channel_message_refuses_sensitive_local_media(_isolated_root: Pat
     assert result.success is False and "拒绝发送" in result.error
 
 
+@pytest.mark.parametrize(
+    "media",
+    ["config/.secret.json", "data/flocks.db", "vendor-state/keys/license.json", "~/.ssh/id_rsa", "/somewhere/server.pem"],
+)
+async def test_channel_message_refuses_sensitive_media_given_as_a_file_uri(_isolated_root: Path, media: str):
+    """The channels read a ``file://`` URI from disk like a plain path."""
+    path = Path(media).expanduser() if media.startswith(("~", "/")) else _isolated_root / media
+    result = await ToolRegistry.execute("channel_message", _ctx(), session_id="s", message="x", media=path.as_uri())
+
+    assert result.success is False and "拒绝发送" in result.error
+
+
 async def test_channel_message_still_accepts_urls_and_shareable_files(_isolated_root: Path, tmp_path: Path):
     from flocks.tool.channel import channel_message as cm
 

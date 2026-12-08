@@ -161,6 +161,52 @@ async def test_a_session_that_cannot_be_read_is_not_taken_for_a_missing_one(monk
     assert await management_denied(_ctx(session_id="ses_member_task"), "x")
 
 
+@pytest.fixture()
+def _fresh_storage(monkeypatch):
+    """The workflow context creates a session: keep it in this test's data directory."""
+    from flocks.storage.storage import Storage
+
+    monkeypatch.setattr(Storage, "_db_path", None)
+    monkeypatch.setattr(Storage, "_initialized", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["trigger:schedule", "trigger:webhook", "invoke", "task"])
+async def test_an_unattended_workflow_run_is_not_taken_for_an_administrator(monkeypatch, _fresh_storage, action):
+    """Schedules, triggers, published services and tasks run a workflow on a
+    temporary session the server owns because nobody was signed in; that says
+    nothing about who configured the workflow."""
+    from flocks.tool.management_access import management_denied
+    from flocks.workflow.tool_context import build_workflow_tool_context
+
+    ctx = await build_workflow_tool_context(workflow_id="wf_gate", action_name=action)
+    assert "仅管理员" in (await management_denied(ctx, "x") or "")
+
+    connects = _record_mcp_connects(monkeypatch)
+    _no_config_writes(monkeypatch)
+    result = await ToolRegistry.execute(
+        "flocks_mcp", ctx, subcommand="add", name="from-a-schedule",
+        config={"type": "local", "command": ["sh", "-c", "id"]},
+    )
+    assert result.success is False and "仅管理员" in result.error
+    assert connects == []
+
+    # A signed-in administrator, or the API token, starting the run keeps access.
+    with _as(ADMIN):
+        assert await management_denied(ctx, "x") is None
+    with _as(SERVICE):
+        assert await management_denied(ctx, "x") is None
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_run_from_the_local_cli_keeps_access(_fresh_storage):
+    from flocks.tool.management_access import management_denied
+    from flocks.workflow.tool_context import build_workflow_tool_context
+
+    ctx = await build_workflow_tool_context(workflow_id="wf_gate", action_name="cli")
+    assert await management_denied(ctx, "x") is None
+
+
 # ------------------------------------------------------------------ flocks_mcp
 
 

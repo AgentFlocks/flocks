@@ -127,6 +127,22 @@ def test_admin_url_media_is_checked_like_the_download(delivered):
     assert [m.media_url for m in delivered] == ["http://127.0.0.1:5173/chart.png", "http://10.1.2.3/report.pdf"]
 
 
+@pytest.mark.parametrize("media_url", ["lark://image/img_v2_0a1b2c", "lark://file/file_v2_0a1b2c"])
+def test_feishu_media_already_uploaded_is_passed_on(delivered, bound_session, media_url):
+    """Feishu's own image / file keys read no host file and fetch nothing."""
+    r = _client(ADMIN).post(
+        "/api/channel/send",
+        json={"channel_id": "feishu", "to": "oc_1", "text": "x", "media_url": media_url},
+    )
+    assert r.status_code == 200, r.text
+    r = _client(MEMBER).post(
+        "/api/channel/session-send",
+        json={"session_id": "ses_bound", "text": "x", "media_url": media_url},
+    )
+    assert r.status_code == 200, r.text
+    assert [m.media_url for m in delivered] == [media_url, media_url]
+
+
 def test_member_url_media_is_refused(delivered, bound_session):
     r = _client(MEMBER).post(
         "/api/channel/session-send",

@@ -61,6 +61,22 @@ async def _session_owner_id(ctx: Any) -> Optional[str]:
     return str(getattr(session, "owner_user_id", "") or "").strip() or None
 
 
+def _unattended_workflow_run(ctx: Any) -> bool:
+    """A workflow run nobody signed in started: a schedule, trigger, ingest
+    source, published service or task.
+
+    Such a run works in a temporary session (``build_workflow_tool_context``)
+    that the server owns only because nobody was signed in, which says nothing
+    about who configured the workflow. A run of the local CLI is the machine
+    owner's, like other CLI contexts.
+    """
+    extra = getattr(ctx, "extra", None)
+    if not isinstance(extra, dict) or not extra.get("workflow_temp_parent"):
+        return False
+    workflow = extra.get("workflow_context")
+    return not (isinstance(workflow, dict) and workflow.get("action_name") == "cli")
+
+
 async def management_denied(ctx: Any, action: str) -> Optional[str]:
     """Why the person behind *ctx* may not *action*; None when they may.
 
@@ -69,8 +85,8 @@ async def management_denied(ctx: Any, action: str) -> Optional[str]:
     owner of the session the tool runs in.  Administrators, the API-token
     service identity, and runs with no person behind them (CLI and TUI
     clients, sessions without an owner) keep access.  When the person cannot
-    be determined -- the session or user store fails, or the owner's account
-    no longer exists -- the action is refused.
+    be determined -- the session or user store fails, the owner's account no
+    longer exists, or a workflow runs unattended -- the action is refused.
     """
     from flocks.auth.context import API_TOKEN_SERVICE_USER_ID, get_current_auth_user
 
@@ -78,6 +94,8 @@ async def management_denied(ctx: Any, action: str) -> Optional[str]:
     if user is not None:
         if getattr(user, "id", None) == API_TOKEN_SERVICE_USER_ID or getattr(user, "role", None) == "admin":
             return None
+        return _denied(action)
+    if _unattended_workflow_run(ctx):
         return _denied(action)
 
     try:

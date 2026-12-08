@@ -71,6 +71,7 @@ def _signed_in_caller(request: Optional[Request]):
 
 _ADMIN_ONLY_DETAIL = "仅管理员可执行该操作"
 _WINDOWS_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+_FEISHU_MEDIA_REF_PREFIXES = ("lark://image/", "lark://file/")
 
 
 async def _authorize_caller_media(media_url: Optional[str], caller) -> Optional[str]:
@@ -88,6 +89,10 @@ async def _authorize_caller_media(media_url: Optional[str], caller) -> Optional[
     if caller is None or not media_url:
         return media_url
     value = media_url.strip()
+    if value.startswith(_FEISHU_MEDIA_REF_PREFIXES):
+        # An image or file already uploaded to Feishu, sent by its key: no
+        # host file is read and nothing is fetched.
+        return value
     try:
         scheme = "" if _WINDOWS_DRIVE_PATH.match(value) else urlparse(value).scheme.lower()
         path = None
