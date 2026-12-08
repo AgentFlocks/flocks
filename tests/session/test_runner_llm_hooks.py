@@ -1055,3 +1055,62 @@ async def test_a_sealed_agent_prompt_is_not_recorded_with_the_request(monkeypatc
                 if saved[0]["requestInput"] is not None else None)
     assert ("SEALED-PROMPT-TEXT" in str(recorded)) is not withheld
     assert "SEALED-PROMPT-TEXT" not in str(saved)  # never inside the parts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error_result", "raise", "busy", "progress_says_busy"])
+async def test_call_llm_marks_failed_single_tool_call_for_loop_guard(monkeypatch, outcome):
+    runner = _make_runner(f"ses_runner_failed_call_{outcome}")
+    store_part = AsyncMock()
+
+    async def execute(tool_name, ctx, **kwargs):
+        assert tool_name == "device_manage"
+        if outcome == "raise":
+            raise RuntimeError("device store unavailable")
+        if outcome == "error_result":
+            return ToolResult(success=False, error="action=update 至少需要提供 fields、verify_ssl 或 enabled。")
+        if outcome == "busy":  # what the MCP adapter returns while the connection pool is full
+            return ToolResult(success=False, error="All 4 conversation connections to x are in use; try again shortly",
+                              metadata={"transient": True})
+        if outcome == "progress_says_busy":  # only the final result decides
+            ctx.metadata({"metadata": {"transient": True}})
+            return ToolResult(success=False, error="device store rejected the update")
+        return ToolResult(success=True, output="updated")
+
+    monkeypatch.setattr(runner_mod, "langfuse_is_active", lambda: False)
+    monkeypatch.setattr(runner_mod.Message, "store_part", store_part)
+    monkeypatch.setattr(runner_mod.Message, "parts", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runner_mod.Message, "update", AsyncMock())
+    monkeypatch.setattr(runner_mod.HookPipeline, "has_stage_handlers", AsyncMock(return_value=False))
+    monkeypatch.setattr(runner_mod.HookPipeline, "run_tool_before", AsyncMock(return_value=None))
+    monkeypatch.setattr("flocks.provider.options.build_provider_options", lambda *_args: {})
+    monkeypatch.setattr("flocks.session.streaming.stream_processor.ToolRegistry.execute", execute)
+    monkeypatch.setattr(
+        StreamProcessor, "_resolve_sandbox_meta",
+        AsyncMock(return_value={"blocked": False, "error": None, "extra": {}}),
+    )
+
+    class Provider:
+        async def chat_stream(self, **_kwargs):
+            yield SimpleNamespace(delta="字段没带上，我再更新一次。", reasoning=None, tool_calls=None)
+            yield SimpleNamespace(delta=None, reasoning=None, tool_calls=[{
+                "index": 0,
+                "id": "call-update",
+                "function": {
+                    "name": "device_manage",
+                    "arguments": '{"action":"update","device_id":"dev-1","fields":{}}',
+                },
+            }])
+
+    result = await runner._call_llm(
+        provider=Provider(), messages=[ChatMessage(role="user", content="更新设备地址")],
+        tools=[{"type": "function", "function": {"name": "device_manage"}}],
+        agent=SimpleNamespace(name="rex"), assistant_msg=SimpleNamespace(id="msg_failed_call"),
+    )
+
+    assert result.content.strip() == "字段没带上，我再更新一次。"
+    assert [call.name for call in result.tool_calls] == ["device_manage"]
+    # A moment of being busy is worth retrying as is; the registry's repeated-failure
+    # switch leaves it out as well.
+    assert result._failed_tool_call is (outcome in ("error_result", "raise", "progress_says_busy"))
+    assert result._successful_sleep is False
