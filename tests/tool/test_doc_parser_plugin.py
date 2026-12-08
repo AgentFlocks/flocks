@@ -110,6 +110,51 @@ async def test_doc_parser_rejects_unsupported_file(tmp_path, doc_parser_module):
     assert "Unsupported file type" in (result.error or "")
 
 
+@pytest.mark.parametrize(
+    ("sample", "stored_as"),
+    [
+        ("sample.docx", "upl_123"),
+        ("sample.pdf", "upl_report"),
+        ("sample.xlsx", "upl_sheet.bin"),
+        ("sample.docx", "renamed.doc"),
+        ("sample.html", "upl_page"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_doc_parser_picks_the_parser_from_the_content(tmp_path, doc_parser_module, sample, stored_as):
+    """Uploads may have no extension or a wrong one: the bytes decide."""
+    source = tmp_path / sample
+    create_sample_file(source)
+    upload = tmp_path / stored_as
+    upload.write_bytes(source.read_bytes())
+
+    output = tmp_path / "out.md"
+    result = await doc_parser_module.doc_parser(
+        ToolContext(session_id="test", message_id="test"), input_path=str(upload), output_path=str(output),
+    )
+
+    assert result.success is True, result.error
+    assert expected_text_for_suffix(source.suffix) in output.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_doc_parser_says_what_an_unsupported_file_holds(tmp_path, doc_parser_module):
+    disguised = tmp_path / "report.pdf"
+    disguised.write_text("only plain text", encoding="utf-8")
+    result = await doc_parser_module.doc_parser(
+        ToolContext(session_id="test", message_id="test"), input_path=str(disguised),
+    )
+    assert result.success is False
+    assert "report.pdf holds text" in result.error and "read tool" in result.error
+
+    image = tmp_path / "scan.docx"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    result = await doc_parser_module.doc_parser(
+        ToolContext(session_id="test", message_id="test"), input_path=str(image),
+    )
+    assert result.success is False and "holds PNG image" in result.error
+
+
 def test_normalize_markdown_preserves_fenced_code_block(doc_parser_module):
     normalized = doc_parser_module._normalize_markdown(
         "```python\n    print(1)\n\n    print(2)\n```\n"

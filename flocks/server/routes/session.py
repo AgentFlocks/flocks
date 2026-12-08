@@ -127,6 +127,25 @@ def _materialize_data_url_part(
         return data_url
 
 
+async def _stored_attachment_mime(session_id: str, url: str, filename: Optional[str], fallback: str) -> str:
+    """The type of an attachment stored in this Session's uploads, found in its bytes.
+
+    A client's MIME type comes from the file name; it is kept only for parts
+    that are not stored here (or cannot be read).
+    """
+    from flocks.session.files import session_upload_part_path
+    from flocks.utils.content_type import detect_path
+
+    path = session_upload_part_path(session_id, SimpleNamespace(url=url))
+    if path is None:
+        return fallback
+    try:
+        found = await asyncio.to_thread(detect_path, path, filename=filename or None)
+    except OSError:
+        return fallback
+    return found.mime
+
+
 def _context_usage_cache_key(session_id: str, session: SessionModel) -> Tuple[str, int]:
     return session_id, int(getattr(session.time, "updated", 0) or 0)
 
@@ -1957,23 +1976,31 @@ async def get_session_context_file(sessionID: str, resourceID: str, request: Req
     from flocks.session.files import session_resource_metadata
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
-    return session_resource_metadata(resource)
+    return await asyncio.to_thread(session_resource_metadata, resource)
 
 
 @router.get("/{sessionID}/context/files/{resourceID}/content", summary="Read Session Context text file")
 async def read_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _max_read_bytes, _read_text_preview_sync
+    from flocks.session.files import read_upload_text_preview
     from flocks.workspace.manager import WorkspaceManager
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
-    if not WorkspaceManager.is_text_file(resource.path):
-        raise HTTPException(status_code=415, detail="File type is not supported for text preview")
     max_bytes = _max_read_bytes()
-    content, truncated = await asyncio.to_thread(
-        _read_text_preview_sync,
-        resource.path,
-        max_bytes,
-    )
+    if resource.origin == "user_upload":
+        # Uploads are text when their bytes are, in whatever encoding.
+        try:
+            content, truncated = await asyncio.to_thread(read_upload_text_preview, resource, max_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=415, detail=str(exc)) from exc
+    else:
+        if not WorkspaceManager.is_text_file(resource.path):
+            raise HTTPException(status_code=415, detail="File type is not supported for text preview")
+        content, truncated = await asyncio.to_thread(
+            _read_text_preview_sync,
+            resource.path,
+            max_bytes,
+        )
     return {
         "resourceID": resource.resource_id,
         "content": content,
@@ -1986,8 +2013,13 @@ async def read_session_context_file(sessionID: str, resourceID: str, request: Re
 @router.get("/{sessionID}/context/files/{resourceID}/preview", summary="Preview Session Context file")
 async def preview_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _inline_preview_response
+    from flocks.session.files import upload_content_type
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
+    if resource.origin == "user_upload":
+        # Served as what the bytes are: a renamed page is never sent as an image.
+        found = await asyncio.to_thread(upload_content_type, resource)
+        return _inline_preview_response(resource.path, media_type=found.mime if found else "application/octet-stream")
     return _inline_preview_response(resource.path)
 
 
@@ -5126,7 +5158,7 @@ async def _process_session_message_impl(
                 await _store_materialized_part(url)
             file_part_id = raw_part.get("id") or upload_id or Identifier.create("part")
             async def persist_file_part():
-                nonlocal url, source
+                nonlocal url, source, mime
                 from flocks.session.files import (
                     bind_staged_chat_upload,
                     move_stored_upload,
@@ -5146,6 +5178,7 @@ async def _process_session_message_impl(
                             await move_stored_upload(original, target)
                         url = target.as_uri()
                         source = {"root": "session-upload", "path": target.name}
+                    mime = await _stored_attachment_mime(sessionID, url, raw_part.get("filename"), mime)
                     file_part = FilePart(
                         id=file_part_id,
                         sessionID=sessionID,

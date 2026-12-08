@@ -115,9 +115,10 @@ from flocks.utils.langfuse import (
 )
 from flocks.storage.file_mirror import readable_url
 from flocks.session.utils.file_extractor import (
-    read_file_part_bytes,
-    is_text_extractable_mime,
-    extract_file_text,
+    MESSAGE_TEXT_BUDGET,
+    attachment_input,
+    describe_reference,
+    sent_as_image,
 )
 from flocks.session.execution_mode import (
     SessionExecutionMode,
@@ -1313,103 +1314,79 @@ class SessionRunner:
         mime: str,
         filename: str,
         url: str,
-    ) -> None:
-        """Append an appropriate content block for *url* into *blocks*.
+        text_budget: int = MESSAGE_TEXT_BUDGET,
+    ) -> int:
+        """Append how the model gets the attachment at *url*; return the characters inlined.
 
-        Images are embedded as base64 for multimodal-capable providers; other
-        file types are extracted as text. We *never* spill a raw ``data:`` URL
-        into the text fallback — doing so previously caused OpenAI to tokenize
-        the entire base64 payload (~250k tokens for a single screenshot,
-        blowing past the model's context window).
+        What the file is comes from its bytes (``mime`` is what the client
+        said): images providers accept are embedded as base64, text in any
+        encoding and PDFs with a text layer are inlined within *text_budget*,
+        and everything else is referenced by its local path so a tool can open
+        it. A raw ``data:`` URL is *never* spilled into the text -- doing so
+        once made OpenAI tokenize a whole screenshot (~250k tokens). Reads
+        files: call it off the event loop.
         """
-        is_image = mime.startswith("image/")
-        multimodal_ok = self._supports_multimodal_user_content()
+        attachment = attachment_input(url=url, filename=filename, text_budget=text_budget)
 
         log.info("runner.file_part.dispatch", {
             "provider_id": self.provider_id,
             "model_id": self.model_id,
             "mime": mime,
+            "content_mime": attachment.found.mime if attachment.found else None,
             "filename": filename,
-            "is_image": is_image,
-            "multimodal_supported": multimodal_ok,
+            "as": attachment.kind,
+            "multimodal_supported": self._supports_multimodal_user_content(),
             "url_scheme": url.split(":", 1)[0] if url else None,
             "url_size": len(url),
         })
 
-        # For images we ALWAYS try the multimodal path first, regardless of
-        # provider whitelist. The whitelist guards against silently degrading
-        # to a text fallback that would tokenize the entire base64 payload —
-        # but since fallback now never embeds the URL, "force-try multimodal"
-        # is strictly safer: providers that genuinely cannot handle ``image``
-        # blocks will surface a precise error, which is far better UX than a
-        # 250k-token context_length_exceeded error.
-        if is_image:
+        # Images ALWAYS take the multimodal path, regardless of the provider
+        # whitelist: providers that cannot handle ``image`` blocks surface a
+        # precise error, which beats a context_length_exceeded one.
+        if attachment.kind == "image":
             import base64 as _b64
-            data = read_file_part_bytes(url)
-            if data:
-                # A directory upload may contain identically named images.
-                # Keep its relative path beside the image in the model input.
-                # Browser paths use '/', but other clients may send Windows '\\'.
-                if filename and ("/" in filename or "\\" in filename):
-                    label = f"[Attached image: {filename}]"
-                    blocks.append({"type": "text", "text": label})
-                    text_fallbacks.append(label)
-                blocks.append({
-                    "type": "image",
-                    "mimeType": mime,
-                    "data": _b64.b64encode(data).decode("utf-8"),
-                })
-                return
-            log.warn("runner.file_part.image_decode_failed", {
-                "provider_id": self.provider_id,
-                "filename": filename,
+            # A directory upload may contain identically named images.
+            # Keep its relative path beside the image in the model input.
+            # Browser paths use '/', but other clients may send Windows '\\'.
+            if filename and ("/" in filename or "\\" in filename):
+                label = f"[Attached image: {filename}]"
+                blocks.append({"type": "text", "text": label})
+                text_fallbacks.append(label)
+            blocks.append({
+                "type": "image",
+                "mimeType": attachment.mime,
+                "data": _b64.b64encode(attachment.data).decode("utf-8"),
             })
-            # Image bytes could not be read — fall through to placeholder
-            # (which is intentionally tiny, never the raw URL).
+            return 0
 
-        extracted_text = extract_file_text(mime=mime, filename=filename, url=url) if not is_image else None
-        if extracted_text:
-            text_fallbacks.append(extracted_text)
-            blocks.append({"type": "text", "text": extracted_text})
-            return
+        if attachment.kind == "text":
+            text_fallbacks.append(attachment.text)
+            blocks.append({"type": "text", "text": attachment.text})
+            return len(attachment.text)
 
-        # Final fallback — for images we either lack vision support or could
-        # not decode the bytes. Either way, refuse to embed the raw URL when
-        # it is a data URI; the base64 payload would otherwise be sent to the
-        # LLM as plain text and explode the prompt token count. Also clamp the
-        # placeholder to a hard byte cap as a belt-and-braces measure.
+        # A reference. It goes into the blocks as well, so a message that also
+        # carries an image still tells the model about the file.
         MAX_PLACEHOLDER_CHARS = 200
         # A local file URL is the model's only way to reach a binary
         # attachment (a sample to reverse engineer, an archive), so it is
         # kept whole; only an overlong display name is shortened.
         MAX_LOCAL_URL_CHARS = 4096
         MAX_FILENAME_CHARS = 120
-        if is_image:
-            placeholder = (
-                f"[Image: {filename} — model does not support image input; "
-                f"the image was omitted from the prompt]"
-            )
-            log.info("runner.file_part.image_skipped", {
-                "provider_id": self.provider_id,
-                "model_id": self.model_id,
-                "reason": "multimodal_unsupported" if not multimodal_ok else "decode_failed",
-                "filename": filename,
-            })
+        name = filename or "file"
+        if len(name) > MAX_FILENAME_CHARS:
+            name = name[:MAX_FILENAME_CHARS] + "…"
+        details = describe_reference(attachment)
+        title = f"File: {name} — {details}" if details else f"File: {name}"
+        safe_url = url if url and not url.startswith("data:") else ""
+        if safe_url.startswith("file:") and len(safe_url) <= MAX_LOCAL_URL_CHARS:
+            placeholder = f"[{title}]({safe_url})"
         else:
-            safe_url = url if url and not url.startswith("data:") else ""
-            if safe_url.startswith("file:") and len(safe_url) <= MAX_LOCAL_URL_CHARS:
-                # The filename is optional on file parts.
-                name = filename or "file"
-                if len(name) > MAX_FILENAME_CHARS:
-                    name = name[:MAX_FILENAME_CHARS] + "…"
-                text_fallbacks.append(f"[File: {name}]({safe_url})")
-                return
-            placeholder = (
-                f"[File: {filename}]({safe_url})" if safe_url else f"[File: {filename}]"
-            )
-        if len(placeholder) > MAX_PLACEHOLDER_CHARS:
-            placeholder = placeholder[:MAX_PLACEHOLDER_CHARS] + "…"
+            placeholder = f"[{title}]({safe_url})" if safe_url else f"[{title}]"
+            if len(placeholder) > MAX_PLACEHOLDER_CHARS:
+                placeholder = placeholder[:MAX_PLACEHOLDER_CHARS] + "…"
         text_fallbacks.append(placeholder)
+        blocks.append({"type": "text", "text": placeholder})
+        return 0
 
     @classmethod
     async def loop(cls, session_id: str) -> Optional['MessageInfo']:
@@ -4340,6 +4317,7 @@ class SessionRunner:
                 is_queued_user_turn = msg.id in queued_user_message_ids
                 user_content_parts = []
                 user_content_blocks: list[dict[str, Any]] = []
+                attachment_text_budget = MESSAGE_TEXT_BUDGET
                 for part in parts:
                     if hasattr(part, 'type'):
                         if part.type == "text" and hasattr(part, 'text'):
@@ -4363,8 +4341,11 @@ class SessionRunner:
                                 # confidently misidentify the *current* image
                                 # as one of the older ones (it would echo back
                                 # the older filename instead of describing the
-                                # newly-attached picture).
-                                if mime.startswith("image/") and not is_latest_user_turn:
+                                # newly-attached picture). What went as an image
+                                # is decided by the bytes, as on the latest turn.
+                                if not is_latest_user_turn and await asyncio.to_thread(
+                                    sent_as_image, url=url, filename=filename,
+                                ):
                                     stub = "[earlier image omitted]"
                                     user_content_parts.append(stub)
                                     user_content_blocks.append({
@@ -4372,12 +4353,14 @@ class SessionRunner:
                                         "text": stub,
                                     })
                                 else:
-                                    self._append_file_content_block(
+                                    attachment_text_budget -= await asyncio.to_thread(
+                                        self._append_file_content_block,
                                         user_content_blocks,
                                         user_content_parts,
                                         mime=mime,
                                         filename=filename,
                                         url=url,
+                                        text_budget=attachment_text_budget,
                                     )
                         elif part.type == "compaction":
                             user_content_parts.append("What did we do so far?")

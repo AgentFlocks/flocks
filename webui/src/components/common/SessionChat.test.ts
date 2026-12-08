@@ -2959,31 +2959,98 @@ describe('SessionChat composer controls', () => {
     expect(JSON.stringify(promptCall?.[1])).not.toContain('/Users/');
   });
 
-  it('attaches a reverse-engineering sample only when any file type is allowed', async () => {
-    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+  it('attaches files of any type and sends only real images inline', async () => {
+    clientPostMock.mockImplementation((url: string, form: FormData) => (url === '/api/workspace/upload'
       ? Promise.resolve({
-        data: { uploaded: [{ uploadID: 'prt-sample', name: 'rea_demo', mime: 'application/octet-stream', size: 4, is_text_file: false }] },
+        data: {
+          uploaded: form.getAll('files').map((file, index) => ({
+            uploadID: `prt-upload-${(file as File).name}-${index}`,
+            name: (file as File).name,
+            mime: 'application/octet-stream',
+            size: (file as File).size,
+            is_text_file: false,
+          })),
+        },
       })
       : Promise.resolve({ data: {} })));
-    const sample = () => new File([new Uint8Array([0xcf, 0xfa, 0xed, 0xfe])], 'rea_demo', { type: 'application/octet-stream' });
+    const sample = new File([new Uint8Array([0xcf, 0xfa, 0xed, 0xfe])], 'rea_demo', { type: 'application/octet-stream' });
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+    const realImage = new File([png], 'chart.png', { type: 'image/png' });
+    const renamedText = new File(['just text'], 'photo.png', { type: 'image/png' });
 
-    const first = render(React.createElement(SessionChat, { sessionId: 'sess-1' }));
-    const docsOnly = first.container.querySelector('input[type="file"]') as HTMLInputElement;
-    expect(docsOnly.getAttribute('accept')).toContain('.pdf');
-    fireEvent.change(docsOnly, { target: { files: [sample()] } });
-    await screen.findByText('chat.upload.invalidType');
-    expect(clientPostMock).not.toHaveBeenCalledWith('/api/workspace/upload', expect.anything(), expect.anything());
-    first.unmount();
+    const { container } = render(React.createElement(SessionChat, { sessionId: 'sess-1' }));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input.hasAttribute('accept')).toBe(false);
+    fireEvent.change(input, { target: { files: [sample, realImage, renamedText] } });
 
-    const second = render(React.createElement(SessionChat, { sessionId: 'sess-1', allowAnyUpload: true }));
-    const anyFile = second.container.querySelector('input[type="file"]') as HTMLInputElement;
-    expect(anyFile.hasAttribute('accept')).toBe(false);
-    fireEvent.change(anyFile, { target: { files: [sample()] } });
-    await waitFor(() => {
-      expect(clientPostMock).toHaveBeenCalledWith('/api/workspace/upload', expect.anything(), expect.anything());
-    });
-    expect(await screen.findByText('rea_demo')).toBeInTheDocument();
+    const uploadedNames = () => clientPostMock.mock.calls
+      .filter(([url]) => url === '/api/workspace/upload')
+      .flatMap(([, form]) => (form as FormData).getAll('files').map((file) => (file as File).name));
+    // The sample is uploaded at once; the file only named like an image follows once its bytes are read.
+    await waitFor(() => expect(uploadedNames()).toEqual(['rea_demo', 'photo.png']));
     expect(screen.queryByText('chat.upload.invalidType')).not.toBeInTheDocument();
+    await waitFor(() => {
+      const inline = Array.from(container.querySelectorAll('img')).find((img) => img.getAttribute('alt') === 'chart.png');
+      expect(inline?.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
+    });
+    expect(Array.from(container.querySelectorAll('img')).some((img) => img.getAttribute('alt') === 'photo.png')).toBe(false);
+  });
+
+  it('refuses an image under another name when the model has no vision', async () => {
+    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: {
+          uploaded: [
+            { uploadID: 'prt-shot', name: '截图', mime: 'image/png', kind: 'image', size: 16, is_text_file: false },
+            { uploadID: 'prt-notes', name: 'notes', mime: 'text/plain', kind: 'text', size: 9, is_text_file: true },
+          ],
+        },
+      })
+      : Promise.resolve({ data: {} })));
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+
+    const { container } = render(React.createElement(SessionChat, { sessionId: 'sess-1', supportsVision: false }));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File([png], '截图'), new File(['just text'], 'notes')] } });
+
+    expect(await screen.findByText('chat.upload.imageNotSupported')).toBeInTheDocument();
+    await waitFor(() => expect(clientDeleteMock).toHaveBeenCalledWith('/api/workspace/upload/chat/prt-shot'));
+    expect(clientDeleteMock).not.toHaveBeenCalledWith('/api/workspace/upload/chat/prt-notes');
+    expect(screen.getByText('notes')).toBeInTheDocument();
+  });
+
+  it('uploads a file only named like an image when the model has no vision, and refuses a real one', async () => {
+    clientPostMock.mockImplementation((url: string, form: FormData) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: {
+          uploaded: form.getAll('files').map((file, index) => ({
+            uploadID: `prt-${(file as File).name}-${index}`,
+            name: (file as File).name,
+            mime: 'text/plain',
+            kind: 'text',
+            size: (file as File).size,
+            is_text_file: true,
+          })),
+        },
+      })
+      : Promise.resolve({ data: {} })));
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+
+    const { container } = render(React.createElement(SessionChat, { sessionId: 'sess-1', supportsVision: false }));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [
+      new File(['meeting notes'], 'notes.png', { type: 'image/png' }),
+      new File([png], 'photo.png', { type: 'image/png' }),
+    ] } });
+
+    const uploadedNames = () => clientPostMock.mock.calls
+      .filter(([url]) => url === '/api/workspace/upload')
+      .flatMap(([, form]) => (form as FormData).getAll('files').map((file) => (file as File).name));
+    await waitFor(() => expect(uploadedNames()).toEqual(['notes.png']));
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('chat.upload.imageNotSupported'));
+    expect(await screen.findByText('notes.png')).toBeInTheDocument();
+    expect(screen.queryByText('photo.png')).not.toBeInTheDocument();
+    expect(screen.queryByText('chat.upload.imageNotSupported')).not.toBeInTheDocument();
   });
 
   it('lets the host take the files it handles itself, whether picked, dropped or pasted', async () => {

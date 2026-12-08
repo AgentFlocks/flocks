@@ -1185,7 +1185,7 @@ class TestMultimodalInput:
         from flocks.session.runner import SessionRunner
 
         image_path = tmp_path / "sample.png"
-        image_path.write_bytes(b"image-bytes")
+        image_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
 
         runner = SessionRunner(
             session=SimpleNamespace(id="session_1"),

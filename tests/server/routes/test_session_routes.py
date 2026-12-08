@@ -3729,6 +3729,75 @@ class TestSessionContext:
         assert download.content == b"# Paper"
 
     @pytest.mark.asyncio
+    async def test_uploads_are_typed_read_and_previewed_by_their_content(
+        self,
+        client: AsyncClient,
+        session_id: str,
+    ):
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+        uploads = {
+            "screenshot.txt": png,
+            "告警记录": "告警日志：主机外联可疑域名\n".encode("gbk"),
+            "photo.png": b"just text, not a picture\n",
+            "sample.exe": b"\x7fELF\x02\x01\x01\x00" + bytes(range(256)),
+        }
+        parts = []
+        for index, (name, body) in enumerate(uploads.items()):
+            staged = await client.post(
+                "/api/workspace/upload?purpose=chat",
+                files={"files": (name, body, "application/octet-stream")},
+            )
+            assert staged.status_code == status.HTTP_200_OK
+            result = staged.json()["uploaded"][0]
+            assert result.get("error") is None
+            parts.append({
+                "type": "file", "id": f"prt_content_{index}", "uploadID": result["uploadID"],
+                "mime": "application/octet-stream", "filename": name,
+            })
+        message = await client.post(
+            f"/api/session/{session_id}/message",
+            json={"parts": [{"type": "text", "text": "看看这些"}, *parts], "noReply": True},
+        )
+        assert message.status_code == status.HTTP_200_OK
+
+        history = await client.get(f"/api/session/{session_id}/message")
+        stored = {part["filename"]: part for item in history.json() for part in item["parts"] if part["type"] == "file"}
+        # The stored type is what the bytes are, not what the client said.
+        assert {name: part["mime"] for name, part in stored.items()} == {
+            "screenshot.txt": "image/png",
+            "告警记录": "text/plain",
+            "photo.png": "text/plain",
+            "sample.exe": "application/x-executable",
+        }
+
+        context = await client.get(f"/api/session/{session_id}/context")
+        files = {item["displayName"]: item for item in context.json()["contextFiles"]}
+        assert {name: (item["mimeType"], item["isTextFile"], item["previewStatus"]) for name, item in files.items()} == {
+            "screenshot.txt": ("image/png", False, "inline"),
+            "告警记录": ("text/plain", True, "text"),
+            "photo.png": ("text/plain", True, "text"),
+            "sample.exe": ("application/x-executable", False, "unsupported"),
+        }
+
+        def url(name: str, action: str) -> str:
+            return f"/api/session/{session_id}/context/files/{files[name]['resourceID']}/{action}"
+
+        text = await client.get(url("告警记录", "content"))
+        assert text.status_code == status.HTTP_200_OK
+        assert text.json()["content"] == "告警日志：主机外联可疑域名\n"
+        image = await client.get(url("screenshot.txt", "preview"))
+        assert image.status_code == status.HTTP_200_OK
+        assert image.headers["content-type"] == "image/png"
+        assert image.headers["x-content-type-options"] == "nosniff"
+        assert image.content == png
+        for name, action in [("photo.png", "preview"), ("sample.exe", "preview"), ("sample.exe", "content"),
+                             ("screenshot.txt", "content")]:
+            refused = await client.get(url(name, action))
+            assert refused.status_code == status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, (name, action)
+        metadata = await client.get(url("screenshot.txt", "metadata"))
+        assert metadata.json()["mimeType"] == "image/png"
+
+    @pytest.mark.asyncio
     async def test_prompt_async_preserves_upload_owner_for_background_binding(
         self,
         client: AsyncClient,
