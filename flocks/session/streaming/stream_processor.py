@@ -139,6 +139,9 @@ class ToolCallState:
     metadata: Dict[str, Any] = field(default_factory=dict)
     # Model-emitted input before any tool.execute.before hook patched ``input``
     raw_input: Optional[Dict[str, Any]] = None
+    # The final result failed with "busy for a moment" (MCP pool full); the
+    # runner's loop guard does not count a plain retry of it as a failing loop.
+    transient: bool = False
 
 
 class StreamProcessor:
@@ -1126,6 +1129,7 @@ class StreamProcessor:
             tool_state.status = "completed" if result.success else "error"
             tool_state.output = result.output if result.success else None
             tool_state.error = result.error if not result.success else None
+            tool_state.transient = not result.success and bool((result.metadata or {}).get("transient"))
             
             log.info("stream.tool_call.completed", {
                 "tool_call_id": tool_call_id,

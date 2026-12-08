@@ -363,6 +363,8 @@ class StepResult:
     text_tool_call_recovery: bool = False
     # Internal execution outcome: a sleep call alone does not prove a successful wait.
     _successful_sleep: bool = field(default=False, repr=False, compare=False)
+    # Internal execution outcome: the step's only tool call ended in error.
+    _failed_tool_call: bool = field(default=False, repr=False, compare=False)
 
 
 # Root-session categories whose model requests queue behind interactive work.
@@ -630,6 +632,7 @@ class SessionRunner:
             "last_user_id": last_user_id or "",
             "last_signature": "",
             "exact_count": 0,
+            "failed_count": 0,
         }
         self._static_cache["tool_loop_guard"] = state
         return state
@@ -676,7 +679,8 @@ class SessionRunner:
 
     def _should_warn_about_tool_loop(self, *, last_user_id: str) -> bool:
         state = self._get_tool_loop_guard_state(last_user_id=last_user_id)
-        return int(state.get("exact_count", 0)) >= max(2, REPEATED_EXACT_TOOL_CALL_HALT_THRESHOLD - 1)
+        count = max(int(state.get("exact_count", 0)), int(state.get("failed_count", 0)))
+        return count >= max(2, REPEATED_EXACT_TOOL_CALL_HALT_THRESHOLD - 1)
 
     async def _run_session_start_hook(self, agent: Any) -> None:
         """Run SessionStart after the first system prompt has been built."""
@@ -703,10 +707,12 @@ class SessionRunner:
         *,
         tool_name: str,
         count: int,
+        failed: bool = False,
     ) -> str:
+        outcome = "failed every time" if failed else "kept producing a tool-only turn"
         return (
             f"Stopped the loop because `{tool_name}` was called {count} times in a row "
-            "with the same arguments and kept producing a tool-only turn. Change strategy, "
+            f"with the same arguments and {outcome}. Change strategy, "
             "summarize the blocker, or answer directly instead of repeating the exact same call."
         )
 
@@ -856,36 +862,47 @@ class SessionRunner:
             and result.tool_calls[0].name == "sleep"
             and result._successful_sleep
         )
-        if visible_text or len(result.tool_calls) != 1 or successful_sleep:
+        failed = len(result.tool_calls) == 1 and result._failed_tool_call
+        # Two streaks of one exact call: tool-only turns (text resets it) and
+        # failures (text does not: the model narrates and retries the identical
+        # failing call; a success resets it).
+        if (visible_text and not failed) or len(result.tool_calls) != 1 or successful_sleep:
             self._reset_tool_loop_guard(last_user_id=last_user_id)
             return {"action": "allow"}
 
         tool_call = result.tool_calls[0]
         state = self._get_tool_loop_guard_state(last_user_id=last_user_id)
         signature = self._canonical_tool_signature(tool_call.name, tool_call.arguments)
+        same_call = state.get("last_signature") == signature
 
-        exact_count = 1
-        if state.get("last_signature") == signature:
-            exact_count = int(state.get("exact_count", 0)) + 1
+        exact_count = 0
+        if not visible_text:
+            exact_count = int(state.get("exact_count", 0)) + 1 if same_call else 1
+        failed_count = 0
+        if failed:
+            failed_count = int(state.get("failed_count", 0)) + 1 if same_call else 1
 
         state.update({
             "last_user_id": last_user_id,
             "last_signature": signature,
             "exact_count": exact_count,
+            "failed_count": failed_count,
         })
 
-        if exact_count >= REPEATED_EXACT_TOOL_CALL_HALT_THRESHOLD:
+        count = max(exact_count, failed_count)
+        if count >= REPEATED_EXACT_TOOL_CALL_HALT_THRESHOLD:
             return {
                 "action": "halt",
                 "reason": "repeated_exact_tool_call",
                 "tool_name": tool_call.name,
-                "count": exact_count,
+                "count": count,
+                "failed": failed_count >= REPEATED_EXACT_TOOL_CALL_HALT_THRESHOLD,
             }
-        if exact_count >= max(2, REPEATED_EXACT_TOOL_CALL_HALT_THRESHOLD - 1):
+        if count >= max(2, REPEATED_EXACT_TOOL_CALL_HALT_THRESHOLD - 1):
             return {
                 "action": "warn",
                 "tool_name": tool_call.name,
-                "exact_count": exact_count,
+                "exact_count": count,
             }
         return {"action": "allow"}
 
@@ -2440,6 +2457,7 @@ class SessionRunner:
                     halt_message = self._build_tool_loop_halt_message(
                         tool_name=str(tool_loop_guard.get("tool_name") or "tool"),
                         count=int(tool_loop_guard.get("count", 0) or 0),
+                        failed=bool(tool_loop_guard.get("failed")),
                     )
                     log.warn("runner.tool_loop_guard_halt", {
                         "tool_name": tool_loop_guard.get("tool_name"),
@@ -2447,11 +2465,31 @@ class SessionRunner:
                         "count": tool_loop_guard.get("count"),
                         "step": self._step,
                     })
-                    await Message.update(
-                        self.session.id,
-                        assistant_msg.id,
-                        content=halt_message,
+                    # MessageInfo has no text field (update(content=...) kept
+                    # nothing): store the reason as a text part, so the chat
+                    # shows why the turn ended and the next turn's model sees it.
+                    halt_ms = int(time.time() * 1000)
+                    halt_part = TextPart(
+                        id=Identifier.ascending("part"),
+                        sessionID=self.session.id,
+                        messageID=assistant_msg.id,
+                        type="text",
+                        text=halt_message,
+                        time={"start": halt_ms, "end": halt_ms},
                     )
+                    await Message.store_part(self.session.id, assistant_msg.id, halt_part)
+                    if self.callbacks.event_publish_callback:
+                        # Live clients (TUI, `flocks run`) only see parts from events.
+                        await self.callbacks.event_publish_callback("message.part.updated", {
+                            "part": {
+                                "id": halt_part.id,
+                                "messageID": halt_part.messageID,
+                                "sessionID": halt_part.sessionID,
+                                "type": "text",
+                                "text": halt_part.text,
+                                "time": {"start": halt_ms, "end": halt_ms},
+                            }
+                        })
                     result = StepResult(
                         action="stop",
                         content=halt_message,
@@ -2953,6 +2991,7 @@ class SessionRunner:
                 log.warn("runner.repeated_tool_calls_detected", {
                     "tool_name": state.get("last_signature", "").split(":", 1)[0],
                     "exact_count": state.get("exact_count", 0),
+                    "failed_count": state.get("failed_count", 0),
                     "step": self._step,
                 })
                 from flocks.session.prompt_strings import PROMPT_REPEATED_TOOL_CALLS
@@ -5775,6 +5814,13 @@ class SessionRunner:
                     len(tool_calls_for_result) == 1
                     and tool_calls_for_result[0].name == "sleep"
                     and processor.tool_calls[tool_calls_for_result[0].id].status == "completed"
+                ),
+                _failed_tool_call=(
+                    len(tool_calls_for_result) == 1
+                    and processor.tool_calls[tool_calls_for_result[0].id].status == "error"
+                    # Retrying a busy tool as is may well work; the registry's
+                    # repeated-failure switch leaves these out too.
+                    and not processor.tool_calls[tool_calls_for_result[0].id].transient
                 ),
             )
 
