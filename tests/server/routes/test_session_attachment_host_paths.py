@@ -154,3 +154,20 @@ async def test_queued_data_url_image_still_works(client: AsyncClient, monkeypatc
     image = {"type": "file", "url": "data:image/png;base64,iVBORw0KGgo=", "mime": "image/png", "filename": "a.png"}
     response = await _post(client, session_id, "member-cookie", [image], route="prompt_queue")
     assert response.status_code == 202 and response.json()["status"] == "queued", response.text
+
+
+@pytest.mark.asyncio
+async def test_a_slash_command_cannot_carry_a_host_file_either(client: AsyncClient, monkeypatch, tmp_path) -> None:
+    """``/command`` hands its extra parts to the same prompt pipeline (``/init`` takes attachments)."""
+    _patch_cookie_users(monkeypatch)
+    session_id = await _owned_session(_MEMBER)
+    secret = _outside_file(tmp_path)
+
+    for url in (secret.as_uri(), f"/api/file/download?path={quote(str(secret))}"):
+        response = await client.post(
+            f"/api/session/{session_id}/command",
+            headers={"cookie": "flocks_session=member-cookie"},
+            json={"command": "init", "arguments": "", "parts": [_file_part(url)]},
+        )
+        assert response.status_code == 403, (url, response.text)
+        assert "Attach files by uploading them" in response.text

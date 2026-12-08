@@ -6669,6 +6669,8 @@ async def send_session_command(sessionID: str, request: CommandRequest, http_req
     if http_request is not None:
         current_user = require_user(http_request)
         _require_session_write_access(session, current_user)
+        # A command's extra parts go into the same prompt as a message's.
+        await _authorize_client_file_paths(request.parts, current_user)
     if request.command in {"btw", "insert", "steer", "fork"}:
         if http_request is None:
             raise HTTPException(status_code=401, detail="Authentication required")
