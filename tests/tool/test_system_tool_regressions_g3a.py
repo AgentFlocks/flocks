@@ -268,6 +268,17 @@ async def test_channel_message_refuses_sensitive_media_given_as_a_file_uri(_isol
     assert result.success is False and "拒绝发送" in result.error
 
 
+async def test_channel_message_refuses_a_sensitive_relative_name_with_a_colon(
+    _isolated_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The email channel opens a relative name such as ``keys:2026-12-08.pem`` as a file."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "keys:2026-12-08.pem").write_bytes(b"x")
+    result = await ToolRegistry.execute("channel_message", _ctx(), session_id="s", message="x", media="keys:2026-12-08.pem")
+
+    assert result.success is False and "拒绝发送" in result.error
+
+
 async def test_channel_message_still_accepts_urls_and_shareable_files(_isolated_root: Path, tmp_path: Path):
     from flocks.tool.channel import channel_message as cm
 

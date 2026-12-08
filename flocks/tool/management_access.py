@@ -66,12 +66,13 @@ def _unattended_workflow_run(ctx: Any) -> bool:
     source, published service or task.
 
     Such a run works in a temporary session (``build_workflow_tool_context``)
-    that the server owns only because nobody was signed in, which says nothing
-    about who configured the workflow. A run of the local CLI is the machine
-    owner's, like other CLI contexts.
+    that the server owns only because nobody was signed in, or in no session
+    at all (Kafka's no-session mode); neither says anything about who
+    configured the workflow. A run of the local CLI is the machine owner's,
+    like other CLI contexts.
     """
     extra = getattr(ctx, "extra", None)
-    if not isinstance(extra, dict) or not extra.get("workflow_temp_parent"):
+    if not isinstance(extra, dict) or not (extra.get("workflow_temp_parent") or extra.get("workflow_no_session")):
         return False
     workflow = extra.get("workflow_context")
     return not (isinstance(workflow, dict) and workflow.get("action_name") == "cli")

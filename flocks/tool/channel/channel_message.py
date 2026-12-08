@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from pathlib import Path
 
 from flocks.tool.registry import (
@@ -62,6 +63,7 @@ def _normalize_channel_type(channel_type: str | None) -> str | None:
     return lower
 
 
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _SENSITIVE_MEDIA_BASENAMES = (".secret.json", ".env", ".env.*", ".netrc", ".npmrc", "credentials.json",
                               "service-account*.json", "*.pem", "*.key", "*.p12", "*.jks", "id_rsa*", "id_ed25519*")
 # Inside the runtime root only these trees hold user-facing artifacts (tool
@@ -78,13 +80,18 @@ def _sensitive_media_error(media: str | None) -> str | None:
     ``file://`` URI, which the channel plugins read from disk alike
     (``local_media_path``) -- handed to the channel plugin as ``media_url``;
     private runtime state, ``~/.ssh`` and well-known secret files must never be
-    delivered.
+    delivered. Anything else without ``scheme://`` counts as a path too: the
+    email channel opens a relative name such as ``keys:2026.pem`` as a file.
     """
     from flocks.channel.media_fetch import local_media_path
 
-    local = local_media_path(media) if media else None
-    if local is None:
+    if not media:
         return None
+    local = local_media_path(media)
+    if local is None:
+        if _URL_SCHEME_RE.match(media):
+            return None
+        local = Path(media)
     path = local.expanduser()
     try:
         resolved = path.resolve()

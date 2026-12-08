@@ -199,6 +199,19 @@ async def test_an_unattended_workflow_run_is_not_taken_for_an_administrator(monk
 
 
 @pytest.mark.asyncio
+async def test_a_workflow_run_without_a_session_is_not_taken_for_an_administrator():
+    """Kafka's no-session mode runs a workflow with no tool context at all."""
+    from flocks.tool.management_access import management_denied
+    from flocks.workflow.tools_adapter import FlocksToolAdapter
+
+    adapter = FlocksToolAdapter(None)
+    for ctx in (adapter._tool_context(), adapter.with_sandbox({"container_name": "c"})._tool_context()):
+        assert "仅管理员" in (await management_denied(ctx, "x") or "")
+        with _as(ADMIN):
+            assert await management_denied(ctx, "x") is None
+
+
+@pytest.mark.asyncio
 async def test_a_workflow_run_from_the_local_cli_keeps_access(_fresh_storage):
     from flocks.tool.management_access import management_denied
     from flocks.workflow.tool_context import build_workflow_tool_context
