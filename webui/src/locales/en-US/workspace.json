@@ -17,6 +17,9 @@
     "create": "Create",
     "dropHere": "Drop files here to upload",
     "emptyDir": "Empty folder — drop files or click upload",
+    "search": "Search this folder…",
+    "searchHint": "Filters the files and folders in the current folder by name.",
+    "noMatch": "No files or folders in this folder match",
     "columns": {
       "name": "Name",
       "size": "Size",
