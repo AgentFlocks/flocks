@@ -42,8 +42,31 @@ def _build_processor(config_data: dict) -> StreamProcessor:
 
 
 @pytest.mark.asyncio
-async def test_sandbox_tool_policy_is_opaque_metadata_not_an_oss_decision() -> None:
+async def test_sandbox_tool_policy_is_opaque_metadata_not_an_oss_decision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """OSS transports raw constraints and never allows or denies a tool."""
+    from flocks.sandbox.types import SandboxContext, SandboxDockerConfig, SandboxToolPolicy
+
+    async def fake_resolve_sandbox_context(**_kwargs):
+        # A sandbox that could be prepared: what this test checks is that the
+        # tool policy in the config is carried, not judged.
+        return SandboxContext(
+            enabled=True,
+            session_key="session-sandbox-test",  # secret-guard: allow (test data)
+            workspace_dir="/tmp/.flocks/sandboxes/session-sandbox-test",
+            agent_workspace_dir="/tmp",
+            workspace_access="none",
+            container_name="flocks-sbx-test",
+            container_workdir="/workspace",
+            docker=SandboxDockerConfig(env={}),
+            tools=SandboxToolPolicy(allow=["read"], deny=[]),
+        )
+
+    monkeypatch.setattr(
+        "flocks.sandbox.context.resolve_sandbox_context",
+        fake_resolve_sandbox_context,
+    )
     processor = _build_processor(
         {
             "sandbox": {
@@ -331,3 +354,38 @@ async def test_stream_processor_tool_call_diff_when_sandbox_on_off(
     }
     assert "sandbox" in captured_extras[1][1]
     assert captured_extras[1][1]["sandbox"]["container_name"] == "flocks-sbx-test"
+
+
+@pytest.mark.asyncio
+async def test_elevated_bash_asking_for_the_host_is_refused_when_the_sandbox_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whether bash will run on the host is only settled when the call runs (a
+    policy hook may still change its input): with sandbox mode on and no
+    sandbox, nothing runs, even a ``host="host"`` call elevated allows."""
+    executed = []
+
+    async def fake_execute(cls, tool_name: str, ctx=None, **kwargs):
+        executed.append((tool_name, kwargs))
+        return ToolResult(success=True, output="ran", metadata={})
+
+    async def no_op(*args, **kwargs):
+        return None
+
+    async def no_parts(*args, **kwargs):
+        return []
+
+    async def docker_down(**_kwargs):
+        raise RuntimeError("docker missing")
+
+    monkeypatch.setattr(ToolRegistry, "execute", classmethod(fake_execute))
+    monkeypatch.setattr("flocks.session.message.Message.store_part", no_op)
+    monkeypatch.setattr("flocks.session.message.Message.parts", no_parts)
+    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", docker_down)
+
+    processor = _build_processor({"sandbox": {"mode": "on", "elevated": {"enabled": True, "tools": ["bash"]}}})
+    await processor.process_event(ToolInputStartEvent(id="call-host", tool_name="bash"))
+    await processor.process_event(
+        ToolCallEvent(tool_call_id="call-host", tool_name="bash", input={"command": "id", "host": "host"})
+    )
+    assert executed == []

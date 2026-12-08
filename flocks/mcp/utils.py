@@ -45,6 +45,92 @@ REMOTE_MCP_TYPES = frozenset({"remote", "sse"})
 LOCAL_MCP_TYPES = frozenset({"local", "stdio"})
 MCP_MASKED_SECRET_VALUE = "***"
 
+# Server names become flocks.json keys and YAML file stems under
+# ``~/.flocks/plugins/tools/mcp``; keep them to a safe identifier charset so a
+# name like ``../../evil`` can never escape that directory.
+MCP_SERVER_NAME_MAX_LENGTH = 128
+_MCP_SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def mcp_server_name_error(name: Any) -> Optional[str]:
+    """Why *name* cannot name a new MCP server; None when it can.
+
+    Shared by the MCP routes and the ``flocks_mcp`` tool so both accept the
+    same names.
+    """
+    candidate = name.strip() if isinstance(name, str) else ""
+    if not candidate:
+        return "MCP server name must not be empty"
+    if len(candidate) > MCP_SERVER_NAME_MAX_LENGTH:
+        return f"MCP server name too long (max {MCP_SERVER_NAME_MAX_LENGTH} characters)"
+    if not _MCP_SERVER_NAME_PATTERN.match(candidate) or ".." in candidate:
+        return (
+            "Invalid MCP server name: only letters, digits, '.', '_' and '-' are "
+            "allowed and it must start with a letter or digit"
+        )
+    return None
+
+
+def remote_mcp_url_error(config: Dict[str, Any], *, for_save: bool = False) -> Optional[str]:
+    """Reject remote MCP URLs that are not http(s) or point at link-local /
+    cloud-metadata addresses (SSRF surface). Loopback stays allowed because
+    local MCP servers commonly listen on 127.0.0.1.
+
+    The URL is checked as the client will use it (``build_mcp_url`` fills
+    ``{secret:...}`` placeholders in first, the host included). With
+    *for_save* -- the URL is about to be saved, which moves credentials found
+    in it into SecretManager -- a host taken from a ``{secret:...}`` reference
+    is refused: saving can rewrite that secret after the check. Resolves the
+    host name (blocking): call it off the event loop.
+    """
+    if config.get("type") not in REMOTE_MCP_TYPES:
+        return None
+    raw_url = str(config.get("url", "") or "").strip()
+    if not raw_url:
+        return None
+    import ipaddress
+    import socket
+
+    try:
+        raw = urlparse(raw_url)
+    except ValueError:
+        return "MCP server url is not a valid URL"
+    if for_save and ("{" in raw.scheme or "{" in raw.netloc or (not raw.netloc and "{" in raw_url)):
+        # Saving moves a credential from the URL into SecretManager, which can
+        # rewrite the very secret the scheme or host is taken from: the target
+        # checked here would not be the one connected to.
+        return "MCP server url scheme and host must be written out, not taken from a {secret:...} reference"
+    try:
+        raw_url = resolve_url_template(raw_url)
+    except ValueError:
+        pass  # a missing secret: the connect attempt reports it
+    try:
+        parsed = urlparse(raw_url)
+        port = parsed.port
+    except ValueError:
+        return "MCP server url is not a valid URL"
+    if parsed.scheme.lower() not in ("http", "https"):
+        return "MCP server url must use http:// or https://"
+    host = parsed.hostname
+    if not host:
+        return "MCP server url is missing a host"
+    try:
+        infos = socket.getaddrinfo(host, port or 80, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return None  # unresolvable: let the connect attempt report the real error
+    for info in infos:
+        ip_text = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_text)
+        except ValueError:
+            continue
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return (
+                f"MCP server url resolves to a link-local/reserved address ({ip_text}); "
+                "metadata and link-local targets are not allowed"
+            )
+    return None
+
 
 def _is_secret_placeholder(value: str) -> bool:
     """Return True when the value is already secret-backed or intentionally blank."""

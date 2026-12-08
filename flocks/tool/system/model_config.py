@@ -174,6 +174,15 @@ async def add_provider_tool(
         from flocks.provider.provider import Provider, ProviderConfig, ModelInfo
         from flocks.security import get_secret_manager
 
+        from flocks.provider.base_url import BaseURLValidationError, validate_provider_base_url
+        from flocks.tool.management_access import management_denied
+
+        # Adding a provider changes the models every user's sessions run on:
+        # an administrator's task, as on the model page.
+        denied = await management_denied(ctx, "添加模型供应商")
+        if denied:
+            return ToolResult(success=False, error=denied)
+
         name = (name or "").strip()
         if not name:
             return ToolResult(success=False, error="Provider name is required.")
@@ -183,6 +192,19 @@ async def add_provider_tool(
             return ToolResult(success=False, error=UNSENDABLE_API_KEY_MESSAGE)
 
         pid = "custom-" + name.lower().replace(" ", "-").replace("_", "-")
+        # The checks the custom provider route applies to the same request.
+        from fastapi import HTTPException
+
+        from flocks.server.routes.custom_provider import _validate_custom_provider_id
+
+        try:
+            _validate_custom_provider_id(pid)
+        except HTTPException as exc:
+            return ToolResult(success=False, error=str(exc.detail))
+        try:
+            base_url = validate_provider_base_url(base_url)
+        except BaseURLValidationError as exc:
+            return ToolResult(success=False, error=str(exc))
 
         if ConfigWriter.get_provider_raw(pid) is not None:
             return ToolResult(
@@ -326,6 +348,12 @@ async def add_model_tool(
             ModelCapabilities,
             ModelInfo,
         )
+
+        from flocks.tool.management_access import management_denied
+
+        denied = await management_denied(ctx, "为模型供应商添加模型")
+        if denied:
+            return ToolResult(success=False, error=denied)
 
         if context_window <= 0 or max_output_tokens <= 0:
             return ToolResult(

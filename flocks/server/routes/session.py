@@ -4351,8 +4351,9 @@ async def send_session_message(sessionID: str, request: PromptRequest, http_requ
         )
     current_user = require_user(http_request)
     _require_session_write_access(session, current_user)
+    await _authorize_client_file_paths(request.parts, current_user)
     lifecycle_generation = Session.lifecycle_generation(sessionID)
-    
+
     session, _ = await _prepare_session_agent_before_bootstrap(
         session,
         request.agent,
@@ -4740,6 +4741,52 @@ async def _validate_chat_upload_parts(session_id: str, owner_id: Optional[str], 
             resolve_chat_upload(session_id, owner_id, upload_id)
         except (FileNotFoundError, OSError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _client_file_part_host_path(part: Any) -> Optional[str]:
+    """The host file a client file part names by path (``file:`` or ``/api/file/download``)."""
+    if not isinstance(part, dict) or part.get("type") != "file":
+        return None
+    if str(part.get("uploadID") or "").strip():
+        return None
+    url = part.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return None
+    from flocks.session.utils.file_extractor import file_download_url_to_path, file_url_to_path
+
+    url = url.strip()
+    if url[:5].lower() == "file:":
+        return file_url_to_path(url)
+    return file_download_url_to_path(url)
+
+
+async def _authorize_client_file_paths(parts: Optional[List[Dict[str, Any]]], current_user: Any) -> None:
+    """A signed-in browser user attaches files by uploading them, not by host path.
+
+    A part naming a host file (``file:`` or ``/api/file/download?path=``) is
+    read for the model when the prompt runs -- from the prompt queue possibly
+    much later -- so a path checked when it is sent may name another file by
+    the time it is read (a link swapped in), and without a check it reaches
+    any file the server can read. The WebUI never sends such a part: documents
+    go through ``uploadID`` (checked against the user's own uploads) and images
+    as ``data:`` URLs. The API-token service identity, used by the TUI, CLI
+    and ACP clients on this machine, keeps attaching local files by path.
+    """
+    if current_user is None or getattr(current_user, "id", None) == API_TOKEN_SERVICE_USER_ID:
+        return
+    for part in parts or []:
+        try:
+            path = _client_file_part_host_path(part)
+        except ValueError:  # an unparsable URL (e.g. an unterminated IPv6 literal)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Attachment URL is not valid",
+            ) from None
+        if path is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Attach files by uploading them: a path on the server is not accepted from a signed-in user",
+            )
 
 
 async def _process_session_message(
@@ -6107,6 +6154,7 @@ async def enqueue_prompt(
         )
     current_user = require_user(http_request)
     _require_session_write_access(session, current_user)
+    await _authorize_client_file_paths(request.parts, current_user)
     await _require_agent_usable_for_chat(request.agent)
     try:
         item = await _enqueue_prompt_request(
@@ -6260,6 +6308,7 @@ async def send_session_message_async(
     if http_request is not None:
         current_user = require_user(http_request)
         _require_session_write_access(session, current_user)
+        await _authorize_client_file_paths(request.parts, current_user)
         uploader_user_id = current_user.id
     lifecycle_generation = Session.lifecycle_generation(sessionID)
     

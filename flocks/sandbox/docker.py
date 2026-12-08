@@ -8,9 +8,11 @@ Docker 容器管理 (CLI 方式)
 """
 
 import asyncio
+import contextlib
 import os
+import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from .config_hash import compute_sandbox_config_hash
 from .defaults import DEFAULT_SANDBOX_IMAGE, SANDBOX_AGENT_WORKSPACE_MOUNT
@@ -27,6 +29,66 @@ HOT_CONTAINER_WINDOW_MS = 5 * 60 * 1000
 
 
 # ==================== Docker CLI 封装 ====================
+
+_DOCKER_SUBCOMMAND_GROUPS = frozenset({"image", "container", "volume", "network", "system"})
+
+# Fixed reasons a failed docker command is logged under: its stderr can repeat
+# parts of the command line (environment values, the setup command).
+_DOCKER_FAILURE_REASONS = (
+    ("Cannot connect to the Docker daemon", "daemon_unreachable"),
+    ("failed to connect to the docker API", "daemon_unreachable"),
+    ("error during connect", "daemon_unreachable"),
+    ("Is the docker daemon running", "daemon_unreachable"),
+    ("No such image", "image_missing"),
+    ("Unable to find image", "image_missing"),
+    ("pull access denied", "pull_denied"),
+    ("is already in use", "name_conflict"),
+    ("No such container", "container_missing"),
+    ("permission denied", "permission_denied"),
+)
+
+
+def _docker_operation(args: List[str]) -> str:
+    """The docker subcommand of *args* (``create``, ``image inspect``), not its arguments."""
+    if not args:
+        return ""
+    if args[0] in _DOCKER_SUBCOMMAND_GROUPS and len(args) > 1:
+        return f"{args[0]} {args[1]}"
+    return args[0]
+
+
+class DockerCommandError(RuntimeError):
+    """A docker CLI command failed.
+
+    The message is docker's own stderr, or the subcommand and exit code --
+    never the command line, which carries environment values and the setup
+    command. :meth:`log_fields` gives what a log line may record.
+    """
+
+    def __init__(self, args: List[str], exit_code: int, stderr: str, *, timeout_s: Optional[float] = None) -> None:
+        self.operation = _docker_operation(args)
+        self.exit_code = exit_code
+        self.stderr = stderr or ""
+        self.timed_out = timeout_s is not None
+        if self.timed_out:
+            message = f"docker {self.operation} timed out after {timeout_s}s"
+        else:
+            message = self.stderr.strip() or f"docker {self.operation} failed (exit {exit_code})"
+        super().__init__(message)
+
+    def log_fields(self) -> Dict[str, Any]:
+        reason = "timeout" if self.timed_out else "other"
+        if not self.timed_out:
+            lowered = self.stderr.lower()
+            for marker, code in _DOCKER_FAILURE_REASONS:
+                if marker.lower() in lowered:
+                    reason = code
+                    break
+        return {"operation": self.operation, "exit_code": self.exit_code, "reason": reason}
+
+
+class SandboxImageNotFound(RuntimeError):
+    """The configured sandbox image is not available locally."""
 
 
 async def exec_docker(
@@ -47,7 +109,7 @@ async def exec_docker(
         (stdout, stderr, exit_code)
 
     Raises:
-        RuntimeError: 命令失败且 allow_failure=False
+        DockerCommandError: 命令失败且 allow_failure=False（RuntimeError 的子类）
     """
     proc = await asyncio.create_subprocess_exec(
         "docker",
@@ -65,18 +127,16 @@ async def exec_docker(
         stdout_bytes, stderr_bytes = await proc.communicate()
         stdout = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes else ""
         stderr = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else ""
-        timeout_msg = f"docker {' '.join(args)} timed out after {timeout_s}s"
+        timeout_error = DockerCommandError(args, 124, stderr, timeout_s=timeout_s)
         if not allow_failure:
-            raise RuntimeError(timeout_msg)
-        return stdout, stderr.strip() or timeout_msg, 124
+            raise timeout_error
+        return stdout, stderr.strip() or str(timeout_error), 124
     stdout = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes else ""
     stderr = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else ""
     exit_code = proc.returncode or 0
 
     if exit_code != 0 and not allow_failure:
-        raise RuntimeError(
-            stderr.strip() or f"docker {' '.join(args)} failed (exit {exit_code})"
-        )
+        raise DockerCommandError(args, exit_code, stderr)
 
     return stdout, stderr, exit_code
 
@@ -94,7 +154,7 @@ async def docker_image_exists(image: str) -> bool:
         return True
     if "No such image" in stderr:
         return False
-    raise RuntimeError(f"Failed to inspect sandbox image: {stderr.strip()}")
+    raise DockerCommandError(["image", "inspect"], code, stderr)
 
 
 async def ensure_docker_image(image: str) -> None:
@@ -107,7 +167,7 @@ async def ensure_docker_image(image: str) -> None:
         log.info("sandbox.pulling_base_image", {"image": DEFAULT_SANDBOX_IMAGE})
         await exec_docker(["pull", DEFAULT_SANDBOX_IMAGE])
         return
-    raise RuntimeError(
+    raise SandboxImageNotFound(
         f"Sandbox image not found: {image}. Build or pull it first."
     )
 
@@ -296,6 +356,40 @@ async def create_sandbox_container(
 # ==================== 确保容器就绪 ====================
 
 
+_container_locks: Dict[str, threading.Lock] = {}
+_container_locks_guard = threading.Lock()
+
+
+def _container_lock(container_name: str) -> threading.Lock:
+    """The lock preparing *container_name*, shared by every thread and event loop.
+
+    Workflow runs prepare their sandbox on an event loop of their own in a
+    worker thread; a lock tied to one event loop would not keep them apart
+    from the chat or an HTTP call preparing the same container.
+    """
+    with _container_locks_guard:
+        lock = _container_locks.get(container_name)
+        if lock is None:
+            lock = _container_locks[container_name] = threading.Lock()
+        return lock
+
+
+@contextlib.asynccontextmanager
+async def _preparing_container(container_name: str) -> AsyncIterator[None]:
+    """Hold *container_name*'s lock without blocking the event loop.
+
+    Polled rather than awaited in a worker thread: a waiter that is cancelled
+    must never be left holding the lock.
+    """
+    lock = _container_lock(container_name)
+    while not lock.acquire(blocking=False):
+        await asyncio.sleep(0.05)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 async def ensure_sandbox_container(
     session_key: str,
     workspace_dir: str,
@@ -327,71 +421,76 @@ async def ensure_sandbox_container(
         agent_workspace_dir=agent_workspace_dir,
     )
 
-    now = time.time() * 1000
-    state = await docker_container_state(container_name)
-    has_container = state["exists"]
-    running = state["running"]
-    hash_mismatch = False
+    # One preparation per container at a time: concurrent callers (the chat
+    # prompt, its tool calls, an HTTP tool batch, a workflow on its own event
+    # loop) would otherwise all find the container missing and race to create
+    # it under the same name.
+    async with _preparing_container(container_name):
+        now = time.time() * 1000
+        state = await docker_container_state(container_name)
+        has_container = state["exists"]
+        running = state["running"]
+        hash_mismatch = False
 
-    if has_container:
-        # 检查配置哈希
-        current_hash = await read_container_config_hash(container_name)
-        if not current_hash:
-            entry = await find_registry_entry(container_name)
-            if entry:
-                current_hash = entry.config_hash
+        if has_container:
+            # 检查配置哈希
+            current_hash = await read_container_config_hash(container_name)
+            if not current_hash:
+                entry = await find_registry_entry(container_name)
+                if entry:
+                    current_hash = entry.config_hash
 
-        hash_mismatch = not current_hash or current_hash != expected_hash
+            hash_mismatch = not current_hash or current_hash != expected_hash
 
-        if hash_mismatch:
-            # 检查是否最近使用
-            entry = await find_registry_entry(container_name)
-            last_used = entry.last_used_at_ms if entry else 0
-            is_hot = running and (
-                not isinstance(last_used, (int, float))
-                or now - last_used < HOT_CONTAINER_WINDOW_MS
+            if hash_mismatch:
+                # 检查是否最近使用
+                entry = await find_registry_entry(container_name)
+                last_used = entry.last_used_at_ms if entry else 0
+                is_hot = running and (
+                    not isinstance(last_used, (int, float))
+                    or now - last_used < HOT_CONTAINER_WINDOW_MS
+                )
+                if is_hot:
+                    log.info(
+                        "sandbox.config_changed_hot",
+                        {"container": container_name},
+                    )
+                else:
+                    log.info(
+                        "sandbox.recreating_container",
+                        {"container": container_name, "reason": "config_hash_mismatch"},
+                    )
+                    await exec_docker(
+                        ["rm", "-f", container_name],
+                        allow_failure=True,
+                    )
+                    has_container = False
+                    running = False
+
+        if not has_container:
+            await create_sandbox_container(
+                name=container_name,
+                cfg=cfg.docker,
+                workspace_dir=workspace_dir,
+                workspace_access=cfg.workspace_access,
+                agent_workspace_dir=agent_workspace_dir,
+                scope_key=scope_key,
+                config_hash=expected_hash,
             )
-            if is_hot:
-                log.info(
-                    "sandbox.config_changed_hot",
-                    {"container": container_name},
-                )
-            else:
-                log.info(
-                    "sandbox.recreating_container",
-                    {"container": container_name, "reason": "config_hash_mismatch"},
-                )
-                await exec_docker(
-                    ["rm", "-f", container_name],
-                    allow_failure=True,
-                )
-                has_container = False
-                running = False
+        elif not running:
+            await exec_docker(["start", container_name])
 
-    if not has_container:
-        await create_sandbox_container(
-            name=container_name,
-            cfg=cfg.docker,
-            workspace_dir=workspace_dir,
-            workspace_access=cfg.workspace_access,
-            agent_workspace_dir=agent_workspace_dir,
-            scope_key=scope_key,
-            config_hash=expected_hash,
+        # 更新注册表
+        await update_registry(
+            container_name=container_name,
+            session_key=scope_key,
+            created_at_ms=now,
+            last_used_at_ms=now,
+            image=cfg.docker.image,
+            config_hash=(
+                None if (hash_mismatch and running) else expected_hash
+            ),
         )
-    elif not running:
-        await exec_docker(["start", container_name])
-
-    # 更新注册表
-    await update_registry(
-        container_name=container_name,
-        session_key=scope_key,
-        created_at_ms=now,
-        last_used_at_ms=now,
-        image=cfg.docker.image,
-        config_hash=(
-            None if (hash_mismatch and running) else expected_hash
-        ),
-    )
 
     return container_name
 

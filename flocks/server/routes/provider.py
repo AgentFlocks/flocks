@@ -147,8 +147,8 @@ def _load_api_service_metadata_data(provider_id: str) -> Optional[Dict[str, Any]
     if isinstance(config_data, dict):
         merged.update(config_data)
 
-    meta_file = api_service_schema_helpers._LEGACY_METADATA_DIR / f"{provider_id}.json"
-    if meta_file.is_file():
+    meta_file = api_service_schema_helpers.legacy_metadata_file(provider_id)
+    if meta_file is not None and meta_file.is_file():
         with open(meta_file, "r", encoding="utf-8") as f:
             metadata_data = api_service_schema_helpers.json.load(f)
         if isinstance(metadata_data, dict):
@@ -181,8 +181,8 @@ def _provider_yaml_cache_key(provider_id: str) -> tuple[str, int]:
 
 
 def _legacy_metadata_cache_key(provider_id: str) -> tuple[str, int]:
-    meta_file = api_service_schema_helpers._LEGACY_METADATA_DIR / f"{provider_id}.json"
-    if not meta_file.is_file():
+    meta_file = api_service_schema_helpers.legacy_metadata_file(provider_id)
+    if meta_file is None or not meta_file.is_file():
         return "", 0
     try:
         return str(meta_file), meta_file.stat().st_mtime_ns
@@ -259,8 +259,8 @@ def _load_api_service_summary_metadata_data(provider_id: str) -> Optional[Dict[s
     if isinstance(config_data, dict):
         merged.update(config_data)
 
-    meta_file = api_service_schema_helpers._LEGACY_METADATA_DIR / f"{provider_id}.json"
-    if meta_file.is_file():
+    meta_file = api_service_schema_helpers.legacy_metadata_file(provider_id)
+    if meta_file is not None and meta_file.is_file():
         with open(meta_file, "r", encoding="utf-8") as f:
             metadata_data = api_service_schema_helpers.json.load(f)
         if isinstance(metadata_data, dict):

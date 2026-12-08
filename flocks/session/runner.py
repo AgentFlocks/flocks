@@ -3014,7 +3014,9 @@ class SessionRunner:
                 workspace_dir=self.session.directory,
             )
         except Exception as e:
-            log.debug("runner.sandbox_prompt.error", {"error": str(e)})
+            from flocks.sandbox.tool_meta import sandbox_failure_log
+
+            log.debug("runner.sandbox_prompt.error", sandbox_failure_log(e))
             return None
 
     async def _build_channel_context_prompt(self) -> Optional[str]:

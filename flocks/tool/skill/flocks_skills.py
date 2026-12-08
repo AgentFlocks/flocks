@@ -49,6 +49,9 @@ _SUBCOMMAND_ENUM = ["find", "install", "status", "install-deps", "remove"]
 # Read-only registry / discovery — no shell side effects; skip bash permission gate.
 _READ_ONLY_SUBCOMMANDS = frozenset({"find", "status"})
 
+# The subcommands whose REST counterparts require an administrator.
+_ADMIN_SUBCOMMANDS = frozenset({"install", "install-deps"})
+
 
 def _flocks_executable() -> Optional[str]:
     """Locate the `flocks` CLI on PATH."""
@@ -120,6 +123,17 @@ async def flocks_skills(
                 f"Allowed: {', '.join(sorted(_ALLOWED_SUBCOMMANDS))}"
             ),
         )
+
+    if subcommand in _ADMIN_SUBCOMMANDS:
+        # Installing a skill from a source or its dependencies runs installers
+        # on the server: administrators only, as POST /skills/install and
+        # /skills/{name}/install-deps are. (Removing a skill is open to any
+        # signed-in user there as well.)
+        from flocks.tool.management_access import management_denied
+
+        denied = await management_denied(ctx, f"技能 {subcommand}")
+        if denied:
+            return ToolResult(success=False, error=denied)
 
     if subcommand == "install":
         if not source:

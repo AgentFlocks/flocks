@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from typing import Any, Optional
 from urllib.parse import urlencode, quote
 
@@ -15,6 +16,7 @@ from flocks.tool.registry import ToolContext, ToolResult
 
 
 DEFAULT_REGION = "cn-north-4"
+_REGION_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 DEFAULT_TIMEOUT = 60
 SERVICE_ID = "huaweicloud_waf_api"
 WAF_SERVICE_NAME = "waf"
@@ -102,7 +104,14 @@ def _load_config(param_epid: Optional[str] = None) -> _WAFConfig:
         or secret_manager.get("huaweicloud_waf_token")
         or os.getenv("HUAWEICLOUD_WAF_TOKEN")
     )
-    region = _resolve_ref(raw.get("region")) or DEFAULT_REGION
+    region = str(_resolve_ref(raw.get("region")) or DEFAULT_REGION).strip()
+    # The region is placed inside the host name (waf.<region>.myhuaweicloud.com)
+    # and the request is signed with the account's credentials: anything but a
+    # region code ("/", "@", "#", ".") would move the request to another host.
+    if not _REGION_RE.fullmatch(region):
+        raise ValueError(
+            f"Huawei Cloud WAF: invalid region {region!r}; expected a region code such as cn-north-4."
+        )
     project_id = _resolve_ref(raw.get("project_id")) or os.getenv("HUAWEICLOUD_PROJECT_ID", "")
     if not project_id:
         raise ValueError(

@@ -16,11 +16,12 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import os
 import re
 import sys
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -456,12 +457,13 @@ def _build_script_handler(cfg: dict, yaml_path: Path) -> ToolHandler:
 
     user_plugins_root = DEFAULT_PLUGIN_ROOT.resolve()
     project_plugins_root = (Path.cwd() / ".flocks" / "plugins").resolve()
-    script_str = str(script_path)
     allowed_prefixes = (
         str(user_plugins_root),
         str(project_plugins_root),
     )
-    if not any(script_str.startswith(prefix) for prefix in allowed_prefixes):
+    # Path containment, not a string prefix: ``<root>-evil/x.py`` starts with
+    # ``<root>`` as a string but lies outside it.
+    if not any(script_path.is_relative_to(root) for root in (user_plugins_root, project_plugins_root)):
         raise ValueError(
             f"Script path {script_path} is outside the allowed plugins directories. "
             f"For security, scripts must be under one of: {', '.join(allowed_prefixes)}."
@@ -757,6 +759,13 @@ def _find_yaml_file(name: str) -> Optional[Path]:
     if selected is not None and Path(selected).is_file():
         return Path(selected)
 
+    from flocks.utils.paths import is_safe_path_segment
+
+    # The name becomes a file name below the tool roots; one with a separator
+    # or ``..`` would name a file elsewhere.
+    if not is_safe_path_segment(name):
+        return None
+
     for tools_root in _yaml_tool_search_roots():
         if not tools_root.is_dir():
             continue
@@ -974,6 +983,90 @@ def update_yaml_tool(name: str, updates: Dict[str, Any]) -> bool:
         return False
 
 
+_HANDLER_SCAN_SKIP_DIRS = frozenset({"__pycache__", "node_modules", ".git", ".venv", "venv", "site-packages"})
+
+
+def _tool_yaml_candidates(yaml_path: Path) -> Tuple[List[Path], bool]:
+    """Every tool YAML that could name a handler next to *yaml_path*.
+
+    The YAML tool roots, the tool's own directory (a device tool can live
+    outside them) and the YAML files of the tools loaded now, each by the path
+    it is reached through: a script is named relative to that path, so a
+    linked YAML can name another file than its target does. Linked
+    directories are followed (each real directory once). Also returns whether
+    the listing is complete -- a directory that could not be read is not.
+    """
+    from flocks.tool.registry import ToolRegistry
+
+    found: List[Path] = []
+    complete = True
+
+    def _unreadable(_error: OSError) -> None:
+        nonlocal complete
+        complete = False
+
+    visited: set[str] = set()
+    for root in (*_yaml_tool_search_roots(), yaml_path.parent):
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_unreadable, followlinks=True):
+            real = os.path.realpath(dirpath)
+            dirnames[:] = [d for d in dirnames if d not in _HANDLER_SCAN_SKIP_DIRS]
+            if real in visited:
+                # Already listed through another path: its YAML files are
+                # taken again (they name scripts relative to this path), but
+                # its subdirectories are not walked twice (link cycles).
+                dirnames[:] = []
+            visited.add(real)
+            found.extend(Path(dirpath) / f for f in filenames if f.endswith((".yaml", ".yml")))
+    for tool in list(ToolRegistry._tools.values()):
+        selected = getattr(tool, "_yaml_path", None)
+        if selected:
+            found.append(Path(selected))
+    return found, complete
+
+
+def _script_used_by_other_tools(yaml_path: Path, script: Path) -> bool:
+    """Whether a tool YAML other than *yaml_path* names the handler *script*.
+
+    Several tools of a plugin share one handler, and a tool in another
+    directory can name it with a relative path (``../acme/acme.handler.py``).
+    A YAML that cannot be read, or a listing that could not be completed, may
+    well hide such a tool: the handler is kept.
+    """
+    try:
+        own = yaml_path.resolve()
+    except (OSError, RuntimeError):
+        return True
+    candidates, complete = _tool_yaml_candidates(yaml_path)
+    if not complete:
+        return True
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            load_path = os.path.abspath(candidate)
+            if load_path in seen:
+                continue
+            seen.add(load_path)
+            resolved = candidate.resolve()
+            # The YAML being deleted, also through a link to it (which stops
+            # working with it), does not keep the script.
+            if resolved == own or not resolved.is_file():
+                continue
+            data = _read_yaml_raw(candidate)
+        except Exception:
+            return True
+        handler = data.get("handler") if isinstance(data, dict) else None
+        if not isinstance(handler, dict) or not handler.get("script_file"):
+            continue
+        try:
+            if (candidate.parent / str(handler["script_file"])).resolve() == script:
+                return True
+        except (OSError, RuntimeError):
+            return True
+    return False
+
+
 def delete_yaml_tool(name: str) -> bool:
     """Delete a YAML plugin tool file and its handler script (if any).
 
@@ -990,8 +1083,24 @@ def delete_yaml_tool(name: str) -> bool:
             script_file = handler.get("script_file")
             if script_file:
                 script_path = path.parent / script_file
-                if script_path.is_file():
+                # Only a handler that belongs to this tool alone goes with it:
+                # one outside the tool's directory (``../shared.py``, an
+                # absolute path) or one another YAML there still names (several
+                # tools of a plugin share one handler) stays.
+                try:
+                    resolved_script = script_path.resolve()
+                    inside = resolved_script.is_relative_to(path.parent.resolve())
+                except (OSError, RuntimeError):
+                    resolved_script, inside = None, False
+                shared = inside and _script_used_by_other_tools(path, resolved_script)
+                if inside and not shared and script_path.is_file():
                     script_path.unlink()
+                elif not inside or shared:
+                    log.info("tool.yaml.delete_handler_kept", {
+                        "name": name,
+                        "script_file": str(script_file),
+                        "reason": "shared" if shared else "outside_tool_directory",
+                    })
 
         path.unlink()
         log.info("tool.yaml.deleted", {"name": name, "path": str(path)})
@@ -1239,8 +1348,17 @@ _MCP_SUBDIR = _TOOLS_SUBDIR / TOOL_TYPE_MCP
 
 
 def _mcp_filename(name: str) -> str:
-    """Normalise an MCP server name to a safe filename stem."""
-    return name.replace("-", "_")
+    """The file name stem an MCP server's YAML is kept under.
+
+    A name that is not one safe file name -- ``../x``, ``a/b``, or on Windows
+    ``github:copilot``, where a colon names an NTFS stream -- gets a stable
+    stand-in (``mcp_<hash>``) inside the MCP config directory instead of
+    addressing a file elsewhere. The server's name is kept in the YAML itself
+    (``list_mcp_configs`` reads it from there), so nothing else changes.
+    """
+    from flocks.utils.paths import safe_path_segment
+
+    return safe_path_segment(name, prefix="mcp").replace("-", "_")
 
 
 def save_mcp_config(
@@ -1298,10 +1416,13 @@ def save_mcp_config(
 
 def find_mcp_config(name: str) -> Optional[Path]:
     """Find an MCP config YAML under ``~/.flocks/plugins/tools/mcp/``."""
+    from flocks.utils.paths import is_safe_path_segment
+
     if not _MCP_SUBDIR.is_dir():
         return None
     filename = _mcp_filename(name)
-    for variant in (filename, name):
+    variants = (filename, name) if is_safe_path_segment(name) else (filename,)
+    for variant in variants:
         for suffix in (".yaml", ".yml"):
             candidate = _MCP_SUBDIR / f"{variant}{suffix}"
             if candidate.is_file():

@@ -1544,7 +1544,12 @@ class StreamProcessor:
             )
 
     async def _load_config_data(self) -> Dict[str, Any]:
-        """Load and cache config as plain dict."""
+        """Load and cache config as plain dict.
+
+        A failure is raised, not cached as an empty config: an empty config
+        reads as "sandbox off", which would let sandboxed tools onto the host.
+        The next call tries again.
+        """
         if isinstance(self._config_data, dict):
             return self._config_data
         try:
@@ -1553,8 +1558,10 @@ class StreamProcessor:
             cfg = await Config.get()
             self._config_data = cfg.model_dump(by_alias=True, exclude_none=True)
         except Exception as e:
-            log.warn("stream.sandbox.config_load_failed", {"error": str(e)})
-            self._config_data = {}
+            from flocks.sandbox.tool_meta import sandbox_failure_log
+
+            log.warn("stream.sandbox.config_load_failed", sandbox_failure_log(e))
+            raise
         return self._config_data or {}
 
     async def _resolve_sandbox_meta(self, tool_name: str) -> Dict[str, Any]:
@@ -1566,13 +1573,26 @@ class StreamProcessor:
             - blocked: bool
             - error: Optional[str]
             - extra: Dict[str, Any]
+
+        A tool that works on files or runs code (``SANDBOX_CONTEXT_TOOLS``) is
+        blocked when sandbox mode applies and the sandbox cannot be prepared,
+        or when whether it applies cannot be determined: without the sandbox
+        in its context it would run on the host.
         """
+        from flocks.sandbox.tool_meta import (
+            SANDBOX_CONTEXT_TOOLS,
+            sandbox_failure_detail,
+            sandbox_failure_log,
+            sandbox_policy_unknown_error,
+            sandbox_tool_extra,
+            sandbox_unavailable_error,
+        )
+
         result: Dict[str, Any] = {"blocked": False, "error": None, "extra": {}}
+        needs_context = tool_name in SANDBOX_CONTEXT_TOOLS
         try:
-            from flocks.sandbox.context import resolve_sandbox_context
             from flocks.sandbox.config import resolve_sandbox_config_for_agent
             from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
-            from flocks.sandbox.types import BashSandboxConfig
 
             if self._sandbox_runtime_cache is None:
                 config_data = await self._load_config_data()
@@ -1598,13 +1618,29 @@ class StreamProcessor:
                     config_data=config_data,
                     agent_id=self.agent.name,
                 )
+        except Exception as e:
+            # The config could not be read or the sandbox settings are
+            # malformed: whether the sandbox applies is unknown. Only the
+            # exception type is passed on: the message can carry config values.
+            log.warn("stream.sandbox.policy_unknown", {"tool": tool_name, **sandbox_failure_log(e)})
+            if needs_context:
+                return {
+                    "blocked": True,
+                    "error": sandbox_policy_unknown_error(sandbox_failure_detail(e)),
+                    "extra": {},
+                }
+            return {"blocked": False, "error": None, "extra": {}}
 
-            # Sandbox metadata is needed for sandbox-aware tools, including workflow
-            # entrypoint so workflow runtime can execute python nodes in sandbox.
-            if tool_name not in {"bash", "read", "write", "edit", "run_workflow"}:
-                return result
+        # Sandbox metadata is needed for sandbox-aware tools, including workflow
+        # entrypoints so workflow runtime can execute python nodes in sandbox.
+        if not needs_context:
+            return result
 
+        failure: Optional[str] = None
+        try:
             if not self._sandbox_context_resolved:
+                from flocks.sandbox.context import resolve_sandbox_context
+
                 config_data = await self._load_config_data()
                 self._sandbox_context_cache = await resolve_sandbox_context(
                     config_data=config_data,
@@ -1615,31 +1651,21 @@ class StreamProcessor:
                 )
                 self._sandbox_context_resolved = True
             sandbox_ctx = self._sandbox_context_cache
-            if not sandbox_ctx:
-                return result
-
-            sandbox = BashSandboxConfig(
-                container_name=sandbox_ctx.container_name,
-                workspace_dir=sandbox_ctx.workspace_dir,
-                container_workdir=sandbox_ctx.container_workdir,
-                env=sandbox_ctx.docker.env,
-            )
-            result["extra"]["sandbox"] = {
-                **sandbox.model_dump(exclude_none=True),
-                "workspace_access": sandbox_ctx.workspace_access,
-                "agent_workspace_dir": sandbox_ctx.agent_workspace_dir,
-            }
-            elevated_cfg = getattr(self._sandbox_config_cache, "elevated", None)
-            if elevated_cfg and elevated_cfg.enabled:
-                elevated_tools = elevated_cfg.tools or ["bash"]
-                result["extra"]["sandbox_elevated"] = {
-                    "enabled": True,
-                    "tools": elevated_tools,
-                }
-            return result
         except Exception as e:
-            log.warn("stream.sandbox.resolve_failed", {"tool": tool_name, "error": str(e)})
+            # Docker missing, image pull failed...: not cached, the next call
+            # tries again.
+            log.warn("stream.sandbox.resolve_failed", {"tool": tool_name, **sandbox_failure_log(e)})
+            sandbox_ctx = None
+            failure = sandbox_failure_detail(e)
+
+        if not sandbox_ctx:
+            # Without a sandbox in its context the tool would run on the host.
+            result["blocked"] = True
+            result["error"] = sandbox_unavailable_error(failure)
             return result
+
+        result["extra"].update(sandbox_tool_extra(sandbox_ctx, self._sandbox_config_cache))
+        return result
     
     async def _handle_text_start(self, event: TextStartEvent) -> None:
         """Handle text block start"""

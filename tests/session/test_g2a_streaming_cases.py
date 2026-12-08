@@ -424,16 +424,20 @@ async def test_tool_context_carries_abort_event_execution_mode_and_model():
 
 @pytest.mark.asyncio
 async def test_sandbox_meta_only_for_sandboxed_tools():
-    """SES-0505: non-sandbox tools only get the policy metadata, bash also gets the container extra."""
+    """SES-0505: non-sandbox tools only get the policy metadata, bash also gets the container extra.
+
+    (grep was the example of a non-sandbox tool; it resolves its paths in the
+    sandbox workspace now, so a tool without file access stands in for it.)
+    """
     proc = _make_processor()
     runtime = MagicMock()
     runtime.sandboxed = True
     runtime.tool_policy_metadata = {"mode": "sandbox"}
     proc._sandbox_runtime_cache = runtime
     proc._sandbox_config_cache = MagicMock()
-    grep_meta = await proc._resolve_sandbox_meta("grep")
-    assert grep_meta["blocked"] is False
-    assert grep_meta["extra"] == {"sandbox_tool_policy": {"mode": "sandbox"}}
+    fetch_meta = await proc._resolve_sandbox_meta("webfetch")
+    assert fetch_meta["blocked"] is False
+    assert fetch_meta["extra"] == {"sandbox_tool_policy": {"mode": "sandbox"}}
     sandbox_ctx = MagicMock()
     sandbox_ctx.container_name = "c1"
     sandbox_ctx.workspace_dir = "/ws"

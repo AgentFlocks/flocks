@@ -998,7 +998,11 @@ class TestStreamProcessorSandboxMeta:
 
     @pytest.mark.asyncio
     async def test_sandbox_meta_non_file_tool_carries_policy_metadata(self):
-        """Non-sandbox tools still expose neutral policy metadata to hooks."""
+        """Non-sandbox tools still expose neutral policy metadata to hooks.
+
+        (grep used to be the example here; it resolves its paths in the
+        sandbox workspace now and takes the sandbox context like read does.)
+        """
         from unittest.mock import AsyncMock, MagicMock
 
         from flocks.session.streaming.stream_processor import StreamProcessor
@@ -1019,7 +1023,7 @@ class TestStreamProcessorSandboxMeta:
             session_key="test-session",
             main_session_key="main-session",
         )
-        result = await processor._resolve_sandbox_meta("grep")
+        result = await processor._resolve_sandbox_meta("webfetch")
         assert result["blocked"] is False
         assert result["extra"]["sandbox_tool_policy"] == {
             "source": "sandbox.tool_policy",

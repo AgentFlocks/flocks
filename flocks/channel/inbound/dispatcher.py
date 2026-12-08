@@ -11,6 +11,7 @@ and ChannelDeliveryCallbacks, all of which are private to this module.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -498,8 +499,8 @@ class InboundDispatcher:
                     pass  # 名称解析失败不阻塞消息流程
 
             # 9. merge_forward 消息展开：主动拉取子消息并替换占位符
-            if msg.channel_id == "feishu" and user_text.startswith("__merge_forward_expand__"):
-                merge_msg_id = user_text[len("__merge_forward_expand__"):]
+            merge_msg_id = _feishu_merge_forward_id(msg, user_text)
+            if merge_msg_id is not None:
                 try:
                     expanded = await _expand_merge_forward(
                         merge_msg_id,
@@ -1561,6 +1562,33 @@ def _resolve_visible_agents(channel_config: ChannelConfig) -> list[str]:
     if not isinstance(raw, list):
         return []
     return [str(item).strip() for item in raw if str(item).strip()]
+
+
+_MERGE_FORWARD_PLACEHOLDER = "__merge_forward_expand__"
+_FEISHU_MESSAGE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _feishu_merge_forward_id(msg: InboundMessage, user_text: str) -> Optional[str]:
+    """The id of the Feishu merged-forward message to expand, or None.
+
+    Only a message the platform delivered as ``merge_forward`` is expanded, by
+    its own message id: the monitor's placeholder text alone proves nothing, a
+    user can type it into an ordinary message.
+    """
+    if msg.channel_id != "feishu" or not user_text.startswith(_MERGE_FORWARD_PLACEHOLDER):
+        return None
+    raw = msg.raw if isinstance(msg.raw, dict) else {}
+    event = raw.get("event") if isinstance(raw.get("event"), dict) else {}
+    message = event.get("message") if isinstance(event.get("message"), dict) else {}
+    if message.get("message_type") != "merge_forward":
+        return None
+    message_id = str(message.get("message_id") or "")
+    if (
+        not _FEISHU_MESSAGE_ID_RE.fullmatch(message_id)
+        or not user_text.startswith(f"{_MERGE_FORWARD_PLACEHOLDER}{message_id}")
+    ):
+        return None
+    return message_id
 
 
 async def _expand_merge_forward(
