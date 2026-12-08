@@ -367,7 +367,9 @@
     },
     "addMenu": {
       "title": "Add",
-      "files": "Files and images",
+      "files": "Files and folders",
+      "selectFiles": "Choose files",
+      "selectFolder": "Choose folder",
       "folder": "Folder",
       "agent": "Agent",
       "workflows": "Workflows",

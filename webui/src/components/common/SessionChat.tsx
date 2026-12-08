@@ -33,11 +33,9 @@ import {
   Download,
   Eye,
   FileText,
-  FolderUp,
   ImageIcon,
   ListTree,
   Loader2,
-  Paperclip,
   Pencil,
   Plus,
   RefreshCw,
@@ -66,6 +64,7 @@ import {
   isReaCardPart,
   type ReaChatContextValue,
 } from '@/features/rea/reaChat';
+import ComposerAttachmentMenu from './ComposerAttachmentMenu';
 import CommandDropdown, { isSlashCommandName, parseSlashCommand } from './CommandDropdown';
 import ImageLightbox from './ImageLightbox';
 import { TodoList, buildTodoSummary, pickTodoEntries } from './TodoList';
@@ -5718,24 +5717,12 @@ export default function SessionChat({
                         <div className="px-2.5 pb-1.5 pt-1 text-[11px] font-medium text-zinc-400 dark:text-zinc-500">
                           {t('chat.addMenu.title')}
                         </div>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
+                        <ComposerAttachmentMenu
+                          onSelectFiles={() => {
                             closeComposerAddMenu();
                             fileInputRef.current?.click();
                           }}
-                          className="group flex h-10 w-full items-center gap-2.5 rounded-[9px] px-2 text-left text-[13px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100/90 hover:text-zinc-950 dark:text-zinc-200 dark:hover:bg-white/[0.07] dark:hover:text-white"
-                        >
-                          <span className="grid h-7 w-7 place-items-center text-zinc-500 transition-colors group-hover:text-zinc-800 dark:text-zinc-400 dark:group-hover:text-white shrink-0">
-                            <Paperclip aria-hidden="true" className="h-3.5 w-3.5" />
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">{t('chat.addMenu.files')}</span>
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
+                          onSelectFolder={() => {
                             closeComposerAddMenu();
                             if (folderInputRef.current && 'webkitdirectory' in folderInputRef.current) {
                               folderInputRef.current.click();
@@ -5743,13 +5730,7 @@ export default function SessionChat({
                               toast.error(t('chat.upload.folderNotSupported'));
                             }
                           }}
-                          className="group flex h-10 w-full items-center gap-2.5 rounded-[9px] px-2 text-left text-[13px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100/90 hover:text-zinc-950 dark:text-zinc-200 dark:hover:bg-white/[0.07] dark:hover:text-white"
-                        >
-                          <span className="grid h-7 w-7 place-items-center text-zinc-500 transition-colors group-hover:text-zinc-800 dark:text-zinc-400 dark:group-hover:text-white shrink-0">
-                            <FolderUp aria-hidden="true" className="h-3.5 w-3.5" />
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">{t('chat.addMenu.folder')}</span>
-                        </button>
+                        />
                         {composerAddMenuSlot && (
                           <div className="mt-0.5 border-t border-zinc-100 pt-0.5 dark:border-white/[0.07]">
                             {typeof composerAddMenuSlot === 'function'
