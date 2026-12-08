@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -268,6 +269,7 @@ async def test_channel_message_refuses_sensitive_media_given_as_a_file_uri(_isol
     assert result.success is False and "拒绝发送" in result.error
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot contain ':'")
 async def test_channel_message_refuses_a_sensitive_relative_name_with_a_colon(
     _isolated_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
