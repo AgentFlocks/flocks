@@ -41,6 +41,21 @@ function dialogComponent(dialog: ExtensionDialog): DialogComponent {
   return component;
 }
 
+/** The dialog of an entry (`AccountMenuExtraItem.dialog`) over the page; nothing without one. */
+export function AccountMenuDialog({ item, onClose }: { item: AccountMenuExtraItem | null; onClose: () => void }) {
+  const Dialog = item?.dialog ? dialogComponent(item.dialog) : null;
+  if (!Dialog) return null;
+  // On the document body: the sidebar is a containing block for fixed boxes, and would hold the dialog in it.
+  return createPortal(
+    <LazyLoadErrorBoundary mode="overlay">
+      <Suspense fallback={null}>
+        <Dialog onClose={onClose} />
+      </Suspense>
+    </LazyLoadErrorBoundary>,
+    document.body,
+  );
+}
+
 interface AccountMenuProps {
   collapsed?: boolean;
   onNavigate?: () => void;
@@ -53,17 +68,22 @@ interface AccountMenuProps {
   extensionItems?: AccountMenuExtraItem[];
   onCheckUpdate: () => void;
   onLogout: () => void;
+  /**
+   * Opens an entry's dialog where it outlives this menu: the layout, which moves the menu from the
+   * sidebar to the scene manager's page and back. Without it the menu shows the dialog itself.
+   */
+  onOpenDialog?: (item: AccountMenuExtraItem) => void;
 }
 
 /** Account and version details share one footer entry and one menu. */
 export default function AccountMenu({
   collapsed = false, onNavigate, username, roleLabel, initial,
-  version, update, extensionItems = [], onCheckUpdate, onLogout,
+  version, update, extensionItems = [], onCheckUpdate, onLogout, onOpenDialog,
 }: AccountMenuProps) {
   const { t } = useTranslation('nav');
-  // The entry whose dialog is open over the page, if any.
+  // The entry whose dialog is open over the page, if any (when the menu shows its dialogs itself).
   const [dialogItem, setDialogItem] = useState<AccountMenuExtraItem | null>(null);
-  const Dialog = dialogItem?.dialog ? dialogComponent(dialogItem.dialog) : null;
+  const openDialog = onOpenDialog ?? setDialogItem;
   return (
     <>
     <HeaderMenu
@@ -127,7 +147,7 @@ export default function AccountMenu({
                 type="button"
                 role="menuitem"
                 aria-haspopup="dialog"
-                onClick={() => { close(); setDialogItem(item); }}
+                onClick={() => { close(); openDialog(item); }}
                 className={className}
               >
                 {body}
@@ -156,20 +176,13 @@ export default function AccountMenu({
         </>
       )}
     </HeaderMenu>
-    {/* On the document body: the sidebar is a containing block for fixed boxes, and would hold the dialog in it. */}
-    {Dialog && dialogItem && createPortal(
-      <LazyLoadErrorBoundary mode="overlay">
-        <Suspense fallback={null}>
-          <Dialog
-            onClose={() => {
-              setDialogItem(null);
-              onNavigate?.();
-            }}
-          />
-        </Suspense>
-      </LazyLoadErrorBoundary>,
-      document.body,
-    )}
+    <AccountMenuDialog
+      item={dialogItem}
+      onClose={() => {
+        setDialogItem(null);
+        onNavigate?.();
+      }}
+    />
     </>
   );
 }

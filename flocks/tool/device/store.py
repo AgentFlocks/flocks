@@ -24,7 +24,7 @@ from .models import (
     DeviceGroup,
     DeviceIntegration,
 )
-from .secrets import mask_for_display, resolve_for_runtime
+from .secrets import mask_for_display, resolve_for_runtime, unreadable_secret_fields
 
 log = Log.create(service="tool.device.store")
 
@@ -520,11 +520,13 @@ async def get_device_credentials(device_id: str) -> Optional[Dict[str, Any]]:
     if row is None or not bool(row["enabled"]):
         return None
     raw_fields: Dict[str, str] = json.loads(row["fields"] or "{}")
+    fields = resolve_for_runtime(raw_fields)
     return {
         "id": row["id"],
         "name": row["name"],
         "storage_key": row["storage_key"],
         "service_id": row["service_id"],
         "verify_ssl": bool(row["verify_ssl"]),
-        "fields": resolve_for_runtime(raw_fields),
+        "fields": fields,
+        "unreadable_secrets": unreadable_secret_fields(raw_fields, fields),
     }

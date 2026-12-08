@@ -589,3 +589,72 @@ async def test_soc_update_retains_group_and_backup_protection(client, monkeypatc
         for tree in (backup / str(index) / "package", backup / "replaced" / str(index) / "package"):
             assert json.loads((tree / "meta.json").read_text())["group"] == "My SOC workflows"
             assert json.loads((tree / "workflow.json").read_text())["description"] == definition["description"]
+
+
+@pytest.mark.parametrize("mode", ["child", "suite"])
+async def test_an_update_keeps_the_triggers_set_up_on_a_workflow(client, mode):
+    """INC-D2F0A4B8: the suite ships its triggers off, and updating it turned off what was running."""
+    await installer.install_plugin("component", "soc-workspace")
+    roots = {}
+    for workflow in ("stream_alert_denoise", "stream_alert_triage"):
+        record = local.get_record("workflow", workflow).model_copy(update={"version": "0.0.1"})
+        local.save_installed_record(record)
+        roots[workflow] = Path(record.installPath)
+    files = {workflow: root / "workflow.json" for workflow, root in roots.items()}
+    shipped = {workflow: json.loads(path.read_text(encoding="utf-8")) for workflow, path in files.items()}
+
+    def triggers(workflow):
+        return {t["id"]: t for t in json.loads(files[workflow].read_text(encoding="utf-8"))["triggers"]}
+
+    syslog, schedule = shipped["stream_alert_denoise"]["triggers"][0], shipped["stream_alert_triage"]["triggers"][0]
+    assert (syslog["enabled"], schedule["enabled"]) == (False, False)
+    files["stream_alert_denoise"].write_text(json.dumps({
+        **shipped["stream_alert_denoise"], "description": "an older release's",
+        "triggers": [{**syslog, "enabled": True, "source": {**syslog["source"], "port": 15140}}],
+    }), encoding="utf-8")
+    files["stream_alert_triage"].write_text(json.dumps({
+        **shipped["stream_alert_triage"], "description": "an older release's",
+        "triggers": [
+            {**schedule, "enabled": True, "inputs": {"an older release's": True}},
+            {"id": "mine", "type": "webhook", "enabled": True, "source": {"method": "POST"}},
+        ],
+    }), encoding="utf-8")
+
+    urls = ["/hub/plugins/component/soc-workspace/update"] if mode == "suite" else [
+        f"/hub/plugins/workflow/{workflow}/update" for workflow in roots
+    ]
+    for url in urls:
+        preview = (await client.post(url + "/preview")).json()
+        response = await client.post(url, json={"confirmationToken": preview["token"], "confirmChanges": True})
+        assert response.status_code == 200, response.text
+
+    for workflow in roots:
+        updated = json.loads(files[workflow].read_text(encoding="utf-8"))
+        assert {**updated, "triggers": None} == {**shipped[workflow], "triggers": None}
+    assert triggers("stream_alert_denoise") == {
+        syslog["id"]: {**syslog, "enabled": True, "source": {**syslog["source"], "port": 15140}},
+    }
+    assert triggers("stream_alert_triage") == {
+        schedule["id"]: {**schedule, "enabled": True},
+        "mine": {"id": "mine", "type": "webhook", "enabled": True, "source": {"method": "POST"}},
+    }
+
+
+@pytest.mark.parametrize("installed", ["{", "[]", '{"triggers": 1}'])
+def test_an_update_replaces_a_definition_nobody_can_read(tmp_path, installed):
+    old, new = tmp_path / "flow", tmp_path / "package"
+    for root, text in ((old, installed), (new, '{"name": "flow", "triggers": []}')):
+        root.mkdir()
+        (root / "workflow.json").write_text(text, encoding="utf-8")
+    installer._copy_package(new, old, plugin_type="workflow")
+    assert (old / "workflow.json").read_text(encoding="utf-8") == '{"name": "flow", "triggers": []}'
+
+
+def test_an_update_of_a_workflow_nothing_is_set_up_on_is_the_package(tmp_path):
+    old, new = tmp_path / "flow", tmp_path / "package"
+    text = '{"triggers": [{"id": "t", "type": "webhook", "enabled": false}], "name": "flow"}'
+    for root in (old, new):
+        root.mkdir()
+        (root / "workflow.json").write_text(text, encoding="utf-8")
+    installer._copy_package(new, old, plugin_type="workflow")
+    assert (old / "workflow.json").read_text(encoding="utf-8") == text

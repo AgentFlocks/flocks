@@ -73,7 +73,7 @@ _REFRESH_SECONDS = 8
 OPEN_STATES = frozenset({"pending", "reviewing", "approved"})
 #: Console holds one of these per node; an approved one takes up no such place.
 REVIEW_STATES = frozenset({"pending", "reviewing"})
-_RESEND = "申请可能已经交上去了，再提交一次会找回这份申请，不会重复"
+_RESEND = "申请可能已提交，再次提交将找回此申请，不会重复创建。"
 #: What Console lets the applicant withdraw.
 WITHDRAWABLE_STATES = frozenset({"pending", "reviewing", "approved"})
 
@@ -228,7 +228,7 @@ async def _fetch(client: httpx.AsyncClient, base: str, session: dict[str, Any], 
     resp.raise_for_status()
     data = resp.json()
     if not isinstance(data, dict):
-        raise EnterpriseUpgradeError("Console 的回答格式不对")
+        raise EnterpriseUpgradeError("Console 返回的数据格式异常，请稍后重试。")
     return data
 
 
@@ -267,7 +267,7 @@ async def applications() -> dict[str, Any]:
             except EnterpriseUpgradeError as exc:
                 note = str(exc)
             except TimeoutError:
-                note = f"Console 回答太慢（超过 {_REFRESH_SECONDS} 秒），先显示这台机器记下的状态"
+                note = f"Console 响应超时（超过 {_REFRESH_SECONDS} 秒），当前显示本机记录的状态。"
         pending = isinstance(await Storage.get(_PENDING_KEY), dict)
     return {"items": [public(r, licence_id, held_token) for r in records], "note": note, "pending_submission": pending}
 
@@ -292,7 +292,7 @@ async def _apply(form: dict[str, Any], applied_by: str) -> dict[str, Any]:
         machine, machine_kind, devid = await asyncio.to_thread(machine_names)
     except MachineIdUnreadable as exc:
         # Sent without it, the licence would not be bound to this machine although it could be.
-        raise EnterpriseUpgradeError(f"读不到这台机器的标识，先处理好再申请：{exc}") from exc
+        raise EnterpriseUpgradeError(f"机器标识读取失败，请处理后再申请：{exc}") from exc
     # A submission whose answer never came may be at Console already: the same key gets it back.
     pending = await Storage.get(_PENDING_KEY)
     kept_key = str(pending.get("idempotency_key") or "") if isinstance(pending, dict) else ""
@@ -350,7 +350,7 @@ async def _apply(form: dict[str, Any], applied_by: str) -> dict[str, Any]:
             resp = await client.post(f"{base}/v1/upgrade-requests", json=payload, headers=_headers(session))
     except httpx.HTTPError as exc:
         # No answer: it may have been made. The key stays for the next submission.
-        raise EnterpriseUpgradeError(f"提交后没有收到 Console 的回答（{exc}）：{_RESEND}") from exc
+        raise EnterpriseUpgradeError(f"提交后未收到 Console 的响应（{exc}）：{_RESEND}") from exc
     if 400 <= resp.status_code < 500:
         # Refused: nothing was made with a new key, so the next submission is a new one. A key
         # kept from a submission whose answer never came stays: that one may be at Console, and
@@ -364,13 +364,13 @@ async def _apply(form: dict[str, Any], applied_by: str) -> dict[str, Any]:
     # Anything else that is not a readable application (a 5xx from a proxy in front of Console, a
     # body that does not read) may still have been made there: the key stays.
     if resp.status_code >= 300:
-        raise EnterpriseUpgradeError(f"提交申请时 Console 回答 HTTP {resp.status_code}：{_RESEND}")
+        raise EnterpriseUpgradeError(f"提交申请时 Console 返回异常（HTTP {resp.status_code}）：{_RESEND}")
     try:
         data = resp.json()
     except ValueError as exc:
-        raise EnterpriseUpgradeError(f"Console 的回答读不懂：{_RESEND}") from exc
+        raise EnterpriseUpgradeError(f"Console 返回的数据无法识别：{_RESEND}") from exc
     if not isinstance(data, dict) or not data.get("request_id"):
-        raise EnterpriseUpgradeError(f"Console 的回答格式不对：{_RESEND}")
+        raise EnterpriseUpgradeError(f"Console 返回的数据格式异常：{_RESEND}")
     now = datetime.now(UTC).isoformat()
     record = _merge({"request_id": data["request_id"], "status": "pending", "details": details,
                      "created_at": now, "updated_at": now}, data)
@@ -468,7 +468,7 @@ async def _take(request_id: str) -> dict[str, Any]:
         raise EnterpriseUpgradeError("这份申请还没有审核通过，没有可启用的授权")
     present, held_token = await asyncio.to_thread(_on_machine)
     if present and present != issued:
-        raise EnterpriseUpgradeError(f"这台机器已经有授权 {present}，不覆盖")
+        raise EnterpriseUpgradeError(f"当前机器已有授权 {present}，不会覆盖。")
     # This very token on the machine already (taken twice, or a retry): the file stands, with the
     # patches it has gathered; Console still hears of it below.
     if token != held_token:
@@ -516,9 +516,9 @@ async def _sync_licence() -> dict[str, bool]:
         raise EnterpriseUpgradeError("这台机器已经是企业版")
     before = await asyncio.to_thread(enterprise.previous_edition)
     if not before or not before["license_id"]:
-        raise EnterpriseUpgradeError("这台机器上没有授权，不用同步")
+        raise EnterpriseUpgradeError("当前机器没有授权，无需同步。")
     if not enterprise._console_base_url():
-        raise EnterpriseUpgradeError("这台机器没有配置 Console（FLOCKS_CONSOLE_BASE_URL），同步不了授权")
+        raise EnterpriseUpgradeError("未配置 Console 地址（FLOCKS_CONSOLE_BASE_URL），无法同步授权。")
     try:
         session = await ConsoleLoginService.require_console_session()
     except ValueError as exc:
@@ -533,13 +533,13 @@ async def _sync_licence() -> dict[str, bool]:
     except httpx.HTTPError as exc:
         raise _console_error(exc, "同步授权失败") from exc
     except ValueError as exc:
-        raise EnterpriseUpgradeError("同步授权失败：Console 的回答读不懂") from exc
+        raise EnterpriseUpgradeError("授权同步失败：Console 返回的数据无法识别") from exc
     # The heartbeat wrote this and only logged a failure (a heartbeat goes on without the file); here
     # someone is waiting to hear of it.
     try:
         keep_previous_licence_current(answer)
     except OSError as exc:
-        raise EnterpriseUpgradeError(f"Console 答复了，但写不进这台机器的授权文件：{exc}") from exc
+        raise EnterpriseUpgradeError(f"已收到 Console 的响应，但写入本机授权文件失败：{exc}") from exc
     after = await asyncio.to_thread(enterprise.previous_edition)
     terms = ("license_status", "expires_at", "max_admins", "max_members")
     changed = after is not None and any(before.get(term) != after.get(term) for term in terms)
@@ -621,7 +621,7 @@ async def _import_licence(content: str) -> dict[str, Any]:
     _refuse_if_lapsed(record)
     standing = await asyncio.to_thread(enterprise.standing_licence_id)
     if standing and standing != issued:
-        raise EnterpriseUpgradeError(f"这台机器已经有授权 {standing}，不覆盖；它失效后再导入新的")
+        raise EnterpriseUpgradeError(f"当前机器已有授权 {standing}，不会覆盖，请在其失效后再导入。")
     with LICENCE_FILE_LOCK:
         now = int(time.time())
         path = licence_file()
@@ -686,7 +686,7 @@ async def offline_application(form: dict[str, Any], applied_by: str) -> dict[str
     try:
         machine, machine_kind, devid = await asyncio.to_thread(machine_names)
     except MachineIdUnreadable as exc:
-        raise EnterpriseUpgradeError(f"读不到这台机器的标识，先处理好再申请：{exc}") from exc
+        raise EnterpriseUpgradeError(f"机器标识读取失败，请处理后再申请：{exc}") from exc
     from flocks import __version__
     from flocks.console.login import ConsoleLoginService
 

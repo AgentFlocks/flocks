@@ -10,6 +10,7 @@ import requests
 
 from flocks.config.config_writer import ConfigWriter
 from flocks.security import get_secret_manager
+from flocks.tool.device.tls import requests_session
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -158,15 +159,16 @@ class DongjianClient:
         }
         if method.upper() in {"POST", "PUT", "DELETE", "PATCH"}:
             headers["Content-Type"] = "application/json"
-        response = requests.request(
-            method.upper(),
-            url,
-            params={k: v for k, v in (query or {}).items() if v is not None},
-            json=body if body not in (None, "") else None,
-            headers=headers,
-            timeout=self.config.timeout,
-            verify=self.config.verify_ssl,
-        )
+        with requests_session(self.config.verify_ssl) as session:
+            response = session.request(
+                method.upper(),
+                url,
+                params={k: v for k, v in (query or {}).items() if v is not None},
+                json=body if body not in (None, "") else None,
+                headers=headers,
+                timeout=self.config.timeout,
+                verify=self.config.verify_ssl,
+            )
         return _json_response(response)
 
 

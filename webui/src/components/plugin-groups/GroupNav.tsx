@@ -2,7 +2,9 @@ import { useEffect, useId, useRef, useState, type HTMLAttributes, type ReactNode
 import { GripVertical, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useOptionalToast } from '@/components/common/Toast';
-import { GroupActionCancelled, GroupSaveError, groupItemLabel, groupLabel, groupName, groupNoun, orderGroupNames, type GroupItemKind, type GroupNavEntry, type GroupNavItem, type GroupSelection } from './groupView';
+import { asPluginGroupList, pluginGroupAPI, type PluginGroupList, type PluginGroupScope } from '@/api/pluginGroups';
+import { extractServerMessage } from '@/utils/error';
+import { GroupActionCancelled, GroupMissingError, GroupSaveError, groupItemLabel, groupLabel, groupName, groupNoun, orderGroupNames, type GroupItemKind, type GroupNavEntry, type GroupNavItem, type GroupSelection } from './groupView';
 
 const RESOURCE_MIME = 'application/x-flocks-visible-plugin';
 const ORDER_MIME = 'application/x-flocks-group-order';
@@ -95,17 +97,29 @@ export interface GroupNavProps {
   selection: GroupSelection;
   onSelect: (name: GroupSelection) => void;
   onMove: (key: string, group: string | null) => Promise<void>;
-  /** Paged/filtered pages can check new names against their complete native inventory. */
-  onCreate?: (key: string, group: string) => Promise<void>;
-  /** Page callbacks must load the complete original native scope before writing. */
-  onRename: (from: string, to: string) => Promise<void>;
-  onDelete: (name: string) => Promise<void>;
+  /**
+   * Paged/filtered pages can check new names against their complete native inventory.
+   * Without a key (a group that starts empty) only the name is checked.
+   */
+  onCreate?: (key: string | null, group: string) => Promise<void>;
+  /**
+   * Page callbacks must load the complete original native scope before writing.
+   * `false`: items a filter hid were left in the group, which then still has them.
+   */
+  onRename: (from: string, to: string) => Promise<boolean | void>;
+  onDelete: (name: string) => Promise<boolean | void>;
   movingItem?: GroupNavItem | null;
   clearMovingItem?: () => void;
   /** Accept only a gesture started by this page's currently mounted resource. */
   consumeResourceDrag?: (token: string) => GroupNavItem | undefined;
   /** What this page groups, so messages say "智能体" or "工作流" instead of "插件". */
   itemKind?: GroupItemKind;
+  /**
+   * The page's own list of groups (names and order): a group can then be made
+   * empty, stays when its last item is moved out, and is gone only when deleted.
+   * Without it the groups are only the ones the items name, in a browser-local order.
+   */
+  scope?: PluginGroupScope;
   className?: string;
 }
 
@@ -157,7 +171,7 @@ function GroupDialog({ titleId, onClose, busy, children }: {
 /** Prop-driven native-group navigation. Only dialogs, feedback and personal order live here. */
 export default function GroupNav({
   preferenceKey, groups, total, ungroupedCount, inventoryComplete = false, items, selection, onSelect,
-  onMove, onCreate, onRename, onDelete, movingItem, clearMovingItem, consumeResourceDrag, itemKind = 'plugin', className = '',
+  onMove, onCreate, onRename, onDelete, movingItem, clearMovingItem, consumeResourceDrag, itemKind = 'plugin', scope, className = '',
 }: GroupNavProps) {
   const { t } = useTranslation('pluginGroups');
   const nouns = groupNoun(t, itemKind);
@@ -174,20 +188,82 @@ export default function GroupNav({
   const [error, setError] = useState('');
   // The server's own words behind a reworded failure, folded away under "技术详情".
   const [errorDetails, setErrorDetails] = useState('');
-  const names = groups.filter((entry) => entry.count > 0 && entry.name).map((entry) => entry.name);
+  // The page's stored list (scope): null until it has loaded, and if it cannot be.
+  const [groupList, setGroupList] = useState<PluginGroupList | null>(null);
+  const [listPending, setListPending] = useState(!!scope);
+  useEffect(() => {
+    setGroupList(null);
+    if (!scope) { setListPending(false); return undefined; }
+    let cancelled = false;
+    setListPending(true);
+    // Unreadable, the page goes on with the groups its items name; changes to the list stay off.
+    pluginGroupAPI.get(scope).then(({ data }) => { if (!cancelled) setGroupList(asPluginGroupList(data)); }, () => undefined)
+      .finally(() => { if (!cancelled) setListPending(false); });
+    return () => { cancelled = true; };
+  }, [scope]);
+  const canKeep = !!scope && !!groupList?.editable;
+  // The groups the page's items are in (as far as it shows them); the list may have more.
+  const itemGroups = groups.filter((entry) => entry.count > 0 && entry.name).map((entry) => entry.name);
+  const names = [...new Set([...itemGroups, ...(groupList?.groups ?? [])])];
   const storageKey = `flocks:plugin-group-order:${preferenceKey}`;
   const [personalOrder, setPersonalOrder] = useState(() => ({ key: storageKey, value: readOrder(storageKey) }));
   const saved = personalOrder.key === storageKey ? personalOrder.value : readOrder(storageKey);
   if (personalOrder.key !== storageKey) setPersonalOrder({ key: storageKey, value: saved });
   // A selected filter can have zero matches without its native group disappearing.
   const displayedNames = selection && !inventoryComplete && !names.includes(selection) ? [...names, selection] : names;
-  const ordered = orderGroupNames(displayedNames, saved);
+  // The stored order once the list was changed; until then the order this browser kept before there was one.
+  const ordered = orderGroupNames(displayedNames, groupList?.stored ? groupList.groups : saved);
+  // What each change tells the list: only the groups the items show, never a name the page has only
+  // from the list, so a page still showing an older list cannot bring back one deleted or renamed elsewhere.
+  const layout = ordered.filter((group) => itemGroups.includes(group));
   const editableItems = items.filter((item) => !item.readOnlyReason);
   const nameSignature = JSON.stringify(names);
 
   useEffect(() => {
-    if (inventoryComplete && selection && !names.includes(selection)) onSelect(null);
-  }, [inventoryComplete, nameSignature, selection, onSelect]);
+    if (inventoryComplete && !listPending && selection && !names.includes(selection)) onSelect(null);
+  }, [inventoryComplete, listPending, nameSignature, selection, onSelect]);
+  // The selection now, for a delete that ends after the user picked another group meanwhile.
+  // A page may show a new nav meanwhile (the tools page while it loads another group): gone,
+  // this one no longer knows the selection and leaves it to that one.
+  const latestSelection = useRef<GroupSelection | undefined>(selection);
+  useEffect(() => { latestSelection.current = selection; }, [selection]);
+  useEffect(() => () => { latestSelection.current = undefined; }, []);
+
+  /** A change to the stored list, its answer kept; a failure said in the server's words. */
+  const changeList = async (change: (scope: PluginGroupScope) => Promise<{ data: PluginGroupList }>) => {
+    if (!scope || !canKeep) return;
+    let answer: PluginGroupList | null;
+    try {
+      answer = asPluginGroupList((await change(scope)).data);
+    } catch (err) {
+      throw new Error(extractServerMessage(err) || t('errors.list'));
+    }
+    if (!answer) throw new Error(t('errors.list'));
+    setGroupList(answer);
+  };
+  /**
+   * A rename or delete of the page's items in the group, which the page loads whole first (and
+   * asks before moving them): whether the group has nothing left in it then. In the page's own
+   * list a group may have had none to move; a page may leave items a filter hid (false).
+   */
+  const pageChange = async (change: () => Promise<boolean | void>): Promise<boolean> => {
+    try {
+      return (await change()) !== false;
+    } catch (err) {
+      if (!(canKeep && err instanceof GroupMissingError)) throw err;
+      return true;
+    }
+  };
+  /** Before an item moves: keep the groups its items show, so the one it leaves stays even when empty. */
+  const keepShown = async () => {
+    if (!canKeep || !groupList) return;
+    if (groupList.stored && layout.every((group) => groupList.groups.includes(group))) return;
+    await changeList((current) => pluginGroupAPI.keep(current, layout));
+  };
+  const moveItem = (key: string, group: string | null) => run(async () => {
+    await keepShown();
+    await onMove(key, group);
+  });
 
   useEffect(() => {
     if (movingItem) setDestination(groupName(movingItem.group));
@@ -197,12 +273,27 @@ export default function GroupNav({
     if (source === target || !ordered.includes(source) || !ordered.includes(target)) return;
     const next = ordered.filter((value) => value !== source);
     next.splice(ordered.indexOf(target), 0, source);
+    if (scope) {
+      // The page's order, for everyone: shown at once, put back if it cannot be saved.
+      if (!canKeep || !groupList || busyRef.current) return;
+      const before = groupList;
+      setGroupList({ ...groupList, groups: next, stored: true });
+      void run(async () => {
+        try {
+          await changeList((current) => pluginGroupAPI.reorder(current, next, layout));
+        } catch (err) {
+          setGroupList(before);
+          throw err;
+        }
+      }, false, t('drag.orderPlaced'));
+      return;
+    }
     try { window.localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* browser-only preference */ }
     setPersonalOrder({ key: storageKey, value: next });
     toast.success(t('drag.orderPlaced'));
   };
 
-  const run = async (action: () => Promise<void>, close = true) => {
+  const run = async (action: () => Promise<void>, close = true, done = t('saved')) => {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
@@ -211,7 +302,7 @@ export default function GroupNav({
     try {
       await action();
       if (close) { setDialog(null); clearMovingItem?.(); }
-      toast.success(t('saved'));
+      toast.success(done);
     } catch (err) {
       if (err instanceof GroupActionCancelled) {
         // The user just declined the confirmation; nothing else to report.
@@ -246,7 +337,7 @@ export default function GroupNav({
       const item = consumeResourceDrag?.(event.dataTransfer.getData(RESOURCE_MIME));
       if (!item || item.readOnlyReason || !items.some((row) => row.key === item.key && !row.readOnlyReason)) return;
       if (target === undefined) openCreate(item.key);
-      else void run(() => onMove(item.key, target || null));
+      else void moveItem(item.key, target || null);
     },
   });
 
@@ -258,13 +349,39 @@ export default function GroupNav({
     if ([...next].length > 32) { setError(t('validation.tooLong')); return; }
     if (/[\u0000-\u001f\u007f]/.test(next)) { setError(t('validation.controlChars')); return; }
     if (names.includes(next)) { setError(t('validation.duplicate')); return; }
-    if (dialog.kind === 'rename') { void run(() => onRename(dialog.name, next)); return; }
-    const first = editableItems.find((item) => item.key === dialog.key);
-    if (!first) { setError(t('validation.firstPlugin', nouns)); return; }
-    void run(() => (onCreate ?? onMove)(first.key, next));
+    if (dialog.kind === 'rename') {
+      const from = dialog.name;
+      void run(async () => {
+        // Items a filter hid stay under the old name, which then keeps its place in the list.
+        if (await pageChange(() => onRename(from, next))) await changeList((current) => pluginGroupAPI.rename(current, from, next, layout));
+        if (selection === from) onSelect(next);
+      });
+      return;
+    }
+    const first = dialog.key ? editableItems.find((item) => item.key === dialog.key) : undefined;
+    // With the page's own list a new group may stay empty; without it, it needs its first item.
+    const keepsList = canKeep && !!onCreate;
+    if ((dialog.key && !first) || (!first && !keepsList)) { setError(t('validation.firstPlugin', nouns)); return; }
+    void run(async () => {
+      if (!keepsList) { await (onCreate ?? onMove)(first!.key, next); return; }
+      // The name against all of the page's items first (a filter or a page of them may hide some),
+      // then into the list, and only then the first item: the group it leaves is in the list by then.
+      await onCreate!(null, next);
+      await changeList((current) => pluginGroupAPI.create(current, next, layout));
+      if (first) await onMove(first.key, next);
+    });
   };
+  const deleteGroup = (group: string) => void run(async () => {
+    // The page asks first and moves the items out; one with items a filter hid stays.
+    if (!await pageChange(() => onDelete(group))) return;
+    await changeList((current) => pluginGroupAPI.remove(current, group, layout));
+    if (latestSelection.current === group) onSelect(null);
+  });
 
   const modalOpen = !!dialog || !!movingItem;
+  // A page with its own list orders it for everyone: only those who may change it.
+  const orderLocked = !!scope && !canKeep;
+  const orderLockedReason = !orderLocked || listPending ? undefined : groupList ? t('readOnly.admin') : t('errors.listLoad');
   const closeModal = () => { if (!busy) { setDialog(null); clearMovingItem?.(); setError(''); setErrorDetails(''); } };
   const errorBlock = (className: string) => error && <div role="alert" className={`${className} text-xs text-red-600`}>
     <p className="whitespace-pre-wrap">{error}</p>
@@ -284,8 +401,8 @@ export default function GroupNav({
     <aside className={`w-full shrink-0 md:w-52 ${className}`} aria-label={t('title')}>
       <div className="mb-2 flex items-center justify-between gap-2 px-2">
         <h2 className="text-xs font-semibold text-gray-600">{t('title')}</h2>
-        <button type="button" {...dropProps()} onClick={() => openCreate()} disabled={busy || !editableItems.length}
-          title={!editableItems.length ? t('readOnly.noEditable', nouns) : t('create')} aria-label={t('create')}
+        <button type="button" {...dropProps()} onClick={() => openCreate()} disabled={busy || (!editableItems.length && !canKeep)}
+          title={!editableItems.length && !canKeep ? t('readOnly.noEditable', nouns) : t('create')} aria-label={t('create')}
           className="rounded p-1 text-gray-500 hover:bg-gray-100 disabled:opacity-40"><Plus className="h-4 w-4" /></button>
       </div>
       {/* The drag hint only once something can be dragged; until then say there is nothing to group. */}
@@ -295,9 +412,13 @@ export default function GroupNav({
         {ordered.map((group) => {
           const entry = groups.find((row) => row.name === group) ?? { name: group, count: 0 };
           const label = groupLabel(group, t);
+          // A group only the page's list has: changed only by those who may change the list.
+          const listLocked = !canKeep && !!groupList?.groups.includes(group) && !(entry.count > 0);
+          const editLocked = busy || !!entry.readOnlyReason || listLocked;
+          const editReason = entry.readOnlyReason || (listLocked ? orderLockedReason : undefined);
           return <div key={group} className="flex items-center gap-0.5" {...dropProps(group, group)}>
-            <button type="button" draggable aria-label={t('drag.reorderLabel', { name: label })}
-              title={t('drag.reorderHint')} className="rounded p-0.5 text-gray-300 hover:text-gray-500"
+            <button type="button" draggable={!orderLocked} disabled={orderLocked} aria-label={t('drag.reorderLabel', { name: label })}
+              title={orderLockedReason ?? t('drag.reorderHint')} className="rounded p-0.5 text-gray-300 hover:text-gray-500 disabled:cursor-not-allowed disabled:opacity-40"
               onDragStart={(event) => {
                 const token = `${dialogTitleId}-${++orderSequence.current}`;
                 orderGesture.current = { token, name: group, element: event.currentTarget };
@@ -313,11 +434,11 @@ export default function GroupNav({
                 if (ordered[index]) reorder(group, ordered[index]);
               }}><GripVertical className="h-3 w-3" /></button>
             {navigationButton(group, label, entry.count)}
-            <button type="button" disabled={busy || !!entry.readOnlyReason} title={entry.readOnlyReason || t('rename')}
+            <button type="button" disabled={editLocked} title={editReason || t('rename')}
               aria-label={t('renameNamed', { name: label })} onClick={() => { setName(group); setError(''); setErrorDetails(''); setDialog({ kind: 'rename', name: group }); }}
               className="rounded p-1 text-gray-400 hover:bg-gray-100 disabled:opacity-40"><Pencil className="h-3 w-3" /></button>
-            <button type="button" disabled={busy || !!entry.readOnlyReason} title={entry.readOnlyReason || t('delete')}
-              aria-label={t('deleteNamed', { name: label })} onClick={() => void run(() => onDelete(group))}
+            <button type="button" disabled={editLocked} title={editReason || t('delete')}
+              aria-label={t('deleteNamed', { name: label })} onClick={() => deleteGroup(group)}
               className="rounded p-1 text-gray-400 hover:bg-gray-100 disabled:opacity-40"><Trash2 className="h-3 w-3" /></button>
           </div>;
         })}
@@ -335,10 +456,10 @@ export default function GroupNav({
                 className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm" />
             </label>
             <p className="mt-1 text-[11px] text-gray-400">{t('dialog.nameHint')}</p>
-            {dialog.kind === 'create' && <label className="mt-3 block text-xs text-gray-600">{t('dialog.firstPlugin', nouns)}
+            {dialog.kind === 'create' && <label className="mt-3 block text-xs text-gray-600">{t(canKeep ? 'dialog.firstPluginOptional' : 'dialog.firstPlugin', nouns)}
               <select value={dialog.key} onChange={(event) => setDialog({ kind: 'create', key: event.target.value })} disabled={busy}
                 className="mt-1 w-full rounded border border-gray-300 px-3 py-2 text-sm">
-                <option value="">{t('dialog.choosePlugin', nouns)}</option>
+                <option value="">{t(canKeep ? 'dialog.noPlugin' : 'dialog.choosePlugin', nouns)}</option>
                 {editableItems.map((item) => <option key={item.key} value={item.key}>{groupItemLabel(item)}</option>)}
               </select>
             </label>}
@@ -353,7 +474,7 @@ export default function GroupNav({
           <div className="mt-5 flex items-center justify-end gap-2">
             {!dialog && movingItem && <button type="button" onClick={() => openCreate(movingItem.key)} disabled={busy} className="mr-auto text-xs text-gray-600">{t('create')}</button>}
             <button type="button" onClick={closeModal} disabled={busy} className="rounded border px-3 py-1.5 text-xs">{t('cancel')}</button>
-            <button type="button" disabled={busy} onClick={dialog ? submit : () => { if (movingItem && !movingItem.readOnlyReason) void run(() => onMove(movingItem.key, destination || null)); }}
+            <button type="button" disabled={busy} onClick={dialog ? submit : () => { if (movingItem && !movingItem.readOnlyReason) void moveItem(movingItem.key, destination || null); }}
               className="rounded bg-slate-700 px-3 py-1.5 text-xs text-white disabled:opacity-50">{busy ? t('saving') : t('save')}</button>
           </div>
       </GroupDialog>}

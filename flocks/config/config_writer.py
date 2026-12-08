@@ -25,6 +25,7 @@ _FALLBACK_CONFIG_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "flocks.json": {
         "default_models": {
             "default_parameters": {
+                "enable_thinking": True,
                 "reasoning_effort": "high",
             },
         },
@@ -558,6 +559,18 @@ class ConfigWriter:
         """Get all model settings. Returns dict keyed by 'provider_id/model_id'."""
         data = cls._read_raw()
         return data.get("model_settings", {})
+
+    @classmethod
+    def get_global_default_parameters(cls) -> Dict[str, Any]:
+        """The parameters every model inherits (default_models.default_parameters)."""
+        data = cls._read_raw()
+        default_models = data.get("default_models")
+        parameters = (
+            default_models.get("default_parameters", {})
+            if isinstance(default_models, dict)
+            else {}
+        )
+        return dict(parameters) if isinstance(parameters, dict) else {}
 
     @classmethod
     def get_effective_model_default_parameters(

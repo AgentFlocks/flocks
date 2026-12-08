@@ -143,10 +143,10 @@ def test_default_verify_ssl_is_off_for_private_deployments(handler):
 # ---------------------------------------------------------------------------
 # _ssl_context: bool -> aiohttp ssl arg shape
 # ---------------------------------------------------------------------------
-def test_ssl_context_returns_none_when_verify_enabled(handler):
-    # When validation is on, returning None lets aiohttp use its default
-    # certifi-backed context (i.e. real validation).
-    assert handler._ssl_context(True) is None
+def test_ssl_context_keeps_default_validation_when_verify_enabled(handler):
+    # When validation is on, True lets aiohttp use its default context
+    # (i.e. real validation).
+    assert handler._ssl_context(True) is True
 
 
 def test_ssl_context_disables_validation_when_disabled(handler):
@@ -156,6 +156,9 @@ def test_ssl_context_disables_validation_when_disabled(handler):
     assert isinstance(ctx, _ssl.SSLContext)
     assert ctx.check_hostname is False
     assert ctx.verify_mode == _ssl.CERT_NONE
+    # The older handshakes private appliances still speak are accepted too.
+    assert any(c["kea"] == "kx-rsa" for c in ctx.get_ciphers())
+    assert ctx.minimum_version == _ssl.TLSVersion.MINIMUM_SUPPORTED
 
 
 # ---------------------------------------------------------------------------

@@ -51,7 +51,7 @@ class SandboxDockerConfig(BaseModel):
     )
     user: Optional[str] = Field(
         default=None,
-        description="容器用户 (e.g. sandbox / 1000:1000)",
+        description="容器用户 (e.g. sandbox / 1000:1000)；不配时用运行服务的账号的 uid:gid",
     )
     cap_drop: List[str] = Field(
         default_factory=lambda: ["ALL"],

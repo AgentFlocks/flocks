@@ -7,16 +7,19 @@
 #
 # Usage:
 #   packaging/linux/build-in-docker.sh [--arch x86_64|aarch64|all] [--output-dir DIR] [--cache-dir DIR]
-#       [--cn] [--image IMAGE] [--keep-container] [--allow-dirty]
+#       [--cn] [--image IMAGE] [--keep-container] [--allow-dirty] [--no-sandbox]
 #
 #   --arch      defaults to the host architecture. Building the other architecture needs
 #               QEMU user emulation in Docker (docker run --privileged --rm tonistiigi/binfmt --install all)
 #               and is several times slower; a same-arch machine or the CI matrix is faster.
-#   --cn        use China mirrors for Node.js / npm (uv and python-build-standalone still come from GitHub).
+#   --cn        use China mirrors for Node.js / npm and the Docker static binaries (uv and
+#               python-build-standalone still come from GitHub, the sandbox image from its registry).
 #   --allow-dirty  package the Git-visible working tree instead of the exact HEAD commit
 #               (uncommitted changes and untracked files included, ignored files never).
+#   --no-sandbox   leave out sandbox/ (Docker and the sandbox image, see build-offline-run.sh).
 #
-# Environment: DOCKER (docker binary, default "docker").
+# Environment: DOCKER (docker binary, default "docker"). FLOCKS_DOCKER_STATIC_BASE_URL,
+# FLOCKS_SANDBOX_REGISTRY_MIRROR and FLOCKS_SANDBOX_IMAGE_ARCHIVE (a file here) go to the build as they are.
 
 set -euo pipefail
 
@@ -32,6 +35,7 @@ CACHE_DIR="${FLOCKS_CACHE_ROOT:-$HOME/.cache/flocks-offline-build}"
 CN=0
 KEEP=0
 ALLOW_DIRTY=0
+NO_SANDBOX=0
 
 info() { printf '[build-in-docker] %s\n' "$*"; }
 fail() { printf '[build-in-docker] error: %s\n' "$*" >&2; exit 1; }
@@ -45,7 +49,8 @@ while [[ $# -gt 0 ]]; do
     --image) IMAGE="$2"; shift 2 ;;
     --keep-container) KEEP=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
-    -h|--help) sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-sandbox) NO_SANDBOX=1; shift ;;
+    -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) fail "unknown argument: $1" ;;
   esac
 done
@@ -87,8 +92,20 @@ build_one() {
   arch_cache="$CACHE_DIR/$arch"
   mkdir -p "$arch_cache/out"
   if [[ "$CN" -eq 1 ]]; then
-    mirror_env=(-e FLOCKS_NODE_BASE_URL=https://registry.npmmirror.com/-/binary/node -e FLOCKS_NPM_REGISTRY=https://registry.npmmirror.com/)
+    mirror_env=(-e FLOCKS_NODE_BASE_URL=https://registry.npmmirror.com/-/binary/node -e FLOCKS_NPM_REGISTRY=https://registry.npmmirror.com/
+                -e FLOCKS_DOCKER_STATIC_BASE_URL=https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable)
   fi
+  # where sandbox/ gets Docker and the image from, as the caller set it (after --cn: the caller's wins)
+  local sandbox_env=() build_flags=() name
+  for name in FLOCKS_DOCKER_STATIC_BASE_URL FLOCKS_SANDBOX_REGISTRY_MIRROR; do
+    if [[ -n "${!name:-}" ]]; then sandbox_env+=(-e "$name=${!name}"); fi
+  done
+  if [[ -n "${FLOCKS_SANDBOX_IMAGE_ARCHIVE:-}" ]]; then
+    [[ -f "$FLOCKS_SANDBOX_IMAGE_ARCHIVE" ]] || fail "FLOCKS_SANDBOX_IMAGE_ARCHIVE=$FLOCKS_SANDBOX_IMAGE_ARCHIVE is not a file"
+    sandbox_env+=(-v "$(cd "$(dirname "$FLOCKS_SANDBOX_IMAGE_ARCHIVE")" && pwd)/$(basename "$FLOCKS_SANDBOX_IMAGE_ARCHIVE"):/sandbox-image.tar:ro"
+                  -e FLOCKS_SANDBOX_IMAGE_ARCHIVE=/sandbox-image.tar)
+  fi
+  if [[ "$NO_SANDBOX" -eq 1 ]]; then build_flags+=(--no-sandbox); fi
 
   # export the sources here, where Git can see the checkout (a linked worktree's .git is a
   # pointer into the main repo, which the container does not see); the container only gets
@@ -125,13 +142,14 @@ build_one() {
     -v "$SCRIPT_DIR:/pkg:ro" \
     -v "$arch_cache:/root/.cache/flocks-offline-build" \
     ${mirror_env[@]+"${mirror_env[@]}"} \
+    ${sandbox_env[@]+"${sandbox_env[@]}"} \
     "$IMAGE" sleep infinity >/dev/null
   CURRENT_CONTAINER="$container"
 
   "$DOCKER" exec "$container" bash -c \
     'dnf -y install tar gzip findutils which diffutils procps-ng iproute python3 git >/root/.cache/flocks-offline-build/dnf.log 2>&1 || { tail -n 20 /root/.cache/flocks-offline-build/dnf.log; exit 1; }'
   "$DOCKER" exec "$container" bash -c \
-    "HOME=/root bash /pkg/build-offline-run.sh --repo-root /src --output-dir /root/.cache/flocks-offline-build/out"
+    "HOME=/root bash /pkg/build-offline-run.sh --repo-root /src --output-dir /root/.cache/flocks-offline-build/out ${build_flags[*]-}"
 
   mkdir -p "$OUTPUT_DIR/$arch"
   cp "$arch_cache/out/flocks-offline.run" "$arch_cache/out/flocks-offline.run.sha256" "$arch_cache/out/versions.json" "$OUTPUT_DIR/$arch/"

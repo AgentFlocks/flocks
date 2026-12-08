@@ -302,6 +302,28 @@ class TestLoadAgent:
         assert agent is not None
         assert agent.tools == ["read", "bash", "tool_search"]
 
+    def test_builtin_rex_junior_declares_the_executor_tools(self, monkeypatch):
+        # A subagent's turn is offered only the tools it declares: the shipped
+        # rex-junior must declare what delegated work needs, and no discovery.
+        monkeypatch.setattr(
+            "flocks.agent.toolset.get_all_enabled_tool_names",
+            lambda: [
+                "read", "glob", "grep", "edit", "write", "apply_patch", "bash", "skill_load",
+                "delegate_task", "todo", "run_workflow", "run_workflow_node", "webfetch",
+                "websearch", "channel_message", "send_to_session", "tool_search", "rag_retrieve",
+                "question",
+            ],
+        )
+        agent_dir = Path(_factory_module.__file__).parent / "agents" / "rex_junior"
+
+        agent = load_agent(agent_dir, native=True)
+
+        assert agent is not None
+        assert agent.name == "rex-junior"
+        # send_to_session: delegation asks the child to report intermediate results.
+        assert {"read", "write", "edit", "bash", "delegate_task", "send_to_session"} <= set(agent.tools)
+        assert not {"tool_search", "rag_retrieve", "question"} & set(agent.tools)
+
     def test_loads_model(self, tmp_path):
         agent_dir = _write_agent_dir(tmp_path, """
             name: model_agent
@@ -1133,3 +1155,58 @@ class TestDeleteYamlAgent:
     ):
         self._setup_plugin_dir(tmp_path, monkeypatch)
         assert delete_yaml_agent("nonexistent-agent") is False
+
+
+def test_agent_definitions_list_a_shadowed_agent_too(tmp_path, monkeypatch):
+    """``agent_definitions`` keeps every agent.yaml scan_and_load reads, shadowed ones included."""
+    from flocks.agent import agent_factory as factory
+
+    built_in, user = tmp_path / "builtin", tmp_path / "user"
+    for root in (built_in, user):
+        (root / "shared").mkdir(parents=True)
+        (root / "shared" / "agent.yaml").write_text("name: shared\n", encoding="utf-8")
+    (user / "broken").mkdir()
+    (user / "broken" / "agent.yaml").write_text("name: [unclosed\n", encoding="utf-8")
+    monkeypatch.setattr(factory, "_BUILTIN_AGENTS_DIR", built_in)
+    monkeypatch.setattr(factory, "_PLUGIN_AGENTS_DIR", user)
+    monkeypatch.chdir(tmp_path)
+
+    assert list(factory.scan_and_load()) == ["shared"]
+    assert factory.agent_definitions() == [
+        ("shared", built_in / "shared" / "agent.yaml"),
+        ("shared", user / "shared" / "agent.yaml"),
+    ]
+
+
+def test_agent_definitions_strict_refuse_an_agent_file_they_cannot_read(tmp_path, monkeypatch):
+    """Strict listing: an agent.yaml that cannot be read stops it (a partial list would let a name
+    through unchecked); one that reads but does not parse is still left out, as it does not load."""
+    import os
+
+    import pytest
+
+    from flocks.agent import agent_factory as factory
+
+    built_in, user = tmp_path / "builtin", tmp_path / "user"
+    built_in.mkdir()
+    (user / "locked").mkdir(parents=True)
+    locked = user / "locked" / "agent.yaml"
+    locked.write_text("name: locked\n", encoding="utf-8")
+    (user / "broken").mkdir()
+    (user / "broken" / "agent.yaml").write_text("name: [unclosed\n", encoding="utf-8")
+    monkeypatch.setattr(factory, "_BUILTIN_AGENTS_DIR", built_in)
+    monkeypatch.setattr(factory, "_PLUGIN_AGENTS_DIR", user)
+    monkeypatch.chdir(tmp_path)
+    os.chmod(locked, 0)
+    try:
+        assert factory.agent_definitions() == []
+        with pytest.raises(OSError):
+            factory.agent_definitions(strict=True)
+    finally:
+        os.chmod(locked, 0o644)
+    assert factory.agent_definitions(strict=True) == [("locked", locked)]
+    # Read but not UTF-8: it does not load, so it is no name -- in either mode, nothing stops.
+    (user / "garbled").mkdir()
+    (user / "garbled" / "agent.yaml").write_bytes(b"name: \xff\xfe\n")
+    assert factory.agent_definitions() == [("locked", locked)]
+    assert factory.agent_definitions(strict=True) == [("locked", locked)]

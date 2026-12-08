@@ -4,9 +4,11 @@
  * This module owns the rules that turn a user-selected ``File`` into something
  * the LLM API can actually accept:
  *
- *   1. Detection      — ``isImageFile`` decides whether to take the image path
- *                       (re-encode + base64) or the document path (multipart
- *                       upload to the backend).
+ *   1. Detection      — ``looksLikeImageFile`` picks the image path (re-encode
+ *                       + base64) at once; ``sniffImageMime`` then reads the
+ *                       first bytes, and a file that is not an image moves to
+ *                       the file path (multipart upload to the backend, which
+ *                       reads every upload's content).
  *   2. Encoding       — ``readFileAsDataUrl`` turns a ``File`` into a base64
  *                       ``data:`` URL the backend persists into a message
  *                       part. The backend then materialises it to disk
@@ -21,22 +23,20 @@
  *                       one turn.
  */
 
-/** Image MIME types we emit to the LLM API. */
+/** Image MIME types we emit to the LLM API (BMP is re-encoded to JPEG first). */
 export const IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
   'image/png',
   'image/gif',
   'image/webp',
-  'image/bmp',
 ]);
 
-/** Filename extensions we treat as images even when ``File.type`` is empty. */
-export const IMAGE_EXTENSIONS = new Set([
-  'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp',
-]);
+/** BMP header sizes (BITMAPCOREHEADER … BITMAPV5HEADER), as the backend checks them. */
+const BMP_HEADER_SIZES = new Set([12, 40, 52, 56, 64, 108, 124]);
 
-/** ``accept`` value for the file input when only images are allowed. */
-export const FILE_INPUT_ACCEPT_IMAGES = '.jpg,.jpeg,.png,.gif,.webp,.bmp';
+/** Names and browser types that suggest an image; ``sniffImageMime`` has the last word. */
+const LIKELY_IMAGE_MIME_TYPES = new Set([...IMAGE_MIME_TYPES, 'image/bmp']);
+const LIKELY_IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp']);
 
 // Cap LLM payload size. base64 inflates bytes by ~4/3, so each MB of raw
 // image becomes ~1.4 MB on the wire — a single 4-image batch easily blows
@@ -114,12 +114,54 @@ export function getFileExtension(filename: string): string {
   return idx >= 0 ? normalized.slice(idx + 1) : '';
 }
 
-/** True when ``file`` should be sent as an inline LLM image part. */
-export function isImageFile(file: File): boolean {
-  return (
-    IMAGE_MIME_TYPES.has(file.type) ||
-    IMAGE_EXTENSIONS.has(getFileExtension(file.name))
-  );
+/**
+ * Whether ``file`` is named or typed like an image the composer sends inline.
+ * Only a first guess, made at once: the bytes are checked before it is sent
+ * as an image, and a file that is not one goes to the file upload instead.
+ * Other files (an image without such a name included) are uploaded and read
+ * by the server, which looks at their content.
+ */
+export function looksLikeImageFile(file: File): boolean {
+  return LIKELY_IMAGE_MIME_TYPES.has(file.type) || LIKELY_IMAGE_EXTENSIONS.has(getFileExtension(file.name));
+}
+
+/** The image type the bytes start with, or ``null`` when they are not an image sent inline. */
+export function imageMimeFromBytes(bytes: Uint8Array): string | null {
+  const startsWith = (...signature: number[]) => signature.every((value, index) => bytes[index] === value);
+  if (startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'image/png';
+  if (startsWith(0xff, 0xd8, 0xff)) return 'image/jpeg';
+  if (startsWith(0x47, 0x49, 0x46, 0x38) && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) {
+    return 'image/gif';
+  }
+  if (startsWith(0x52, 0x49, 0x46, 0x46) && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+    return 'image/webp';
+  }
+  if (startsWith(0x42, 0x4d) && bytes.length >= 18 && bytes[6] === 0 && bytes[7] === 0 && bytes[8] === 0 && bytes[9] === 0) {
+    const headerSize = (bytes[14] | (bytes[15] << 8) | (bytes[16] << 16) | (bytes[17] << 24)) >>> 0;
+    if (BMP_HEADER_SIZES.has(headerSize)) return 'image/bmp';
+  }
+  return null;
+}
+
+/**
+ * The image type in ``file``'s first bytes, or ``null`` when it should go
+ * through the file upload instead: a renamed file is taken for what it is.
+ */
+export async function sniffImageMime(file: File): Promise<string | null> {
+  try {
+    return imageMimeFromBytes(await readBytes(file.slice(0, 32)));
+  } catch {
+    return null;
+  }
+}
+
+function readBytes(blob: Blob): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(blob);
+  });
 }
 
 /** Read a ``File`` as a ``data:<mime>;base64,...`` URL. */
@@ -168,13 +210,14 @@ export async function compressImageFile(
 ): Promise<File> {
   const maxEdge = opts.maxEdge ?? IMAGE_MAX_EDGE_PX;
   const quality = opts.quality ?? IMAGE_QUALITY;
+  // Types the LLM API does not take (BMP) are always re-encoded.
+  const sendable = IMAGE_MIME_TYPES.has(file.type);
   // Tiny images go through untouched, but only when caller didn't request a
   // smaller maxEdge (a batched turn may want to squeeze even small inputs).
-  if (file.size <= IMAGE_PASSTHROUGH_BYTES && opts.maxEdge === undefined) {
+  if (sendable && file.size <= IMAGE_PASSTHROUGH_BYTES && opts.maxEdge === undefined) {
     return file;
   }
-  const ext = getFileExtension(file.name);
-  if (ext === 'gif') return file; // animation would be lost.
+  if (file.type === 'image/gif') return file; // animation would be lost.
 
   let bitmap: ImageBitmap | null = null;
   try {
@@ -184,7 +227,7 @@ export async function compressImageFile(
   }
   try {
     const blob = await encodeJpegFromBitmap(bitmap, maxEdge, quality);
-    if (!blob || blob.size >= file.size) return file;
+    if (!blob || (sendable && blob.size >= file.size)) return file;
     const newName = file.name.replace(/\.[^.]+$/, '.jpg');
     return new File([blob], newName, { type: 'image/jpeg' });
   } finally {

@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import shutil
+import ssl
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -232,21 +233,8 @@ def test_client_cache_key_does_not_store_plaintext_password():
     assert key == ("https://waf.example.com", "admin", False)
 
 
-def test_ssl_cipher_downgrade_only_for_unverified_connections(monkeypatch):
+def test_only_unverified_connections_accept_the_older_handshakes():
     handler = _load_handler()
-
-    class _FakeContext:
-        def __init__(self) -> None:
-            self.ciphers: list[str] = []
-
-        def set_ciphers(self, value: str) -> None:
-            self.ciphers.append(value)
-
-    verified = _FakeContext()
-    unverified = _FakeContext()
-    monkeypatch.setattr(handler.ssl, "create_default_context", lambda: verified)
-    monkeypatch.setattr(handler.ssl, "_create_unverified_context", lambda: unverified)
-
     base = {
         "base_url": "https://waf.example.com",
         "username": "admin",
@@ -254,11 +242,15 @@ def test_ssl_cipher_downgrade_only_for_unverified_connections(monkeypatch):
         "timeout": 30,
     }
 
-    handler.WafClient(handler.RuntimeConfig(**base, verify_ssl=True))
-    handler.WafClient(handler.RuntimeConfig(**base, verify_ssl=False))
+    verified = handler.WafClient(handler.RuntimeConfig(**base, verify_ssl=True)).ssl_context
+    unverified = handler.WafClient(handler.RuntimeConfig(**base, verify_ssl=False)).ssl_context
 
-    assert verified.ciphers == []
-    assert unverified.ciphers == ["DEFAULT:@SECLEVEL=0"]
+    assert verified.verify_mode == ssl.CERT_REQUIRED and verified.check_hostname
+    assert not any(c["kea"] == "kx-rsa" for c in verified.get_ciphers())
+    assert unverified.verify_mode == ssl.CERT_NONE and not unverified.check_hostname
+    # RSA key exchange and TLS 1.0 / 1.1, as the device page's switch says.
+    assert any(c["kea"] == "kx-rsa" for c in unverified.get_ciphers())
+    assert unverified.minimum_version == ssl.TLSVersion.MINIMUM_SUPPORTED
 
 
 @pytest.mark.asyncio

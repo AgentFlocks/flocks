@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildPromptParts } from './imageUpload';
+import { buildPromptParts, imageMimeFromBytes, sniffImageMime } from './imageUpload';
 import type { ImagePartData } from './imageUpload';
 
 const img: ImagePartData = {
@@ -73,5 +73,37 @@ describe('buildPromptParts', () => {
     // is truthy so it DOES produce a text part. This test locks that behaviour.
     const parts = buildPromptParts(' ', [img]);
     expect(parts[0]).toMatchObject({ type: 'text', text: ' ' });
+  });
+});
+
+describe('image detection by content', () => {
+  const bytes = (...values: number[]) => new Uint8Array(values);
+  const bmp = (headerSize: number) => {
+    const header = new Uint8Array(18);
+    header.set([0x42, 0x4d, 0x46, 0, 0, 0, 0, 0, 0, 0, 0x36, 0, 0, 0, headerSize, 0, 0, 0]);
+    return header;
+  };
+
+  it('recognises the image types sent inline from their signatures', () => {
+    expect(imageMimeFromBytes(bytes(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a))).toBe('image/png');
+    expect(imageMimeFromBytes(bytes(0xff, 0xd8, 0xff, 0xe0))).toBe('image/jpeg');
+    expect(imageMimeFromBytes(new TextEncoder().encode('GIF89a'))).toBe('image/gif');
+    expect(imageMimeFromBytes(new TextEncoder().encode('RIFF\x00\x00\x00\x00WEBPVP8 '))).toBe('image/webp');
+    expect(imageMimeFromBytes(bmp(40))).toBe('image/bmp');
+  });
+
+  it('does not take text or other binaries for images', () => {
+    expect(imageMimeFromBytes(new TextEncoder().encode('BM is how this note starts'))).toBeNull();
+    expect(imageMimeFromBytes(bmp(41))).toBeNull();
+    expect(imageMimeFromBytes(new TextEncoder().encode('RIFF\x00\x00\x00\x00WAVEfmt '))).toBeNull();
+    expect(imageMimeFromBytes(bytes(0x50, 0x4b, 0x03, 0x04))).toBeNull();
+    expect(imageMimeFromBytes(bytes())).toBeNull();
+  });
+
+  it('reads the file, not its name or browser type', async () => {
+    const png = bytes(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d);
+    await expect(sniffImageMime(new File([png], 'notes.txt', { type: 'text/plain' }))).resolves.toBe('image/png');
+    await expect(sniffImageMime(new File([png], 'screenshot'))).resolves.toBe('image/png');
+    await expect(sniffImageMime(new File(['plain text'], 'photo.png', { type: 'image/png' }))).resolves.toBeNull();
   });
 });

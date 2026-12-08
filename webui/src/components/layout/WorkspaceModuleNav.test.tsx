@@ -16,10 +16,10 @@ const workspaces: HeaderWorkspace[] = [
 ];
 const storageKey = navItemOrderStorageKey('header-modules');
 
-function navigation(items = workspaces, onSelectWorkspace = vi.fn()) {
+function navigation(items = workspaces, onSelectWorkspace = vi.fn(), currentWorkspace = 'agent') {
   return <MemoryRouter>
-    <WorkspaceModuleNav workspaces={items} currentWorkspace="agent" onSelectWorkspace={onSelectWorkspace}
-      hasUnseenSuites={false} onOpenSceneManager={vi.fn()} />
+    <WorkspaceModuleNav workspaces={items} currentWorkspace={currentWorkspace} onSelectWorkspace={onSelectWorkspace}
+      hasUnseenSuites={false} />
   </MemoryRouter>;
 }
 
@@ -68,6 +68,17 @@ describe('header module ordering from dev', () => {
     fireEvent.pointerDown(source);
     fireEvent.click(source);
     expect(selected).toHaveBeenCalledWith('agent-workshop');
+  });
+
+  it('selects scene management as a module, last by default', () => {
+    const selected = vi.fn();
+    const view = render(navigation(workspaces, selected, 'scene-management'));
+    const scenes = screen.getByRole('button', { name: 'sceneManagement' });
+    expect(order(view.container).at(-1)).toBe('scene-management');
+    expect(scenes).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: 'Workbench' })).not.toHaveAttribute('aria-current');
+    fireEvent.click(scenes);
+    expect(selected).toHaveBeenCalledWith('scene-management');
   });
 
   it('synchronizes a changed order from another browser tab', () => {

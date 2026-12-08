@@ -138,6 +138,16 @@ class Command:
             return
 
         builtins = [
+            *[CommandDef(
+                name=name, description=description, template="",
+                execution_kind="session_control", allow_attachments=False,
+                visible_surfaces=("webui",),
+            ) for name, description in (
+                ("btw", "Ask a side question with live main-session context"),
+                ("insert", "Insert a message at the next agent step without stopping"),
+                ("steer", "Stop current execution and run this task immediately"),
+                ("fork", "Fork the current conversation into a new session"),
+            )],
             CommandDef(
                 name="init",
                 description="Analyze and create AGENTS.md for the project",

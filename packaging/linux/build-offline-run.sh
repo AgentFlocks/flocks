@@ -15,11 +15,13 @@
 # Usage:
 #   packaging/linux/build-offline-run.sh [--repo-root DIR] [--output-dir DIR]
 #       [--install-root /opt/flocks] [--cache-dir DIR]
-#       [--skip-webui-build] [--no-dev-group] [--ship-uv-cache] [--repack] [--allow-dirty]
+#       [--skip-webui-build] [--no-dev-group] [--ship-uv-cache] [--repack] [--allow-dirty] [--no-sandbox]
 #   --repack reuses an existing staging root (toolchain, venv, WebUI) and only refreshes
 #   the sources, installer files and versions.json before packing again.
 #   --allow-dirty exports the working tree as Git sees it (uncommitted changes and untracked
 #   files included, ignored files excluded) instead of the exact HEAD commit; see export-source.sh.
+#   --no-sandbox leaves out sandbox/ (Docker and the sandbox image, about 110 MB of the .run): the
+#   package then runs sandbox mode only on machines that have Docker and can pull the image.
 #
 # Environment overrides (mirrors):
 #   FLOCKS_PBS_BASE_URL   python-build-standalone release base URL
@@ -29,6 +31,8 @@
 #   FLOCKS_UV_DEFAULT_INDEX  PyPI index used while building the venv
 #   FLOCKS_NPM_REGISTRY      npm registry used while building the WebUI
 #   FLOCKS_ESBUILD_ARCHIVE   pre-downloaded target esbuild npm tarball (integrity is still checked)
+#   FLOCKS_DOCKER_STATIC_BASE_URL / FLOCKS_SANDBOX_REGISTRY_MIRROR / FLOCKS_SANDBOX_IMAGE_ARCHIVE
+#                            where sandbox/ gets Docker and the image from (sandbox/build-sandbox-bundle.sh)
 
 set -euo pipefail
 
@@ -43,12 +47,13 @@ DEV_GROUP=1
 SHIP_UV_CACHE=0
 REPACK=0
 ALLOW_DIRTY=0
+SANDBOX=1
 
 info() { printf '[build-offline-run] %s\n' "$*"; }
 fail() { printf '[build-offline-run] error: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,35p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -62,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --ship-uv-cache) SHIP_UV_CACHE=1; shift ;;
     --repack) REPACK=1; shift ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --no-sandbox) SANDBOX=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) fail "unknown argument: $1" ;;
   esac
@@ -331,6 +337,25 @@ if [[ -d "$INSTALL_ROOT/bundle" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# sandbox/: Docker and the sandbox image, for machines that cannot download them
+# ---------------------------------------------------------------------------
+# Built fresh each time from the cached downloads; the one of a staging root reused with
+# --repack is set aside, like bundle/ above, never deleted.
+if [[ -e "$INSTALL_ROOT/sandbox" ]]; then
+  mv "$INSTALL_ROOT/sandbox" "$CACHE_DIR/sandbox.previous-$(date +%s)"
+fi
+SANDBOX_DOCKER=""
+SANDBOX_IMAGE=""
+if [[ "$SANDBOX" -eq 1 ]]; then
+  bash "$SCRIPT_DIR/sandbox/build-sandbox-bundle.sh" --arch "$ARCH" --out "$INSTALL_ROOT/sandbox" \
+    --cache "$CACHE_DIR/sandbox" --manifest "$MANIFEST"
+  read -r SANDBOX_DOCKER _ < "$INSTALL_ROOT/sandbox/engine.txt"
+  read -r SANDBOX_IMAGE _ < "$INSTALL_ROOT/sandbox/images.txt"
+else
+  info "sandbox/ left out (--no-sandbox)"
+fi
+
+# ---------------------------------------------------------------------------
 # installer files + version stamp
 # ---------------------------------------------------------------------------
 mkdir -p "$INSTALL_ROOT/installer"
@@ -355,6 +380,7 @@ json.dump({
     "python": "${PY_VERSION}",
     "nodejs": "${NODE_VERSION}",
     "uv": "${UV_VERSION}",
+    "sandbox": {"docker": "${SANDBOX_DOCKER}", "image": "${SANDBOX_IMAGE}"} if "${SANDBOX_DOCKER}" else None,
 }, open(sys.argv[1], "w", encoding="utf-8"), indent=2, sort_keys=True)
 PY
 

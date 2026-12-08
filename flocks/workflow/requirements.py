@@ -246,10 +246,14 @@ class SandboxRequirementsInstaller:
         if not isinstance(env, dict):
             env = {}
 
-        cmd = ["docker", "exec", "-i", "-w", container_workdir]
+        from flocks.sandbox.docker import SANDBOX_UMASK_ARGV
+        from flocks.sandbox.engine import resolve_docker_binary
+
+        cmd = [resolve_docker_binary(), "exec", "-i", "-w", container_workdir]
         for k, v in env.items():
             cmd.extend(["-e", f"{k}={v}"])
-        cmd.append(container_name)
+        # What follows (python -c ..., pip install ...) runs with the usual umask.
+        cmd.extend([container_name, *SANDBOX_UMASK_ARGV])
         return cmd
 
     def _marker_path(self, key: str) -> str:

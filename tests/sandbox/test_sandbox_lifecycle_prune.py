@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from flocks.sandbox.types import SandboxConfig, SandboxPruneConfig
-from flocks.sandbox.shared import resolve_sandbox_scope_key, slugify_session_key
+from flocks.sandbox.shared import resolve_sandbox_scope_key
 
 
 def _cfg() -> SandboxConfig:
@@ -16,10 +16,15 @@ def _cfg() -> SandboxConfig:
 
 
 def _expected_container_name(cfg: SandboxConfig, session_key: str) -> str:
-    """Compute container name with the same naming logic as production code."""
-    scope_key = resolve_sandbox_scope_key(cfg.scope, session_key)
-    slug = "shared" if cfg.scope == "shared" else slugify_session_key(scope_key)
-    return f"{cfg.docker.container_prefix}{slug}"[:63]
+    """The container production code picks for the workspace these tests mount (/tmp/ws, /tmp/agent)."""
+    from flocks.sandbox.docker import sandbox_container_name
+
+    return sandbox_container_name(
+        cfg,
+        scope_key=resolve_sandbox_scope_key(cfg.scope, session_key),
+        workspace_dir="/tmp/ws",
+        agent_workspace_dir="/tmp/agent",
+    )
 
 
 @pytest.mark.asyncio

@@ -73,6 +73,9 @@ def test_sandbox_requirements_installer_passes_index_to_pip(monkeypatch) -> None
     install_cmd = calls[2]
     assert install_cmd[:5] == ["docker", "exec", "-i", "-w", "/workspace"]
     assert install_cmd[5] == "workflow-container"
+    # pip runs with the usual umask whatever the Docker daemon's is (see SANDBOX_UMASK_ARGV).
+    assert install_cmd[6:10] == ["sh", "-c", 'umask 0022; exec "$@"', "sh"]
+    install_cmd = install_cmd[:6] + install_cmd[10:]
     assert install_cmd[6:15] == [
         "python3",
         "-m",

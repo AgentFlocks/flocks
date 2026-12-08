@@ -6,6 +6,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionContextFile, SessionContextRootPage, SessionContextSnapshot } from '@/api/session';
 import SessionContextPanel from './SessionContextPanel';
 
+const chooseLocalPath = vi.hoisted(() => vi.fn());
+vi.mock('@/api/projectPathPicker', () => ({ chooseLocalPath }));
+
 const sessionApi = vi.hoisted(() => ({
   getContextFile: vi.fn(),
   readContextFile: vi.fn(),
@@ -165,6 +168,23 @@ describe('SessionContextPanel', () => {
     expect(screen.getByText('docx')).toBeInTheDocument();
   });
 
+  it('collapses empty sections and opens outputs on arrival until manually toggled', async () => {
+    const props = { sessionId: 'sess-1', loading: false, onClose: vi.fn(), onRefresh: vi.fn(), onFocusMessage: vi.fn() };
+    const empty = { ...snapshot, outputs: [], contextFiles: [], roots: [] };
+    const view = render(<SessionContextPanel {...props} snapshot={empty} />);
+    const output = screen.getByRole('button', { name: /Outputs/ });
+    expect(output).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('button', { name: /Context files/ })).toHaveAttribute('aria-expanded', 'false');
+    expect(await screen.findByRole('button', { name: 'Knowledge Sets' })).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(screen.getByTitle('context.addFolder'));
+    expect(screen.getByPlaceholderText('context.folderPathPlaceholder')).toBeVisible();
+    view.rerender(<SessionContextPanel {...props} snapshot={snapshot} />);
+    expect(output).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(output);
+    view.rerender(<SessionContextPanel {...props} snapshot={{ ...snapshot }} />);
+    expect(output).toHaveAttribute('aria-expanded', 'false');
+  });
+
   it('appends Datasets after Skills without remounting existing Context inputs or sections on Dataset failure/retry', async () => {
     const user = userEvent.setup();
     renderPanel();
@@ -179,7 +199,7 @@ describe('SessionContextPanel', () => {
     const progress = screen.getByText('Write report');
     const skill = screen.getByText('docx');
     const search = screen.getByPlaceholderText('context.searchPlaceholder');
-    const selectors = screen.getAllByRole('combobox');
+    expect(search.parentElement?.parentElement).toContainElement(screen.getByTitle('context.refresh'));
     await user.type(search, 'report');
     await user.click(screen.getByTitle('context.addFolder'));
     const folderInput = screen.getByPlaceholderText('context.folderPathPlaceholder');
@@ -195,7 +215,7 @@ describe('SessionContextPanel', () => {
     expect(search).toHaveValue('report');
     expect(screen.getByPlaceholderText('context.folderPathPlaceholder')).toBe(folderInput);
     expect(folderInput).toHaveValue('/preserve/draft');
-    expect(screen.getAllByRole('combobox')).toEqual(selectors);
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
     expect(screen.getByText('report.md')).toBe(output);
     expect(screen.getByText('Write report')).toBe(progress);
     expect(screen.getByText('docx')).toBe(skill);
@@ -548,6 +568,24 @@ describe('SessionContextPanel', () => {
     await act(async () => latest.resolve({ content: 'Latest A' }));
     await act(async () => { first.resolve({ content: 'Old A' }); second.resolve({ content: 'Old B' }); });
     expect(screen.getByTestId('file-preview')).toHaveTextContent('report.md:Latest A');
+  });
+
+  it('preserves the draft on picker cancel and adds a selected path only on confirmation', async () => {
+    const user = userEvent.setup();
+    chooseLocalPath.mockResolvedValueOnce('').mockResolvedValueOnce('/selected folder');
+    renderPanel();
+    await user.click(screen.getByTitle('context.addFolder'));
+    const input = screen.getByPlaceholderText('context.folderPathPlaceholder');
+    const browse = screen.getByRole('button', { name: 'nav:history.chooseFolder' });
+    await user.type(input, '/draft');
+    await user.click(browse);
+    expect(input).toHaveValue('/draft');
+    await user.click(browse);
+    expect(chooseLocalPath).toHaveBeenCalledWith('folder');
+    expect(input).toHaveValue('/selected folder');
+    expect(sessionApi.addContextFolder).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'context.add' }));
+    expect(sessionApi.addContextFolder).toHaveBeenCalledWith('sess-1', '/selected folder');
   });
 
   it('does not refresh or show a stale folder mutation error after switching sessions', async () => {

@@ -7,6 +7,29 @@ import json
 import pytest
 
 
+@pytest.mark.parametrize("use_fallback", [False, True], ids=["bundled", "fallback"])
+def test_first_start_defaults_to_thinking(tmp_path, monkeypatch, use_fallback):
+    from flocks.config import config_writer
+    from flocks.config.config import Config
+    from flocks.provider.options import build_provider_options
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("FLOCKS_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr(Config, "_global_config", None)
+    monkeypatch.setattr(Config, "_cached_config", None)
+    if use_fallback:
+        monkeypatch.setattr(config_writer, "_get_example_config_dir", lambda: tmp_path / "missing")
+
+    config_writer.ensure_config_files()
+
+    config = json.loads((config_dir / "flocks.json").read_text(encoding="utf-8"))
+    assert config["default_models"]["default_parameters"]["enable_thinking"] is True
+    options = build_provider_options(
+        "openai-compatible", "qwen3.6-plus", resolve_max_tokens=False,
+    )
+    assert options["extra_body"]["enable_thinking"] is True
+
+
 def test_ensure_config_files_creates_from_examples(tmp_path, monkeypatch):
     """Test that ensure_config_files creates config files from examples."""
     config_dir = tmp_path / "home" / ".flocks" / "config"

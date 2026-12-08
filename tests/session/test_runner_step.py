@@ -209,6 +209,96 @@ class TestToolLoopGuard:
         assert runner._update_tool_loop_guard(repeated_tool, last_user_id="user-1")["action"] == "allow"
         assert state["exact_count"] == 1
 
+    def test_halts_identical_failing_call_even_when_each_step_has_text(self):
+        """Seen live: device_manage update with fields={} failed the same way every
+        step while the model wrote a line of text first, so the guard never counted."""
+        runner = _make_runner("ses_runner_tool_loop_failing_with_text")
+        result = StepResult(
+            action="continue",
+            content="字段没带上，我再更新一次。",
+            tool_calls=[ToolCall(
+                id="c1", name="device_manage",
+                arguments={"action": "update", "device_id": "dev-1", "fields": {}},
+            )],
+            _failed_tool_call=True,
+        )
+
+        decisions = [runner._update_tool_loop_guard(result, last_user_id="user-1") for _ in range(3)]
+
+        assert [decision["action"] for decision in decisions] == ["allow", "warn", "halt"]
+        assert decisions[2]["reason"] == "repeated_exact_tool_call"
+        assert decisions[2]["failed"] is True
+        assert runner._should_warn_about_tool_loop(last_user_id="user-1") is True
+
+    def test_text_still_resets_identical_successful_calls(self):
+        runner = _make_runner("ses_runner_tool_loop_success_with_text")
+        result = StepResult(
+            action="continue",
+            content="任务还在跑，再查一次。",
+            tool_calls=[ToolCall(id="c1", name="task_status", arguments={"id": "t1"})],
+        )
+
+        decisions = [runner._update_tool_loop_guard(result, last_user_id="user-1") for _ in range(4)]
+
+        assert [decision["action"] for decision in decisions] == ["allow"] * 4
+        assert runner._get_tool_loop_guard_state(last_user_id="user-1")["exact_count"] == 0
+
+    def test_failing_calls_with_text_and_changing_args_allow(self):
+        runner = _make_runner("ses_runner_tool_loop_failing_varied")
+        decisions = [
+            runner._update_tool_loop_guard(StepResult(
+                action="continue",
+                content="换个字段再试。",
+                tool_calls=[ToolCall(
+                    id=f"c{idx}", name="device_manage",
+                    arguments={"action": "update", "device_id": "dev-1", "fields": {"base_url": f"http://h{idx}"}},
+                )],
+                _failed_tool_call=True,
+            ), last_user_id="user-1")
+            for idx in range(4)
+        ]
+
+        assert [decision["action"] for decision in decisions] == ["allow"] * 4
+
+    @staticmethod
+    def _step(*, text: str = "", failed: bool = False) -> StepResult:
+        return StepResult(
+            action="continue",
+            content=text,
+            tool_calls=[ToolCall(id="c", name="mcp_query", arguments={"q": "same"})],
+            _failed_tool_call=failed,
+        )
+
+    def test_success_after_failures_with_text_is_not_a_loop(self):
+        """Two narrated retries of a busy call, then the same call goes through."""
+        runner = _make_runner("ses_runner_tool_loop_recovered")
+        steps = [
+            self._step(text="连接池满了，再试一次。", failed=True),
+            self._step(text="还是忙，再试一次。", failed=True),
+            self._step(),
+        ]
+
+        decisions = [runner._update_tool_loop_guard(step, last_user_id="user-1") for step in steps]
+
+        assert [decision["action"] for decision in decisions] == ["allow", "warn", "allow"]
+
+    def test_failure_with_text_after_tool_only_successes_is_not_a_loop(self):
+        runner = _make_runner("ses_runner_tool_loop_success_then_fail")
+        steps = [self._step(), self._step(), self._step(text="这次失败了，换个办法。", failed=True)]
+
+        decisions = [runner._update_tool_loop_guard(step, last_user_id="user-1") for step in steps]
+
+        assert [decision["action"] for decision in decisions] == ["allow", "warn", "allow"]
+
+    def test_tool_only_streak_with_successes_halts_without_failure_wording(self):
+        runner = _make_runner("ses_runner_tool_loop_mixed_tool_only")
+        steps = [self._step(), self._step(), self._step(failed=True)]
+
+        decisions = [runner._update_tool_loop_guard(step, last_user_id="user-1") for step in steps]
+
+        assert [decision["action"] for decision in decisions] == ["allow", "warn", "halt"]
+        assert decisions[2]["failed"] is False
+
     @pytest.mark.parametrize("tool_name,successful_sleep", [("sleep", False), ("echo_tool", True)])
     def test_does_not_exempt_unsuccessful_sleep_or_other_tools(self, tool_name, successful_sleep):
         runner = _make_runner("ses_runner_sleep_guard_failures")
@@ -3407,6 +3497,7 @@ async def test_process_step_persists_visible_error_when_model_returns_empty_stre
         runner.session.id,
         MessageRole.USER,
         "hello",
+        part_metadata={"insertPending": True},
         agent="rex",
         model={"providerID": "empty-provider", "modelID": "empty-model"},
     )
@@ -3438,6 +3529,7 @@ async def test_process_step_persists_visible_error_when_model_returns_empty_stre
     runner.callbacks = RunnerCallbacks(event_publish_callback=publish_event)
 
     result = await runner._process_step(messages, user)
+    assert (await Message.parts(user.id, runner.session.id))[0].metadata["insertPending"] is True
     messages_with_parts = await Message.list_with_parts(runner.session.id)
     assistant = next(item for item in messages_with_parts if item.info.role == MessageRole.ASSISTANT)
     visible_text = "\n".join(
@@ -4053,6 +4145,8 @@ async def test_process_step_tool_loop_guard_across_runner_instances(
     monkeypatch.setattr(runner_mod.Message, "parts", AsyncMock(return_value=[]))
     monkeypatch.setattr(runner_mod.Message, "create", create_mock)
     monkeypatch.setattr(runner_mod.Message, "update", update_mock)
+    store_part_mock = AsyncMock(side_effect=lambda _session_id, _message_id, part: part)
+    monkeypatch.setattr(runner_mod.Message, "store_part", store_part_mock)
     monkeypatch.setattr(SessionRunner, "_call_llm", fake_call_llm)
 
     last_user = UserMessageInfo(
@@ -4087,8 +4181,111 @@ async def test_process_step_tool_loop_guard_across_runner_instances(
         assert shared_cache["tool_loop_guard"]["exact_count"] == 0
         assert runner._should_warn_about_tool_loop(last_user_id=last_user.id) is False
     else:
-        assert update_mock.await_args_list[-2].kwargs["content"].startswith(f"Stopped the loop because `{tool_name}`")
+        # The reason is stored as a text part (MessageInfo has no text field), so
+        # the chat shows why the turn ended and the next turn's model sees it.
+        halt_part = store_part_mock.await_args_list[-1].args[2]
+        assert halt_part.type == "text"
+        assert halt_part.messageID == "msg_assistant_tool_loop_3"
+        assert halt_part.text == result.content
         assert update_mock.await_args_list[-1].kwargs["finish"] == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed,turn_count", [(True, 3), (False, 4)], ids=["failing", "succeeding"])
+async def test_process_step_tool_loop_guard_stops_failing_call_repeated_with_text(
+    monkeypatch, failed, turn_count,
+):
+    shared_cache = {}
+    provider = MagicMock()
+    provider.is_configured.return_value = True
+    update_mock = AsyncMock(return_value=None)
+    create_mock = AsyncMock(
+        side_effect=[
+            SimpleNamespace(id=f"msg_assistant_failing_loop_{idx}")
+            for idx in range(1, turn_count + 1)
+        ]
+    )
+
+    async def fake_call_llm(self, provider, messages, tools, agent, assistant_msg):  # noqa: ANN001
+        del provider, messages, tools, agent, assistant_msg
+        return StepResult(
+            action="continue",
+            content="字段没带上，我再更新一次。",
+            tool_calls=[ToolCall(
+                id="c-update", name="device_manage",
+                arguments={"action": "update", "device_id": "dev-1", "fields": {}},
+            )],
+            _failed_tool_call=failed,
+        )
+
+    monkeypatch.setattr(runner_mod.Agent, "get", AsyncMock(return_value=SimpleNamespace(
+        name="rex",
+        steps=None,
+        mode="primary",
+        prompt="",
+        tools=["device_manage"],
+    )))
+    monkeypatch.setattr(runner_mod.Provider, "get", lambda provider_id: provider)
+    monkeypatch.setattr(runner_mod.Provider, "apply_config", AsyncMock(return_value=None))
+    monkeypatch.setattr(runner_mod.SessionPrompt, "build_system_prompt_blocks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runner_mod.Message, "get_text_content", AsyncMock(return_value="hi"))
+    monkeypatch.setattr(runner_mod.Message, "parts", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runner_mod.Message, "create", create_mock)
+    monkeypatch.setattr(runner_mod.Message, "update", update_mock)
+    store_part_mock = AsyncMock(side_effect=lambda _session_id, _message_id, part: part)
+    monkeypatch.setattr(runner_mod.Message, "store_part", store_part_mock)
+    monkeypatch.setattr(SessionRunner, "_call_llm", fake_call_llm)
+
+    last_user = UserMessageInfo(
+        id="msg_user_failing_loop",
+        sessionID="ses_runner_failing_loop",
+        role="user",
+        time={"created": 1_000},
+        agent="rex",
+        model={"providerID": "anthropic", "modelID": "claude-sonnet"},
+    )
+
+    results = []
+    publish_mock = AsyncMock(return_value=None)
+    for _ in range(turn_count):
+        runner = SessionRunner(session=_make_session("ses_runner_failing_loop"), static_cache=shared_cache)
+        runner.callbacks = RunnerCallbacks(on_error=AsyncMock(), event_publish_callback=publish_mock)
+        monkeypatch.setattr(runner, "_build_callable_tool_schema", AsyncMock(return_value=[
+            {"type": "function", "function": {"name": "device_manage", "description": "", "parameters": {}}}
+        ]))
+        monkeypatch.setattr(
+            runner,
+            "_to_chat_messages",
+            AsyncMock(return_value=[SimpleNamespace(role="user", content="hi")]),
+        )
+        results.append(await runner._process_step([last_user], last_user))
+
+    if not failed:
+        assert [result.action for result in results] == ["continue"] * turn_count
+        assert shared_cache["tool_loop_guard"]["exact_count"] == 0
+        return
+    assert [result.action for result in results] == ["continue", "continue", "stop"]
+    halted = results[-1]
+    assert halted.content.startswith(
+        "Stopped the loop because `device_manage` was called 3 times in a row with the same arguments"
+    )
+    assert "failed" in halted.content
+    assert halted.error == "runner_tool_loop_guard_halt:repeated_exact_tool_call:device_manage"
+    halt_part = store_part_mock.await_args_list[-1].args[2]
+    assert (halt_part.type, halt_part.messageID, halt_part.text) == (
+        "text", "msg_assistant_failing_loop_3", halted.content,
+    )
+    assert update_mock.await_args_list[-1].kwargs["finish"] == "stop"
+    # Live clients (TUI, `flocks run`) only learn of a part from its event, and print
+    # text once it carries time.end.
+    published = [
+        call.args[1]["part"] for call in publish_mock.await_args_list
+        if call.args[0] == "message.part.updated" and call.args[1]["part"].get("text") == halted.content
+    ]
+    assert len(published) == 1
+    assert published[0]["id"] == halt_part.id
+    assert published[0]["messageID"] == "msg_assistant_failing_loop_3"
+    assert published[0]["time"]["end"] is not None
 
 
 @pytest.mark.asyncio

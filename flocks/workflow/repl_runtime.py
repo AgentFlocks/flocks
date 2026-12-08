@@ -496,8 +496,11 @@ class SandboxPythonExecRuntime(Runtime):
         # calls, one after another, reach the same objects.
         services = _workflow_services(self.cancel_checker)
         python_cmd = self._build_python_cmd(code=code, bridge_token=token, services=services)
+        from flocks.sandbox.docker import SANDBOX_UMASK_PREFIX
+        from flocks.sandbox.engine import resolve_docker_binary
+
         cmd = [
-            "docker",
+            resolve_docker_binary(),
             "exec",
             "-i",
             "-w",
@@ -505,7 +508,7 @@ class SandboxPythonExecRuntime(Runtime):
         ]
         for k, v in env.items():
             cmd.extend(["-e", f"{k}={v}"])
-        cmd.extend([container_name, "sh", "-lc", python_cmd])
+        cmd.extend([container_name, "sh", "-lc", SANDBOX_UMASK_PREFIX + python_cmd])
         try:
             proc = subprocess.Popen(
                 cmd,

@@ -39,12 +39,20 @@ from flocks.tool.registry import (
     ToolRegistry,
     ToolResult,
 )
+from flocks.utils.content_type import detect_path
 from flocks.workspace.manager import WorkspaceManager
 
 SUPPORTED_SUFFIXES = {
     ".pdf", ".docx", ".doc", ".html", ".htm",
     ".ppt", ".pptx", ".xls", ".xlsx",
 }
+# What these bytes are does not settle the format (a damaged or encrypted
+# file): the name decides, as it always did.
+_UNDECIDED_MIMES = {"application/octet-stream", "application/zip", "application/x-ole-storage"}
+
+
+class UnsupportedDocument(ValueError):
+    """The file's content is not a document this tool parses."""
 WORD_NAMESPACE = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 PRESENTATION_NAMESPACE = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
@@ -617,11 +625,30 @@ def _extract_with_pandoc(file_path: Path) -> str:
     return _normalize_markdown(result.stdout)
 
 
+def _parser_suffix(path: Path) -> str:
+    """The format ``path`` is parsed as: what its bytes are, else what its name says.
+
+    An uploaded file may have no extension or a wrong one. Raises
+    UnsupportedDocument when the content is something else.
+    """
+    suffix = path.suffix.lower()
+    found = detect_path(path)
+    if found.suffix in SUPPORTED_SUFFIXES:
+        return found.suffix
+    if found.is_text and found.mime == "text/html":
+        return suffix if suffix in {".html", ".htm"} else ".html"
+    if suffix in SUPPORTED_SUFFIXES and found.mime in _UNDECIDED_MIMES:
+        return suffix
+    hint = "; read it with the read tool" if found.is_text else ""
+    raise UnsupportedDocument(f"{path.name or 'the file'} holds {found.label}, not a PDF, Office or HTML document{hint}")
+
+
 def _parse_private_copy(source: str) -> tuple[str, str, list[str]]:
     """Run the extractors on a private copy of ``source``, read without following a link.
 
     The parsers open files by path; the copy keeps them on the document the
-    checked path holds, whatever is put on the way to it meanwhile.
+    checked path holds, whatever is put on the way to it meanwhile. The copy
+    is named for the format its content is in.
     """
     with tempfile.TemporaryDirectory(prefix="flocks-doc-") as directory:
         copy = Path(directory) / Path(source).name
@@ -633,6 +660,11 @@ def _parse_private_copy(source: str) -> tuple[str, str, list[str]]:
                 shutil.copyfileobj(reader, writer, 1024 * 1024)
         finally:
             os.close(fd)
+        suffix = _parser_suffix(copy)
+        if copy.suffix.lower() != suffix:
+            renamed = copy.with_name(f"document{suffix}")
+            copy.rename(renamed)
+            copy = renamed
         return _run_extractors(copy)
 
 
@@ -770,13 +802,6 @@ async def doc_parser(
             return ToolResult(success=False, error=f"Input file not found: {input_file}")
     except nofollow.LinkOnTheWay:
         return ToolResult(success=False, error=changed_before_asking(str(input_file)))
-    if input_file.suffix.lower() not in SUPPORTED_SUFFIXES:
-        supported = ", ".join(sorted(SUPPORTED_SUFFIXES))
-        return ToolResult(
-            success=False,
-            error=f"Unsupported file type: {input_file.suffix or '(none)'}. Supported: {supported}",
-        )
-
     sandbox = ctx.extra.get("sandbox") if ctx.extra else None
     if isinstance(sandbox, dict) and sandbox.get("workspace_access") == "ro":
         # same gate as write/edit/apply_patch: a read-only workspace must not be written
@@ -814,6 +839,9 @@ async def doc_parser(
         markdown, parser_name, errors = await asyncio.to_thread(_parse_private_copy, str(input_file))
     except nofollow.LinkOnTheWay:
         return ToolResult(success=False, error=changed_before_asking(str(input_file)))
+    except UnsupportedDocument as exc:
+        supported = ", ".join(sorted(SUPPORTED_SUFFIXES))
+        return ToolResult(success=False, error=f"Unsupported file type: {exc}. Supported: {supported}")
     except OSError as exc:
         return ToolResult(success=False, error=f"Failed to read document: {exc}")
     if not markdown:

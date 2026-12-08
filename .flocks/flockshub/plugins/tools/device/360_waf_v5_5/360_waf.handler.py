@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from flocks.config.config_writer import ConfigWriter
 from flocks.security import get_secret_manager
+from flocks.tool.device.tls import unverified_context
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -217,11 +218,7 @@ class WafClient:
             if self.verify_ssl:
                 self.ssl_context = ssl.create_default_context()
             else:
-                self.ssl_context = ssl._create_unverified_context()
-                try:
-                    self.ssl_context.set_ciphers("DEFAULT:@SECLEVEL=0")
-                except Exception:
-                    pass
+                self.ssl_context = unverified_context()
         else:
             self.ssl_context = None
 

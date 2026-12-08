@@ -82,3 +82,26 @@ def test_watcher_watches_flocks_root_plugin_skills(tmp_path, monkeypatch):
 
     assert str(root / "plugins" / "skills") in watch_dirs
     assert str(home / ".flocks" / "plugins" / "skills") not in watch_dirs
+
+
+def test_definitions_list_a_shadowed_skill_too(tmp_path, monkeypatch):
+    """``definitions`` keeps every SKILL.md the loader reads (a name defined twice is listed twice,
+    each with its location); ``all`` keeps the one that loads."""
+    home = tmp_path / "home"
+    root = tmp_path / "instance-root"
+    built_in = tmp_path / ".flocks" / "skills" / "shared" / "SKILL.md"
+    installed = root / "plugins" / "skills" / "shared" / "SKILL.md"
+    _write_skill_md(built_in, "shared")
+    _write_skill_md(installed, "shared")
+    monkeypatch.setenv("FLOCKS_ROOT", str(root))
+
+    with (
+        patch("os.path.expanduser", return_value=str(home)),
+        patch("flocks.skill.skill.Instance.get_directory", return_value=str(tmp_path)),
+        patch("flocks.skill.skill.Instance.get_worktree", return_value=str(tmp_path)),
+    ):
+        loaded = [skill for skill in Skill._all_sync() if skill.name == "shared"]
+        defined = [skill for skill in Skill.definitions() if skill.name == "shared"]
+
+    assert [Path(skill.location) for skill in loaded] == [installed]
+    assert sorted(Path(skill.location) for skill in defined) == sorted([built_in, installed])

@@ -234,7 +234,7 @@ async def test_oa2_no_offline_application_where_there_should_be_none(machine: Pa
         raise MachineIdUnreadable("ioreg 没有给出 IOPlatformUUID（退出码 1）")
 
     monkeypatch.setattr(application, "machine_names", unreadable)
-    with pytest.raises(enterprise.EnterpriseUpgradeError, match="读不到这台机器的标识"):
+    with pytest.raises(enterprise.EnterpriseUpgradeError, match="机器标识读取失败"):
         await application.offline_application(dict(FORM), "admin")
 
     monkeypatch.setattr(enterprise, "available", lambda: False)

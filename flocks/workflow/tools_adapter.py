@@ -48,6 +48,23 @@ class FlocksToolAdapter:
         scoped.cancel_checker = cancel_checker
         return scoped
 
+    def with_sandbox(self, sandbox: Dict[str, Any]) -> "FlocksToolAdapter":
+        """A copy whose tool calls carry *sandbox*: the one the workflow's code runs in.
+
+        A context that already carries a sandbox (the session's) keeps it.
+        """
+        extra = dict(getattr(self._ctx, "extra", None) or {})
+        if isinstance(extra.get("sandbox"), dict):
+            return self
+        extra["sandbox"] = dict(sandbox)
+        scoped = copy.copy(self)
+        if self._ctx is None:
+            scoped._ctx = ToolContext(session_id="workflow", message_id="workflow", extra=extra)
+        else:
+            scoped._ctx = copy.copy(self._ctx)
+            scoped._ctx.extra = extra
+        return scoped
+
     def _tool_context(self) -> ToolContext:
         """Return a per-call workflow context with any neutral parent carrier preserved.
 

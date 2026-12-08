@@ -1,7 +1,7 @@
 import { Component, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useInRouterContext } from 'react-router-dom';
-import { ArrowRight, Check, Database, Plus, RefreshCw, X } from 'lucide-react';
+import { ArrowRight, Check, ChevronDown, Database, Plus, RefreshCw, X } from 'lucide-react';
 import { knowledgebaseAPI, type Dataset, type SessionDatasets } from '@/api/knowledgebase';
 import { useOptionalToast } from '@/components/common/Toast';
 import { Modal } from '@/pages/Workspace/knowledge/ui';
@@ -64,6 +64,7 @@ function DatasetBody({ sessionId }: { sessionId: string }) {
   const edited = useRef(false);
 
   const openPicker = (ids: string[], changed: boolean) => {
+    setManualOpen(true);
     edited.current = changed;
     setDraft(ids);
     setPicking(true);
@@ -133,6 +134,8 @@ function DatasetBody({ sessionId }: { sessionId: string }) {
     void load();
     return () => { request.current += 1; };
   }, [sessionId]);
+  const [manualOpen, setManualOpen] = useState<boolean>();
+  const open = manualOpen ?? Boolean(binding?.dataset_ids.length || error);
   const selected = binding ? rows(binding, catalog) : [];
   const options = picking ? pickerRows(binding, catalog, draft) : [];
   const fileCount = (item: Dataset) => typeof item.document_count === 'number' && Number.isInteger(item.document_count) && item.document_count >= 0
@@ -140,14 +143,20 @@ function DatasetBody({ sessionId }: { sessionId: string }) {
   const manageLabel = <>{t('dataset.manage')}<ArrowRight aria-hidden="true" /></>;
   return <section aria-label={t('dataset.title')} className="session-knowledge">
     <div className="session-knowledge-heading">
-      <Database aria-hidden="true" className="h-4 w-4 text-ui-secondary" />
-      <h3 className="truncate text-[13px] font-medium leading-5 text-ui-text">{t('dataset.title')}</h3>
-      {binding && <span className="rounded bg-ui-subtle px-1.5 py-0.5 text-xs leading-4 text-ui-muted">{binding.dataset_ids.length}</span>}
+      <h3 aria-label={t('dataset.title')} className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-ui-text">
+        <button type="button" aria-label={t('dataset.title')} aria-expanded={open} onClick={() => setManualOpen(!open)} className="flex w-full items-center gap-2 text-left">
+          <Database aria-hidden="true" className="h-4 w-4 text-ui-secondary" />
+          {t('dataset.title')}
+          {binding && <span className="rounded bg-ui-subtle px-1.5 py-0.5 text-xs leading-4 text-ui-muted">{binding.dataset_ids.length}</span>}
+          <ChevronDown aria-hidden="true" className={`ml-auto h-3.5 w-3.5 text-ui-muted transition-transform ${open ? 'rotate-180' : ''}`} />
+        </button>
+      </h3>
       <button type="button" className="session-knowledge-icon-button" aria-label={t('dataset.refresh')} title={t('dataset.refresh')} disabled={loading || saving} onClick={() => void load()}><RefreshCw aria-hidden="true" /></button>
     </div>
+    {open && <>
     <p className="session-knowledge-hint">{t('dataset.scope')}</p>
     {loading && <p role="status" className="session-knowledge-message">{t('dataset.loading')}</p>}
-    {error && <div role="alert" className="session-knowledge-message"><p>{error}</p><button type="button" className={buttonClass} onClick={() => void load()}>{t('dataset.retry')}</button></div>}
+    {error && <div role="alert" className="session-knowledge-message"><p>{error}</p><button type="button" className={buttonClass} onClick={() => { setManualOpen(true); void load(); }}>{t('dataset.retry')}</button></div>}
     {configured === false && <p className="session-knowledge-empty">{t('dataset.notConfigured')}</p>}
     {binding && <>
       {selected.length === 0 && <p className="session-knowledge-empty">{t('dataset.empty')}</p>}
@@ -166,6 +175,7 @@ function DatasetBody({ sessionId }: { sessionId: string }) {
         <button type="button" className={buttonClass} onClick={() => openPicker(binding.dataset_ids, false)}><Plus aria-hidden="true" />{t('dataset.select')}</button>
         {inRouter ? <Link className="session-knowledge-manage" to="/workspace?tab=knowledge">{manageLabel}</Link> : <a className="session-knowledge-manage" href="/workspace?tab=knowledge">{manageLabel}</a>}
       </div>
+    </>}
     </>}
     {picking && <Modal title={t('dataset.picker')} onClose={() => { if (!saving) closePicker(); }}>
       <div className="session-knowledge-picker">
@@ -191,5 +201,5 @@ function DatasetLoading() {
 }
 
 export default function SessionDatasetSection({ sessionId }: { sessionId: string }) {
-  return <DatasetBoundary resetKey={0}><Suspense fallback={<DatasetLoading />}><DatasetBody sessionId={sessionId} /></Suspense></DatasetBoundary>;
+  return <DatasetBoundary key={sessionId} resetKey={0}><Suspense fallback={<DatasetLoading />}><DatasetBody sessionId={sessionId} /></Suspense></DatasetBoundary>;
 }

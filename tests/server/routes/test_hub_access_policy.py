@@ -23,6 +23,8 @@ Case list (编号 | 场景):
       hand out its files (assets, save, build, API reload, export, import over
       it) nor on their pre-contract aliases: the policy's status, and the
       page's files as they were
+  AP9 every request a scene page sends and the navigation share one reading of
+      the scene suites while nothing it was read from moved
 """
 
 from __future__ import annotations
@@ -114,6 +116,17 @@ def pages(tmp_path, monkeypatch):
         "sections": [{"id": "main", "label": "main", "pageIds": [PAGE], "defaultPageId": PAGE}],
     }), encoding="utf-8")
     monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", lambda: {WORKSPACE: SUITE})
+    # The scene manager serves a suite's workspace once the suite is installed in full (its own
+    # tests: tests/hub/test_scene_manager.py); here the acme suite counts as installed, so only
+    # the policy decides.
+    from types import SimpleNamespace
+
+    from flocks.hub.scenes import service as scene_service
+
+    async def installed_suite(suite_id):
+        return SimpleNamespace(installed=True, state="installed", workspaceId=None) if suite_id == SUITE else None
+
+    monkeypatch.setattr(scene_service, "_gate_entry", installed_suite)
     yield store
     webui_routes.reset_route_dependencies()
 
@@ -179,6 +192,8 @@ PAGE_REQUESTS = [
     ("GET", f"/api/contracts/webui/pages/{PAGE}"),
     ("GET", f"/api/contracts/webui/pages/{PAGE}/api"),
     ("GET", f"/api/contracts/webui/pages/{PAGE}/api/stats"),
+    ("GET", f"/api/contracts/webui/pages/{PAGE}/server-code"),
+    ("POST", f"/api/contracts/webui/pages/{PAGE}/server-code/seen"),
 ]
 
 
@@ -368,3 +383,26 @@ async def test_a_refused_page_is_neither_served_nor_changed(client, acme_policy,
     resp = await client.get(f"/api/user-defined-pages/{PAGE}/export")
     assert resp.status_code == 200 and resp.headers["content-type"] == "application/zip"
     assert (await client.get(f"/api/user-defined-pages/{PAGE}/assets/logo.svg")).text == "<svg/>"
+
+
+# AP9
+@pytest.mark.asyncio
+async def test_the_requests_of_a_page_share_one_reading_of_the_scene_suites(client, acme_root, pages, monkeypatch):
+    """12.01 made each request a scene page sends (bundle, data, server code) and the navigation
+    stat every plugin's files again; they share one reading of the scene suites
+    (flocks.hub.catalog.scene_suite_workspace_owners) while nothing it was read from moved."""
+    from flocks.hub import catalog
+
+    monkeypatch.setattr(webui_routes, "scene_suite_workspace_owners", catalog.scene_suite_workspace_owners)
+    scans: list[int] = []
+    readings: list[int] = []
+    real_scan, real_reading = catalog._catalog_entries_cache_key, catalog._read_scene_view
+    monkeypatch.setattr(catalog, "_catalog_entries_cache_key", lambda: scans.append(1) or real_scan())
+    monkeypatch.setattr(catalog, "_read_scene_view", lambda: readings.append(1) or real_reading())
+    clear_catalog_caches()
+    requests = [*PAGE_REQUESTS, ("GET", "/api/contracts/webui/workspaces")]
+    assert (await client.request(*requests[0])).status_code == 200
+    scanned = len(scans)
+    for method, url in requests:
+        assert (await client.request(method, url)).status_code == 200, url
+    assert len(readings) == 1 and len(scans) == scanned

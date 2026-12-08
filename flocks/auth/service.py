@@ -495,6 +495,17 @@ class LocalAuthBackend:
         return updated_user, session_id
 
     @classmethod
+    async def verify_current_password(cls, user: AuthUser, *, current_password: str) -> None:
+        existing = await cls.get_user_by_username(user.username)
+        if not existing or existing[0].id != user.id:
+            raise ValueError("用户不存在")
+        account, password_hash, _ = existing
+        if account.status != "active":
+            raise ValueError("账号已被禁用")
+        if not cls._verify_password(current_password, password_hash):
+            raise ValueError("当前密码错误")
+
+    @classmethod
     async def change_password(
         cls,
         user: AuthUser,
@@ -502,12 +513,7 @@ class LocalAuthBackend:
         current_password: str,
         new_password: str,
     ) -> None:
-        existing = await cls.get_user_by_username(user.username)
-        if not existing:
-            raise ValueError("用户不存在")
-        _, password_hash, _ = existing
-        if not cls._verify_password(current_password, password_hash):
-            raise ValueError("当前密码错误")
+        await cls.verify_current_password(user, current_password=current_password)
         await cls.set_password(
             target_user_id=user.id,
             new_password=new_password,

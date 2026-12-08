@@ -23,6 +23,11 @@ interface ProductNameContextValue {
   updateProductName: (displayName: string | null) => Promise<void>;
   uploadProductFavicon: (file: File) => Promise<void>;
   resetProductFavicon: () => Promise<void>;
+  /**
+   * Names what this browser tab shows ahead of the product name in the tab's
+   * title (a scene opened in a tab of its own); null leaves the product name alone.
+   */
+  setPageTitle: (title: string | null) => void;
 }
 
 const ProductNameContext = createContext<ProductNameContextValue>({
@@ -37,6 +42,7 @@ const ProductNameContext = createContext<ProductNameContextValue>({
   updateProductName: async () => undefined,
   uploadProductFavicon: async () => undefined,
   resetProductFavicon: async () => undefined,
+  setPageTitle: () => undefined,
 });
 
 function normalizeConfig(config: UIDisplayConfig): UIDisplayConfig {
@@ -69,6 +75,7 @@ export function ProductNameProvider({ children }: { children: ReactNode }) {
     faviconUrl: null,
   });
   const [loading, setLoading] = useState(true);
+  const [pageTitle, setPageTitle] = useState<string | null>(null);
 
   const refreshProductName = useCallback(async () => {
     const next = normalizeConfig(await uiConfigApi.getDisplay());
@@ -116,9 +123,12 @@ export function ProductNameProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    document.title = displayConfig.displayName;
+    document.title = pageTitle ? `${pageTitle} - ${displayConfig.displayName}` : displayConfig.displayName;
+  }, [displayConfig.displayName, pageTitle]);
+
+  useEffect(() => {
     updateDocumentFavicon(displayConfig.faviconUrl || DEFAULT_FAVICON_URL);
-  }, [displayConfig.displayName, displayConfig.faviconUrl]);
+  }, [displayConfig.faviconUrl]);
 
   const value = useMemo<ProductNameContextValue>(() => ({
     productName: displayConfig.displayName,
@@ -132,6 +142,7 @@ export function ProductNameProvider({ children }: { children: ReactNode }) {
     updateProductName,
     uploadProductFavicon,
     resetProductFavicon,
+    setPageTitle,
   }), [
     displayConfig.configuredDisplayName,
     displayConfig.displayName,

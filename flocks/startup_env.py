@@ -16,6 +16,8 @@ from typing import Optional
 
 _loaded = False
 _path: Optional[Path] = None
+# What the .env added to this process's environment (not what was there already).
+_added: frozenset = frozenset()
 
 
 def dotenv_path(package: Optional[Path] = None) -> Optional[Path]:
@@ -33,7 +35,7 @@ def dotenv_path(package: Optional[Path] = None) -> Optional[Path]:
 
 def load() -> Optional[Path]:
     """Load the ``.env`` (first call only); the file loaded, if any."""
-    global _loaded, _path
+    global _loaded, _path, _added
     if _loaded:
         return _path
     _loaded = True
@@ -43,9 +45,35 @@ def load() -> Optional[Path]:
             from dotenv import load_dotenv
         except ImportError:  # nothing to load it with; the environment is what it is
             return None
+        import os
+
+        before = set(os.environ)
         load_dotenv(path, override=False)
+        _added = frozenset(set(os.environ) - before)
         _path = path
     return _path
 
 
-__all__ = ["dotenv_path", "load"]
+def added_keys() -> frozenset:
+    """The variables the ``.env`` put into this process's environment.
+
+    A command this process starts for someone else -- ``flocks doctor``
+    running a repair that restarts the service -- passes the environment
+    without them: the new process loads the ``.env`` as it is then.
+    """
+    return _added
+
+
+def reload() -> Optional[Path]:
+    """Load the ``.env`` again as it is now, without what the last load added: ``flocks doctor``
+    checks again after a repair that may have changed it."""
+    global _loaded, _path, _added
+    import os
+
+    for key in _added:
+        os.environ.pop(key, None)
+    _loaded, _path, _added = False, None, frozenset()
+    return load()
+
+
+__all__ = ["added_keys", "dotenv_path", "load", "reload"]

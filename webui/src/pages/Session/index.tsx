@@ -1,6 +1,9 @@
+import DelegateDetailSheet from '@/components/common/DelegateDetailSheet';
 import { useContext, useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Plus,
+  Activity,
+  MessageSquare,
   ChevronDown,
   ChevronRight,
   Sparkles,
@@ -23,13 +26,17 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useSearchParams, useParams } from 'react-router-dom';
+import SceneUseDock from '@/features/scene/SceneUseDock';
+import { sceneUseState } from '@/pages/SceneSuites/useScene';
 import SessionComposerMenu, { SessionComposerMenuHeader, SessionModeOption } from './SessionComposerMenu';
+import ReasoningEffortPicker from './ReasoningEffortPicker';
 import { sessionPath } from '@/utils/sessionUrl';
 import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 import { useToast } from '@/components/common/Toast';
 import SessionChat, { buildInstructionDisplayText, type ComposerPrefill, type PromptDisplayOptions, type SendWelcomePrompt, type SSEChatEvent, type SSEConnectionStatus } from '@/components/common/SessionChat';
 import SessionContextPanel from './SessionContextPanel';
+import SessionTrajectory from '@/components/common/SessionTrajectory';
 import { getInitialSidePanelWidth, getMaxSidePanelWidth, SIDE_PANEL_MIN_WIDTH } from '@/components/common/sidePanelSizing';
 import SuiteInstallProgressPanel, {
   applySuiteInstallProgressEvent,
@@ -41,7 +48,7 @@ import { sessionApi, type SessionContextFile, type SessionContextSnapshot } from
 import ExtensionSlot from '@/components/extensions/ExtensionSlot';
 import type { SessionStartHook } from '@/extensions/registry';
 import { hubAPI, type HubInstallProgressEvent } from '@/api/hub';
-import { currentReaIdentity, reaAcceptsSamples, useReaStatus } from '@/features/rea/useRea';
+import { currentReaIdentity, useReaStatus } from '@/features/rea/useRea';
 import { ReaShortcut } from '@/features/rea/ReaCards';
 import {
   consumeReaEntryNavigation,
@@ -82,6 +89,14 @@ import {
   type PersistentSessionExecutionMode,
   type SessionExecutionMode,
 } from '@/utils/sessionExecutionMode';
+import {
+  promoteDraftReasoningEffort,
+  readSessionReasoningEffort,
+  sendableReasoningEffort,
+  writeSessionReasoningEffort,
+  type ReasoningEffortChoice,
+} from '@/utils/sessionReasoningEffort';
+import { useModelReasoningEffort } from '@/hooks/useModelReasoningEffort';
 
 const LAST_SELECTED_SESSION_STORAGE_KEY = 'flocks:last-selected-session';
 const SESSION_PAGE_VISITED_STORAGE_KEY = 'flocks:sessions:visited';
@@ -447,7 +462,7 @@ function mergeSessionContext(
     hasMore: pagination.hasMore,
     nextBefore: pagination.nextBefore ?? null,
     counts: {
-      total: outputs.length + contextFiles.length + newest.roots.length + progressCount,
+      total: outputs.length + contextFiles.length + newest.roots.length + (newest.projectReferences?.length ?? 0) + progressCount,
       outputs: outputs.length,
       contextFiles: contextFiles.length,
       roots: newest.roots.length,
@@ -512,6 +527,10 @@ export default function SessionPage() {
     () => readSessionExecutionMode(null),
   );
   const [showExecutionModeOptions, setShowExecutionModeOptions] = useState(false);
+  // The composer's reasoning effort for this session; null follows the model's setting.
+  const [reasoningEffortChoice, setReasoningEffortChoice] = useState<ReasoningEffortChoice>(
+    () => readSessionReasoningEffort(null),
+  );
   const executionModeSelectorRef = useRef<HTMLDivElement>(null);
   const executionModeHandoffRef = useRef<{
     sessionId: string;
@@ -543,6 +562,9 @@ export default function SessionPage() {
   const [pendingOptimisticMessage, setPendingOptimisticMessage] = useState<Message | null>(null);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
   const [contextPanelOpen, setContextPanelOpen] = useState(false);
+  const [trajectorySessionId, setTrajectorySessionId] = useState<string | null>(null);
+  const [btw, setBtw] = useState<{ main: string; side: string; open: boolean } | null>(null);
+  const btwRequestBusy = useRef(false);
   const [cacheUsageContainer, setCacheUsageContainer] = useState<HTMLDivElement | null>(null);
   const [contextPanelWidth, setContextPanelWidth] = useState(() => Math.min(340, getInitialSidePanelWidth()));
   const [contextSnapshot, setContextSnapshot] = useState<SessionContextSnapshot | null>(null);
@@ -733,6 +755,13 @@ export default function SessionPage() {
     ?? (selectedSessionFallback?.id === selectedSessionId ? selectedSessionFallback : null);
   const activeSessionError = sessionLoadError?.sessionId === selectedSessionId ? sessionLoadError : null;
   const activeChatSessionId = selectedSession && !activeSessionError ? selectedSessionId : null;
+  const showingTrajectory = Boolean(activeChatSessionId && trajectorySessionId === activeChatSessionId);
+  useEffect(() => { setTrajectorySessionId(null); }, [activeChatSessionId]);
+  // A session 立即使用 opened for a scene without a WebUI offers 开始使用场景 until its first message.
+  const sceneUse = sceneUseState(location.state, activeChatSessionId);
+  const clearSceneUse = useCallback(() => {
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+  }, [location.pathname, location.search, navigate]);
   const resolvingSelectedSession = legacyNavigationPending || Boolean(selectedSessionId && !selectedSession && !activeSessionError);
   const pinnedModelKey = selectedSession?.model_pinned && selectedSession.provider && selectedSession.model
     ? makeModelKey(selectedSession.provider, selectedSession.model)
@@ -765,6 +794,12 @@ export default function SessionPage() {
       ? { providerID: selectedModelOption.providerID, modelID: selectedModelOption.modelID }
       : null;
   const effectiveSupportsVision = effectiveModelOption?.supportsVision ?? supportsVision;
+  const {
+    options: reasoningEffortOptions,
+    refresh: refreshReasoningEffortOptions,
+  } = useModelReasoningEffort(effectiveModelOption);
+  // Sent with each prompt only when the current model offers the level and its requests would use it.
+  const promptReasoningEffort = sendableReasoningEffort(reasoningEffortChoice, reasoningEffortOptions);
   const autoStatusLabel = !autoSelectionAllowed
     ? t('modelPicker.autoUserSessionsOnly')
     : primaryModelOption
@@ -892,10 +927,6 @@ export default function SessionPage() {
     }
   }, []);
 
-  useEffect(() => onProjectsChanged('composer', () => {
-    void fetchProjects(undefined, searchQuery);
-  }), [fetchProjects, searchQuery]);
-
   const fetchSessionContext = useCallback((older = false): Promise<void> => {
     const { sessionId, open } = contextScope;
     // A stale callback must not invalidate another session, including A -> B -> A.
@@ -952,6 +983,11 @@ export default function SessionPage() {
     })();
     return flight.promise;
   }, [contextScope]);
+
+  useEffect(() => onProjectsChanged('composer', () => {
+    void fetchSessionContext();
+    void fetchProjects(undefined, searchQuery);
+  }), [fetchProjects, fetchSessionContext, searchQuery]);
 
   const scheduleContextRefetch = useCallback(() => {
     if (contextScopeRef.current !== contextScope || !contextScope.active || !contextScope.open || !contextScope.sessionId) return;
@@ -1227,6 +1263,10 @@ export default function SessionPage() {
   }, [selectedSessionId]);
 
   useEffect(() => {
+    setReasoningEffortChoice(readSessionReasoningEffort(selectedSessionId));
+  }, [selectedSessionId]);
+
+  useEffect(() => {
     // Do not reuse a list-external detail after leaving its route (it may
     // have been archived or its sharing permissions may have changed).
     setSelectedSessionFallback(current => current?.id === selectedSessionId ? current : null);
@@ -1378,6 +1418,11 @@ export default function SessionPage() {
     }
   }, [selectedSessionId]);
 
+  const handleChooseReasoningEffort = useCallback((choice: ReasoningEffortChoice) => {
+    setReasoningEffortChoice(choice);
+    writeSessionReasoningEffort(selectedSessionId, choice);
+  }, [selectedSessionId]);
+
   const handleExecutionModeAccepted = useCallback((mode: SessionExecutionMode) => {
     if (mode !== 'goal') return;
     setSelectedExecutionMode(DEFAULT_SESSION_EXECUTION_MODE);
@@ -1486,6 +1531,50 @@ export default function SessionPage() {
     }
   }, [canSelectAuto, refetchSessions, selectedModelKey, selectedSessionId, toast, t]);
 
+  const createInitializedSession = useCallback(async () => {
+    const sessionStartWork = Array.from(sessionStartHooksRef.current)
+      .map(prepare => prepare())
+      .filter((run): run is (sessionId: string) => Promise<void> => typeof run === 'function');
+    const response = await client.post('/api/session', {
+      title: 'New Session',
+      ...(selectedProjectIDForCreate ? { projectID: selectedProjectIDForCreate } : {}),
+      ...(selectedModelAuto ? { model_auto: true } : {}),
+    });
+    for (const run of sessionStartWork) await run(response.data.id);
+    return response.data;
+  }, [selectedProjectIDForCreate, selectedModelAuto]);
+
+  const handleOpenBtw = async (question = '') => {
+    if (btwRequestBusy.current) return;
+    if (!question && btw?.main === activeChatSessionId) {
+      setBtw({ ...btw, open: true });
+      return;
+    }
+    btwRequestBusy.current = true;
+    try {
+      let main = activeChatSessionId;
+      const navigationKey = navigationRef.current.key;
+      if (!main) {
+        const session = await createInitializedSession();
+        if (!mountedRef.current || navigationRef.current.key !== navigationKey) return;
+        main = session.id;
+        // Select the created main even if the subsequent BTW request fails.
+        // Retry then uses this session instead of creating another one.
+        addSession(session);
+        setSelectedSessionFallback(session);
+        promoteDraftExecutionMode(main!, selectedExecutionMode === 'goal' ? DEFAULT_SESSION_EXECUTION_MODE : selectedExecutionMode);
+        promoteDraftReasoningEffort(main!, reasoningEffortChoice);
+        selectSession(main);
+      }
+      const result = await client.post(`/api/session/${main}/command`, {
+        command: 'btw', arguments: question,
+        agent: selectedAgent || 'rex',
+        ...(selectedPromptModel ? { model: `${selectedPromptModel.providerID}/${selectedPromptModel.modelID}` } : {}),
+      });
+      if (mountedRef.current) setBtw({ main: main!, side: result.data.sessionID, open: true });
+    } finally { btwRequestBusy.current = false; }
+  };
+
   const handleCreateAndSend = useCallback(async (
     text: string,
     fileParts?: FilePartData[],
@@ -1496,17 +1585,9 @@ export default function SessionPage() {
   ) => {
     const navigationKey = navigationRef.current.key;
     try {
-      // What each extension needs done on the new session, fixed now: the
-      // page may move on (and the extension go away) while it is created.
-      const sessionStartWork = Array.from(sessionStartHooksRef.current)
-        .map((prepare) => prepare())
-        .filter((run): run is (sessionId: string) => Promise<void> => typeof run === 'function');
       const effectiveExecutionMode = executionModeOverride || selectedExecutionMode;
-      const response = await client.post('/api/session', {
-        title: 'New Session',
-        ...(selectedProjectIDForCreate ? { projectID: selectedProjectIDForCreate } : {}),
-        ...(selectedModelAuto ? { model_auto: true } : {}),
-      });
+      const createdSession = await createInitializedSession();
+      const response = { data: createdSession };
       const newSessionId = response.data.id;
       const messageId = createMessageId();
       const effectiveAgent = agentOverride || selectedAgent || 'rex';
@@ -1537,13 +1618,11 @@ export default function SessionPage() {
       if (!selectedModelAuto && modelOverride) payload.model = modelOverride;
       if (options?.displayText) payload.displayText = options.displayText;
       payload.executionMode = effectiveExecutionMode;
+      if (promptReasoningEffort) payload.variant = promptReasoningEffort;
 
-      // Work an extension needs done on a new session before its first
-      // prompt (session.settings); a hook that throws stops the send.
-      for (const run of sessionStartWork) {
-        await run(newSessionId);
-      }
       await client.post(`/api/session/${newSessionId}/prompt_async`, payload);
+      // The session keeps the draft's level even if the user has moved on.
+      writeSessionReasoningEffort(newSessionId, reasoningEffortChoice);
 
       addSession(response.data);
       void fetchProjects(undefined, searchQuery).catch(() => {});
@@ -1565,6 +1644,7 @@ export default function SessionPage() {
           effectiveExecutionMode as PersistentSessionExecutionMode,
         );
       }
+      promoteDraftReasoningEffort(newSessionId, reasoningEffortChoice);
       setSelectedModelKey(selectedModelAuto ? AUTO_MODEL_KEY : null);
       setPendingOptimisticMessage({
         id: messageId,
@@ -1589,12 +1669,15 @@ export default function SessionPage() {
       throw err;
     }
   }, [
+    createInitializedSession,
     selectSession,
     addSession,
     fetchProjects,
     searchQuery,
     selectedAgent,
     selectedExecutionMode,
+    promptReasoningEffort,
+    reasoningEffortChoice,
     selectedModelAuto,
     selectedProjectIDForCreate,
     toast,
@@ -1807,11 +1890,26 @@ export default function SessionPage() {
           )}
           {activeChatSessionId && <SSEStatusIndicator status={sseStatus} t={t} />}
 
-          <div className="ml-auto flex items-center">
+          <div className="ml-auto flex items-center gap-1">
+            <div className="flex items-center gap-1" role="group" aria-label={t('common:trajectory.view')}>
+              <button type="button" aria-pressed={!showingTrajectory} onClick={() => setTrajectorySessionId(null)}
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium ${!showingTrajectory ? 'bg-ui-selected text-ui-text' : 'text-ui-secondary hover:bg-ui-hover'}`}>
+                <MessageSquare className="h-3.5 w-3.5" /><span>{t('common:trajectory.chat')}</span>
+              </button>
+              <button type="button" disabled={!activeChatSessionId} aria-pressed={showingTrajectory} onClick={() => setTrajectorySessionId(activeChatSessionId)}
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium disabled:opacity-40 ${showingTrajectory ? 'bg-ui-selected text-ui-text' : 'text-ui-secondary hover:bg-ui-hover'}`}>
+                <Activity className="h-3.5 w-3.5" /><span>{t('common:trajectory.title')}</span>
+              </button>
+            </div>
+            <button type="button" disabled={selectedSession?.canWrite === false || resolvingSelectedSession}
+              onClick={() => void handleOpenBtw().catch(error => toast.error(t('chat.control.failed'), error.message))}
+              className="flex h-8 items-center whitespace-nowrap rounded-lg px-2.5 text-xs font-medium text-ui-secondary hover:bg-ui-hover hover:text-ui-text disabled:opacity-40">
+              {t('chat.control.openBtw')}
+            </button>
             <button
               type="button"
               disabled={!activeChatSessionId}
-              onClick={() => setContextPanelOpen((open) => !open)}
+              onClick={() => { setTrajectorySessionId(null); setContextPanelOpen((open) => !open); }}
               className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 max-md:shrink-0 max-md:whitespace-nowrap ${
                 contextPanelOpen
                   ? 'bg-ui-selected text-ui-text'
@@ -1831,7 +1929,14 @@ export default function SessionPage() {
           </div>
         </header>
 
-        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {btw && btw.main === activeChatSessionId && (
+          <DelegateDetailSheet open={btw.open} onClose={() => setBtw(current => current ? { ...current, open: false } : null)}
+            sessionId={btw.side} agentName="BTW" description={t('chat.control.btwFollowing')} status="" sideQuestion />
+        )}
+
+        {showingTrajectory && activeChatSessionId && <SessionTrajectory key={activeChatSessionId} sessionId={activeChatSessionId} />}
+        <div hidden={showingTrajectory} className={`relative min-h-0 flex-1 overflow-hidden ${showingTrajectory ? 'hidden' : 'flex'}`}>
+        {/* Keep chat mounted so drafts and streaming survive view switches. */}
         {/* Chat — powered by unified SessionChat */}
         {activeSessionError ? (
           <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
@@ -1847,6 +1952,7 @@ export default function SessionPage() {
           <SessionChat
             key={activeChatSessionId ?? 'empty-session'}
             sessionId={activeChatSessionId}
+            onOpenBtw={handleOpenBtw}
             live={Boolean(activeChatSessionId)}
           hideInput={selectedSession?.canWrite === false}
           display={{
@@ -1860,6 +1966,7 @@ export default function SessionPage() {
           }}
           agentName={selectedAgent}
           executionMode={selectedExecutionMode}
+          reasoningEffort={promptReasoningEffort}
           onExecutionModeAccepted={handleExecutionModeAccepted}
           mentionAgents={chatAgents}
           className="min-w-0 flex-1 min-h-0"
@@ -1890,8 +1997,6 @@ export default function SessionPage() {
             setPendingInitialDisplayText(null);
           }}
           supportsVision={effectiveSupportsVision}
-          // Reverse-engineering samples can be attached once REA is usable.
-          allowAnyUpload={reaAcceptsSamples(reaStatus)}
           composerPrefill={reaComposerPrefill?.sessionId === (activeChatSessionId ?? null) ? reaComposerPrefill : null}
           onComposerPrefillApplied={handleReaComposerPrefillApplied}
           cacheUsageContainer={cacheUsageContainer?.dataset.sessionId === activeChatSessionId ? cacheUsageContainer : null}
@@ -1909,6 +2014,9 @@ export default function SessionPage() {
               }}
             />
           )}
+          conversationBottomSlot={sceneUse ? ({ sending, setInput }) => (
+            <SceneUseDock name={sceneUse.name} sending={sending} setInput={setInput} onSent={clearSceneUse} />
+          ) : undefined}
           onComposerAddMenuOpenChange={(open) => {
             setShowAgentOptions(false);
             setShowWorkflowOptions(false);
@@ -2236,7 +2344,7 @@ export default function SessionPage() {
             // The model picker gives way first on a narrow composer (its name truncates);
             // on phones the permission picker can drop to the next line (longer English labels).
             <div className="flex min-w-0 items-center gap-1 max-md:flex-wrap">
-              <div ref={modelSelectorRef} className="relative w-[132px] min-w-[72px] shrink" data-model-selector>
+              <div ref={modelSelectorRef} className="relative min-w-[72px] max-w-[132px] shrink" data-model-selector>
               <button
                 type="button"
                 onClick={() => {
@@ -2386,6 +2494,12 @@ export default function SessionPage() {
                 </SessionComposerMenu>
               )}
               </div>
+              <ReasoningEffortPicker
+                options={reasoningEffortOptions}
+                choice={reasoningEffortChoice}
+                onChoose={handleChooseReasoningEffort}
+                onOpen={refreshReasoningEffortOptions}
+              />
               <ExtensionSlot name="session.settings" context={sessionSettingsSlotContext} />
             </div>
           }

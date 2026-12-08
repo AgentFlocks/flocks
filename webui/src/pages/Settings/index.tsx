@@ -32,6 +32,8 @@ import {
 import { preloadI18nNamespaces } from '@/i18nResources';
 import { extractErrorMessage } from '@/utils/error';
 import DataRetentionSection from './DataRetentionSection';
+import { PreferenceRow, PreferenceSwitch } from './PreferenceControls';
+import SandboxPreference from './SandboxPreference';
 
 type LazySettingsModule = { default: ComponentType<any> };
 
@@ -49,35 +51,6 @@ const ConfigPage = lazySettingsPage(() => import('@/pages/Config'));
 const SystemLogPage = lazySettingsPage(() => import('@/pages/SystemLog'));
 const ArchivedDataPage = lazySettingsPage(() => import('./ArchivedDataPanel'), ['session']);
 
-
-function PreferenceRow({
-  icon: Icon,
-  title,
-  description,
-  children,
-}: {
-  icon: LucideIcon;
-  title: string;
-  description: string;
-  children: ReactNode;
-}) {
-  return (
-    <section className="flex-col border-b border-zinc-200 py-6 last:border-b-0 dark:border-zinc-800 flex gap-4 md:grid md:grid-cols-[minmax(0,1fr)_20rem] md:items-center md:gap-8">
-      <div className="flex min-w-0 items-start gap-3">
-        <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-zinc-100 text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400 shrink-0">
-          <Icon aria-hidden="true" className="h-5 w-5" />
-        </span>
-        <div className="min-w-0">
-          <h3 className="text-sm font-semibold text-zinc-950 dark:text-zinc-100">{title}</h3>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">{description}</p>
-        </div>
-      </div>
-      <div className="flex w-full justify-start md:justify-end">
-        {children}
-      </div>
-    </section>
-  );
-}
 
 function SegmentedOption({
   active,
@@ -104,38 +77,6 @@ function SegmentedOption({
       {/* Icons keep their size (dropped on very narrow screens); the filled background marks the selected option. */}
       <Icon aria-hidden="true" className="h-4 w-4 shrink-0 max-[359px]:hidden" />
       {children}
-    </button>
-  );
-}
-
-function PreferenceSwitch({
-  checked,
-  disabled,
-  label,
-  onChange,
-}: {
-  checked: boolean;
-  disabled: boolean;
-  label: string;
-  onChange: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      onClick={onChange}
-      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-60 ${
-        checked ? 'bg-zinc-950 dark:bg-zinc-100' : 'bg-zinc-300 dark:bg-zinc-700'
-      }`}
-    >
-      <span
-        className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transition-transform dark:bg-zinc-950 ${
-          checked ? 'translate-x-5' : 'translate-x-0.5'
-        }`}
-      />
     </button>
   );
 }
@@ -427,6 +368,9 @@ function PreferencesPanel() {
             onChange={() => void handleToolFailureAutoDisableChange()}
           />
         </PreferenceRow>
+
+        {/* Where every user's tools run is the server administrator's call. */}
+        {isAdmin && <SandboxPreference />}
       </div>
 
       {/* Deleting data affects every user, so only admins see the policy. */}

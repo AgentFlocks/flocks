@@ -1,7 +1,7 @@
 """When sandbox mode applies, a tool never falls back to the host.
 
-Covers the chat loop (``StreamProcessor``) and the shared resolver the direct
-HTTP tool routes use.
+Covers the chat loop (``StreamProcessor``) and the shared resolver
+(``flocks.sandbox.tool_context``) the direct HTTP tool routes use too.
 """
 
 from __future__ import annotations
@@ -153,7 +153,7 @@ async def test_stream_refuses_when_whether_the_sandbox_applies_is_unknown(monkey
 def test_sandbox_failure_logs_keep_docker_errors_and_drop_config_values() -> None:
     from pydantic import BaseModel, ValidationError
 
-    from flocks.sandbox.tool_meta import sandbox_failure_detail, sandbox_failure_log
+    from flocks.sandbox.tool_context import sandbox_failure_detail, sandbox_failure_log
 
     # A bare RuntimeError may carry anything: type only.
     assert sandbox_failure_log(RuntimeError("docker run -e TOKEN=sk-1 failed")) == {"error_type": "RuntimeError"}  # secret-guard: allow (test data)
@@ -352,7 +352,7 @@ def test_callers_on_different_event_loops_create_the_container_once(monkeypatch)
 
 def test_docker_errors_never_carry_the_command_line() -> None:
     from flocks.sandbox.docker import DockerCommandError
-    from flocks.sandbox.tool_meta import sandbox_failure_log
+    from flocks.sandbox.tool_context import sandbox_failure_log
 
     args = ["create", "--name", "flocks-sbx-x", "-e", "API_TOKEN=sk-live-secret", "img", "sh", "-lc", "setup --token sk-live-secret"]  # secret-guard: allow (test data)
     silent = DockerCommandError(args, 125, "")
@@ -374,36 +374,32 @@ def test_docker_errors_never_carry_the_command_line() -> None:
 
 @pytest.mark.asyncio
 async def test_shared_resolver_matches_the_stream(monkeypatch) -> None:
-    from flocks.sandbox.tool_meta import resolve_tool_sandbox_meta
+    """The tool HTTP route and the chat loop resolve a call's sandbox with the same function."""
+    from flocks.sandbox.config import resolve_sandbox_config_for_agent
+    from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
+    from flocks.sandbox.tool_context import tool_sandbox_meta
 
     async def ok(**_kwargs):
         return _sandbox_context()
 
     monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", ok)
     config = {"sandbox": {"mode": "on", "elevated": {"enabled": True, "tools": ["bash"]}}}
-    shared = await resolve_tool_sandbox_meta(
-        tool_name="bash",
-        config_data=config,
-        session_key="session-fail-closed",  # secret-guard: allow (test data)
-        agent_id="rex",
-        main_session_key="main",
-        workspace_dir="/tmp",
+    runtime = resolve_sandbox_runtime_status(
+        config_data=config, session_key="session-fail-closed", agent_id="rex", main_session_key="main",  # secret-guard: allow (test data)
+    )
+    shared = await tool_sandbox_meta(
+        "bash",
+        runtime=runtime,
+        sandbox_config=resolve_sandbox_config_for_agent(config_data=config, agent_id="rex"),
+        sandbox_context=ok,
     )
     stream = await _processor(config)._resolve_sandbox_meta("bash")
     assert shared == stream
     assert shared["extra"]["sandbox_elevated"] == {"enabled": True, "tools": ["bash"]}
 
-    async def down(**_kwargs):
+    async def down():
         raise RuntimeError("docker missing")
 
-    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", down)
-    blocked = await resolve_tool_sandbox_meta(
-        tool_name="read",
-        config_data={"sandbox": {"mode": "on"}},
-        session_key="session-fail-closed",  # secret-guard: allow (test data)
-        agent_id="rex",
-        main_session_key="main",
-        workspace_dir="/tmp",
-    )
+    blocked = await tool_sandbox_meta("read", runtime=runtime, sandbox_config=None, sandbox_context=down)
     assert blocked["blocked"] is True and "RuntimeError" in blocked["error"]
     assert "docker missing" not in blocked["error"]

@@ -838,7 +838,7 @@ class TestTurnLifecycle:
 
         assert estimated_tokens < int(128_000 * 0.85)
         assert current_message_tokens < int(128_000 * 0.85)
-        assert result.action == "stop"
+        assert result.action == "error"  # run_compaction "stop": the compaction failed
         run_compaction.assert_awaited_once()
         assert truncation_calls == 2
         assert ctx.last_observed_prompt_tokens == 95_000
@@ -955,6 +955,14 @@ class TestTurnLifecycle:
                     list(parts_by_message.get(message_id, []))
                 ),
             ),
+        ), patch(
+            "flocks.session.session_loop.Message.parts_many",
+            AsyncMock(
+                side_effect=lambda _session_id, message_ids: {
+                    message_id: list(parts_by_message.get(message_id, []))
+                    for message_id in message_ids
+                },
+            ),
         ), patch.object(
             SessionLoop,
             "_push_context_usage_before_cleanup",
@@ -1010,7 +1018,7 @@ class TestTurnLifecycle:
             run_compaction=run_compaction,
         )
 
-        assert run.result.action == "stop"
+        assert run.result.action == "error"  # run_compaction "stop": the compaction failed
         assert run.order == ["usage_push", "prune"]
         run_compaction.assert_awaited_once()
         run.process_step.assert_not_awaited()
@@ -1291,7 +1299,7 @@ class TestTurnLifecycle:
             await estimate_observed_context_tokens(session.id, messages, 1, 105_000)
             result = await SessionLoop._run_loop(ctx, LoopCallbacks())
 
-        assert result.action == "stop"
+        assert result.action == "error"  # run_compaction "stop": the compaction failed
         run_compaction.assert_awaited_once()  # 105K observed + 5K > 108.8K
         process_step.assert_not_awaited()
 
@@ -1345,7 +1353,7 @@ class TestTurnLifecycle:
         ):
             result = await SessionLoop._run_loop(ctx, LoopCallbacks())
 
-        assert result.action == "stop"
+        assert result.action == "error"  # run_compaction "stop": the compaction failed
         run_compaction.assert_awaited_once()  # 110,050 > 108,800
         process_step.assert_not_awaited()
 

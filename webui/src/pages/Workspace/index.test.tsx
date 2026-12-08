@@ -90,6 +90,9 @@ const translations: Record<string, string> = {
   'files.preview.unsupportedTitle': 'This file cannot be previewed',
   'files.preview.unsupportedDesc': 'Download it or open containing folder',
   'files.emptyDir': 'Empty directory',
+  'files.search': 'Search this folder…',
+  'files.searchHint': 'Filters this folder by name',
+  'files.noMatch': 'No match in this folder',
   'files.dropHere': 'Drop files here',
   'files.uploading': 'Uploading',
   'files.edit': 'Edit',
@@ -764,6 +767,10 @@ describe('WorkspacePage', () => {
     expect(beta.compareDocumentPosition(delta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(delta.compareDocumentPosition(gamma) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
+    // An ordinary directory keeps its content-sized columns and plain rows.
+    expect(screen.getByRole('table')).not.toHaveClass('table-fixed');
+    expect(screen.getByRole('table')).not.toHaveAttribute('aria-rowcount');
+
     await user.click(screen.getByRole('button', { name: 'Name' }));
     expect(gamma.compareDocumentPosition(delta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(delta.compareDocumentPosition(beta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -788,6 +795,102 @@ describe('WorkspacePage', () => {
     expect(delta.compareDocumentPosition(beta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(beta.compareDocumentPosition(gamma) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(gamma.compareDocumentPosition(alpha) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('文件管理按名称筛选当前目录：不分大小写，没有匹配时提示，刷新保留、进入别的目录清空', async () => {
+    mocks.list.mockImplementation((path = '') => {
+      if (path === '') {
+        return Promise.resolve({
+          data: [directory('Reports', 'Reports'), file('report-2026.md', 'report-2026.md'), file('notes.txt', 'notes.txt')],
+        });
+      }
+      if (path === 'Reports') {
+        return Promise.resolve({ data: [file('weekly.md', 'Reports/weekly.md'), file('daily.md', 'Reports/daily.md')] });
+      }
+      return Promise.resolve({ data: [] });
+    });
+
+    const user = userEvent.setup();
+    renderWithRouter(<WorkspacePage />);
+    expect(await screen.findByText('notes.txt')).toBeInTheDocument();
+
+    const search = screen.getByRole('textbox', { name: 'Search this folder…' });
+    expect(search).toHaveAttribute('title', 'Filters this folder by name');
+    await user.type(search, '  REPORT ');
+    expect(screen.getByText('Reports')).toBeInTheDocument();
+    expect(screen.getByText('report-2026.md')).toBeInTheDocument();
+    expect(screen.queryByText('notes.txt')).not.toBeInTheDocument();
+
+    // Refreshing the same directory keeps what was typed and what it filters.
+    await user.click(screen.getByTitle('Refresh'));
+    await waitFor(() => expect(mocks.list.mock.calls.filter(([path]) => path === '')).toHaveLength(2));
+    expect(screen.getByRole('textbox', { name: 'Search this folder…' })).toHaveValue('  REPORT ');
+    expect(screen.queryByText('notes.txt')).not.toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, 'zzz');
+    expect(screen.getByText('No match in this folder')).toBeInTheDocument();
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    expect(screen.queryByText('Empty directory')).not.toBeInTheDocument();
+
+    await user.clear(search);
+    await user.type(search, 'rep');
+    await user.click(screen.getByText('Reports'));
+    expect(await screen.findByText('weekly.md')).toBeInTheDocument();
+    expect(screen.getByText('daily.md')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Search this folder…' })).toHaveValue('');
+  });
+
+  it('文件管理筛选时，分解形式保存的文件名也能用组合字符搜到', async () => {
+    // macOS saves Café as Cafe + U+0301; what is typed is the composed É.
+    mocks.list.mockResolvedValue({ data: [file('Cafe\u0301.txt', 'Cafe\u0301.txt'), file('notes.txt', 'notes.txt')] });
+
+    const user = userEvent.setup();
+    renderWithRouter(<WorkspacePage />);
+    expect(await screen.findByText('notes.txt')).toBeInTheDocument();
+
+    await user.type(screen.getByRole('textbox', { name: 'Search this folder…' }), 'CAF\u00c9');
+    expect(screen.getByText('Cafe\u0301.txt')).toBeInTheDocument();
+    expect(screen.queryByText('notes.txt')).not.toBeInTheDocument();
+  });
+
+  it('几千个文件的目录只渲染视口附近的行，排序和打开文件照旧', async () => {
+    // jsdom lays nothing out: the sizes the list pane and its rows have in a browser.
+    const offsetHeight = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === 'TR') return this.dataset.index === undefined ? 0 : 39;
+      return this.classList.contains('overflow-y-auto') ? 390 : 0;
+    });
+    const reports = Array.from({ length: 6000 }, (_, index) => {
+      const name = `report-${String(index).padStart(5, '0')}.md`;
+      return file(name, `outputs-big/${name}`);
+    });
+    mocks.list.mockImplementation((path = '') => Promise.resolve({
+      data: path === '' ? [directory('outputs-big', 'outputs-big')] : reports,
+    }));
+    mocks.readFile.mockResolvedValue({ data: { content: '# last report' } });
+
+    const user = userEvent.setup();
+    renderWithRouter(<WorkspacePage />);
+    await user.click(await screen.findByText('outputs-big'));
+
+    expect(await screen.findByText('report-00000.md')).toBeInTheDocument();
+    expect(screen.getAllByRole('row').length).toBeLessThan(60);
+    const table = screen.getByRole('table');
+    expect(table).toHaveAttribute('aria-rowcount', '6001');
+    expect(within(table).getAllByRole('row')[0]).toHaveAttribute('aria-rowindex', '1');
+    // Columns sized by the rendered rows would shift while the list scrolls.
+    expect(table).toHaveClass('table-fixed');
+    expect(screen.queryByText('report-05999.md')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Name' }));
+    const last = await screen.findByText('report-05999.md');
+    expect(screen.queryByText('report-00000.md')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('row').length).toBeLessThan(60);
+
+    await user.click(last);
+    await waitFor(() => expect(mocks.readFile).toHaveBeenCalledWith('outputs-big/report-05999.md'));
+    expect(await screen.findByRole('button', { name: 'Fullscreen preview' })).toBeInTheDocument();
+    offsetHeight.mockRestore();
   });
 
   it('文本文件保存后预览面板保持打开并显示新内容', async () => {

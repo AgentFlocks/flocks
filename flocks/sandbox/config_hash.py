@@ -9,7 +9,10 @@ import hashlib
 import json
 from typing import Optional
 
+from .shared import resolve_container_user
 from .types import SandboxDockerConfig, WorkspaceAccess
+
+_USER_NOT_GIVEN = object()
 
 
 def compute_sandbox_config_hash(
@@ -17,6 +20,7 @@ def compute_sandbox_config_hash(
     workspace_access: WorkspaceAccess,
     workspace_dir: str,
     agent_workspace_dir: str,
+    user: object = _USER_NOT_GIVEN,
 ) -> str:
     """
     计算沙箱配置哈希。
@@ -38,7 +42,9 @@ def compute_sandbox_config_hash(
         "read_only_root": docker.read_only_root,
         "tmpfs": sorted(docker.tmpfs),
         "network": docker.network,
-        "user": docker.user,
+        # 实际生效的用户（docker.sandbox_container_user 算出来传进来的；没传时
+        # 按 docker.user 和服务账号定）：换了运行账号容器也要重建
+        "user": resolve_container_user(docker.user) if user is _USER_NOT_GIVEN else user,
         "cap_drop": sorted(docker.cap_drop),
         "env": docker.env or {},
         "pids_limit": docker.pids_limit,

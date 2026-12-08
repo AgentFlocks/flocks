@@ -1,6 +1,7 @@
 import base64
 import datetime as dt
 import hmac
+import ssl
 from hashlib import sha1
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -135,7 +136,9 @@ async def test_onesec_dns_search_queries_uses_signed_query_params_and_doc_payloa
         "auth_timestamp": "1700000000",
         "sign": _expected_sign("api-key-1", "secret-1", 1700000000),
     }
-    assert kwargs["ssl"] is False
+    # Checks off, through the context that also takes the older handshakes.
+    assert isinstance(kwargs["ssl"], ssl.SSLContext)
+    assert kwargs["ssl"].verify_mode == ssl.CERT_NONE and not kwargs["ssl"].check_hostname
     assert kwargs["json"] == {
         "condition": {
             "time_from": 1699990000,

@@ -25,13 +25,11 @@ DOCKER_UPGRADE_REFUSAL = (
     "Please pull the latest image and restart the container."
 )
 MANAGED_UPGRADE_REFUSAL = (
-    "In-place upgrade is disabled for managed release packages: this installation is "
-    "maintained by an external manager that owns package upgrades "
-    "(受管安装由管理它的进程负责升级，内置更新器不会修改受管的运行环境)."
+    "当前为受管部署，升级由部署统一管理，请通过部署流程升级。"
 )
 OFFLINE_UPGRADE_REFUSAL = (
-    "此实例由离线安装包部署，不支持联网就地升级：核心升级请用新版 flocks-offline.run 覆盖安装，"
-    "安装包自带的组件从包内的目录安装。"
+    "当前实例由离线安装包部署，不支持联网升级。请使用新版 flocks-offline.run 覆盖安装，"
+    "安装包自带的组件将从包内目录安装。"
 )
 
 

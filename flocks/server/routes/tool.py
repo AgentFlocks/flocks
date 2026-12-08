@@ -596,74 +596,6 @@ async def _validate_session_message_context(
     )
 
 
-async def _http_session_agent(session_id: str, message_id: Optional[str], requested: Optional[str]) -> str:
-    """The agent a tool run in a session's context runs as: the message's.
-
-    The sandbox an agent runs in is decided per agent, so the request may not
-    pick another one for the same message (it could choose an unsandboxed or
-    hidden agent the session never used). The requested agent applies only
-    when the stored records do not name one.
-    """
-    from flocks.session.message import Message
-    from flocks.session.session import Session
-
-    if message_id:
-        message = await Message.get(session_id, message_id)
-        name = str(getattr(getattr(message, "info", message), "agent", "") or "").strip()
-        if name:
-            return name
-    session = await Session.get_by_id(session_id)
-    name = str(getattr(session, "agent", "") or "").strip()
-    return name or (requested or "rex")
-
-
-async def _http_session_sandbox_extra(
-    *,
-    tool_name: str,
-    session_id: str,
-    agent: str,
-) -> Dict[str, Any]:
-    """The sandbox a tool run in *session_id*'s context gets, as in the chat loop.
-
-    Without it a tool run over HTTP would take the host path even where the
-    session's agent is sandboxed. When sandbox mode applies but the sandbox
-    cannot be prepared, or whether it applies cannot be told, the call is
-    refused (409) instead of run on the host.
-    """
-    from flocks.config import Config
-    from flocks.sandbox.tool_meta import (
-        SANDBOX_CONTEXT_TOOLS,
-        resolve_tool_sandbox_meta,
-        sandbox_failure_detail,
-        sandbox_policy_unknown_error,
-    )
-    from flocks.session.core.session_state import get_main_session_id
-    from flocks.session.session import Session
-
-    session = await Session.get_by_id(session_id)
-    try:
-        config_data = (await Config.get()).model_dump(by_alias=True, exclude_none=True)
-    except Exception as exc:
-        if tool_name in SANDBOX_CONTEXT_TOOLS:
-            # No raw message: a configuration error can quote config values.
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=sandbox_policy_unknown_error(sandbox_failure_detail(exc)),
-            ) from None
-        return {}
-    meta = await resolve_tool_sandbox_meta(
-        tool_name=tool_name,
-        config_data=config_data,
-        session_key=session_id,
-        agent_id=agent,
-        main_session_key=get_main_session_id() or session_id,
-        workspace_dir=getattr(session, "directory", None),
-    )
-    if meta["blocked"]:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=meta["error"])
-    return meta["extra"]
-
-
 def _build_http_tool_context(
     *,
     tool_name: str,
@@ -671,7 +603,6 @@ def _build_http_tool_context(
     session_id: Optional[str],
     message_id: Optional[str],
     agent: Optional[str],
-    session_extra: Optional[Dict[str, Any]] = None,
 ) -> ToolContext:
     """Create a safe ToolContext for HTTP-triggered execution."""
     agent_name = agent or "rex"
@@ -704,7 +635,7 @@ def _build_http_tool_context(
                 denied_marker["message"] = message
                 raise PermissionError(message)
 
-        extra: Dict[str, Any] = {**(session_extra or {}), _HTTP_PERMISSION_DENIED_KEY: denied_marker}
+        extra: Dict[str, Any] = {_HTTP_PERMISSION_DENIED_KEY: denied_marker}
         actor = _http_actor_subject()
         if actor is not None:
             extra["actor_subject"] = actor
@@ -772,6 +703,81 @@ def _http_execution_profile() -> Dict[str, Any]:
     }
 
 
+async def _attach_session_sandbox(ctx: ToolContext, *, tool_name: str, session_id: str) -> Optional[ToolResult]:
+    """Give a tool run in a session's context that session's sandbox, as the session runner does.
+
+    The session's own agent and directory decide (the agent named with the
+    request is the caller's to choose). A tool that works on files or runs
+    code then reaches the sandbox's workspace and nothing outside it; with
+    sandbox mode on and no sandbox to be had, the call is refused instead of
+    running on the server. In a sandboxed session the tool runs as the
+    session's agent too: what a tool may reach from a sandbox depends on its
+    agent (self-improve's skill directory). Returns the refusal, or None once
+    *ctx* carries what the runner would give the call.
+    """
+    from flocks.agent.registry import Agent, may_act_as
+    from flocks.auth.context import get_current_auth_user
+    from flocks.config import Config
+    from flocks.sandbox.config import resolve_sandbox_config_for_agent
+    from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
+    from flocks.sandbox.tool_context import tool_sandbox_meta
+    from flocks.session.core.session_state import get_main_session_id
+    from flocks.session.session import Session
+
+    def refusal(error: str) -> ToolResult:
+        return ToolResult(success=False, error=error, metadata={"sandbox": True, "blocked_by_policy": True})
+
+    try:
+        session = await Session.get_by_id(session_id)
+        agent_id = str(getattr(session, "agent", "") or "").strip() or await Agent.default_agent()
+        config = await Config.get()
+        config_data = config.model_dump(by_alias=True, exclude_none=True)
+        main_session_key = get_main_session_id() or session_id
+        runtime = resolve_sandbox_runtime_status(
+            config_data=config_data,
+            session_key=session_id,
+            agent_id=agent_id,
+            main_session_key=main_session_key,
+        )
+        sandbox_config = resolve_sandbox_config_for_agent(config_data, agent_id) if runtime.sandboxed else None
+        allowed = not runtime.sandboxed or await may_act_as(agent_id, get_current_auth_user())
+    except Exception as exc:
+        from flocks.sandbox.tool_context import sandbox_failure_log
+
+        # Not the message: a configuration error can quote configuration values.
+        log.warn("tool.execute.sandbox_unresolved", {"tool": tool_name, "session": session_id, **sandbox_failure_log(exc)})
+        return refusal(
+            "Whether this session runs in a sandbox could not be determined; the tool was not run. "
+            f"({type(exc).__name__})"
+        )
+    if not allowed:
+        return refusal(f"Agent {agent_id} is reserved for the system; tools cannot run as it over this API")
+
+    async def sandbox_context():
+        from flocks.sandbox.context import resolve_sandbox_context
+
+        return await resolve_sandbox_context(
+            config_data=config_data,
+            session_key=session_id,
+            agent_id=agent_id,
+            main_session_key=main_session_key,
+            workspace_dir=getattr(session, "directory", None),
+        )
+
+    meta = await tool_sandbox_meta(
+        tool_name,
+        runtime=runtime,
+        sandbox_config=sandbox_config,
+        sandbox_context=sandbox_context,
+    )
+    ctx.extra.update(meta["extra"])
+    if meta["blocked"]:
+        return refusal(meta["error"])
+    if runtime.sandboxed:
+        ctx.agent = agent_id
+    return None
+
+
 def _permission_denied_http_error(exc: Exception) -> HTTPException:
     """Normalize permission failures into a consistent 403 response."""
     detail = str(exc).strip() or _DIRECT_HTTP_BLOCKED_MESSAGE
@@ -786,36 +792,24 @@ async def _execute_with_http_context(
     session_id: Optional[str],
     message_id: Optional[str],
     agent: Optional[str],
-    session_extra: Optional[Dict[str, Any]] = None,
 ) -> ToolResult:
-    """Execute a tool using an HTTP-safe ToolContext.
-
-    *session_extra* is the sandbox context a batch prepared for this call
-    before dispatching any of its calls; it is resolved here otherwise.
-    """
+    """Execute a tool using an HTTP-safe ToolContext."""
     validated_session_id, validated_message_id = await _validate_session_message_context(
         tool_info=tool_info,
         session_id=session_id,
         message_id=message_id,
     )
-    if validated_session_id:
-        agent = await _http_session_agent(validated_session_id, validated_message_id, agent)
-        if session_extra is None:
-            session_extra = await _http_session_sandbox_extra(
-                tool_name=tool_name,
-                session_id=validated_session_id,
-                agent=agent,
-            )
-    else:
-        session_extra = None
     ctx = _build_http_tool_context(
         tool_name=tool_name,
         tool_info=tool_info,
         session_id=validated_session_id,
         message_id=validated_message_id,
         agent=agent,
-        session_extra=session_extra,
     )
+    if validated_session_id:
+        refused = await _attach_session_sandbox(ctx, tool_name=tool_name, session_id=validated_session_id)
+        if refused is not None:
+            return refused
     try:
         result = await ToolRegistry.execute(tool_name=tool_name, ctx=ctx, **params)
     except (DeniedError, PermissionError) as exc:
@@ -836,24 +830,7 @@ async def _execute_batch_with_http_context(
 ) -> List[ToolResult]:
     """Execute batch calls with a per-tool HTTP context."""
 
-    # Every call's sandbox is prepared before any call runs, so a refusal
-    # (409) comes before any call's side effects.
-    prepared: List[Optional[Dict[str, Any]]] = []
-    effective_agent = agent
-    if session_id:
-        effective_agent = await _http_session_agent(session_id, message_id, agent)
-        for call in calls:
-            prepared.append(
-                await _http_session_sandbox_extra(
-                    tool_name=call.name,
-                    session_id=session_id,
-                    agent=effective_agent,
-                )
-            )
-    else:
-        prepared = [None] * len(calls)
-
-    async def run_call(call: BatchToolCall, session_extra: Optional[Dict[str, Any]]) -> ToolResult:
+    async def run_call(call: BatchToolCall) -> ToolResult:
         tool = ToolRegistry.get(call.name)
         if tool is None:
             raise HTTPException(
@@ -866,16 +843,15 @@ async def _execute_batch_with_http_context(
             params=call.params,
             session_id=session_id,
             message_id=message_id,
-            agent=effective_agent,
-            session_extra=session_extra,
+            agent=agent,
         )
 
     if parallel:
-        return await asyncio.gather(*(run_call(call, extra) for call, extra in zip(calls, prepared)))
+        return await asyncio.gather(*(run_call(call) for call in calls))
 
     results: List[ToolResult] = []
-    for call, extra in zip(calls, prepared):
-        results.append(await run_call(call, extra))
+    for call in calls:
+        results.append(await run_call(call))
     return results
 
 def _get_default_enabled(t: ToolInfo) -> bool:

@@ -8,6 +8,7 @@ from typing import Any
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 SERVICE_ID = "onesandbox_api"
@@ -156,7 +157,7 @@ async def _json_request(
                 params=params,
                 json=body if method not in {"GET", "DELETE"} else None,
                 headers={"Content-Type": "application/json"},
-                ssl=verify_ssl,
+                ssl=aiohttp_ssl(verify_ssl),
             ) as resp:
                 text = await resp.text()
                 if resp.status >= 400:
@@ -186,7 +187,7 @@ async def _download_request(action: str, params: dict[str, Any]) -> ToolResult:
     target = _output_dir() / target_name
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
-            async with session.get(f"{base_url}/v3/file/report", params=query, ssl=verify_ssl) as resp:
+            async with session.get(f"{base_url}/v3/file/report", params=query, ssl=aiohttp_ssl(verify_ssl)) as resp:
                 content = await resp.read()
                 if resp.status >= 400:
                     return ToolResult(success=False, error=f"HTTP {resp.status}: {content[:500].decode(errors='replace')}")
@@ -229,7 +230,7 @@ async def _upload_file(params: dict[str, Any]) -> ToolResult:
     )
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
-            async with session.post(f"{base_url}/v3/file/upload", params=query, data=form, ssl=verify_ssl) as resp:
+            async with session.post(f"{base_url}/v3/file/upload", params=query, data=form, ssl=aiohttp_ssl(verify_ssl)) as resp:
                 text = await resp.text()
                 if resp.status >= 400:
                     return ToolResult(success=False, error=f"HTTP {resp.status}: {text[:500]}")

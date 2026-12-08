@@ -13,6 +13,11 @@ export function sceneSuiteErrorMessage(error: unknown, fallback: string): string
     // what tells the operator why an install was refused (a suite that needs
     // its licence renewed, say); the transport's "status code 422" does not.
     if (typeof data?.message === 'string' && data.message.trim()) return data.message;
+    // A route that refuses with { code, message } has it wrapped the same way.
+    const wrapped = data?.message;
+    if (wrapped && typeof wrapped === 'object' && 'message' in wrapped && typeof wrapped.message === 'string' && wrapped.message.trim()) {
+      return wrapped.message;
+    }
   }
   return error instanceof Error && error.message ? error.message : fallback;
 }

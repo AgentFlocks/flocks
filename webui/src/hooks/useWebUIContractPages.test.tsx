@@ -148,6 +148,19 @@ describe('useWebUIContractPages', () => {
     expect(listWorkspacesMock).toHaveBeenCalledTimes(2);
   });
 
+  it('refetches when a scene changes elsewhere (its check can open or close its workspace)', async () => {
+    listMock.mockResolvedValue({ data: [] });
+    listWorkspacesMock
+      .mockResolvedValueOnce({ data: [] })
+      .mockResolvedValueOnce({ data: [{ id: 'scene_ui', title: 'Scene', route: '/contracts/webui/workspaces/scene_ui', icon: 'Layers', order: 1, enabled: true, placement: 'sceneWorkspace', pages: [] }] });
+    const { result } = renderHook(() => useWebUIContractPages());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    sse.open();
+    sse.send({ type: 'hub.scene_suites.changed', properties: { action: 'validate' } });
+    await waitFor(() => expect(result.current.workspaces).toHaveLength(1));
+    expect(listWorkspacesMock).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps disabled workspaces and refreshes after a local suite change', async () => {
     listMock.mockResolvedValue({ data: [] });
     listWorkspacesMock

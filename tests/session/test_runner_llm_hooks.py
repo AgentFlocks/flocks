@@ -391,6 +391,14 @@ async def test_call_llm_blocks_provider_when_hook_stage_probe_fails(monkeypatch:
 
 @pytest.mark.asyncio
 async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypatch: pytest.MonkeyPatch):
+    from flocks.session import request_snapshot
+    original_snapshot = request_snapshot.build_request_snapshot
+    snapshots = []
+    def capture_snapshot(**kwargs):
+        captured = original_snapshot(**kwargs)
+        snapshots.append(captured)
+        return captured
+    monkeypatch.setattr(request_snapshot, "build_request_snapshot", capture_snapshot)
     runner = _make_runner("ses_runner_langfuse_redacted")
     runner.session.metadata = {
         "langfuse": {
@@ -477,6 +485,9 @@ async def test_call_llm_initializes_langfuse_after_llm_before_redaction(monkeypa
         assistant_msg=assistant_msg,
     )
 
+    assert len(snapshots) == 1
+    assert "alice@example.com" not in str(snapshots)
+    assert "[[V_EMAIL_1]]" in str(snapshots)
     assert result.action == "stop"
     assert generation_inputs
     assert trace_inputs
@@ -892,6 +903,8 @@ async def test_model_timing_closes_on_every_stream_exit(monkeypatch, outcome):
     class Provider:
         async def chat_stream(self, **_kwargs):
             assert saved[0]["time"]["start"] == 1000  # Before first response.
+            yield SimpleNamespace(delta=None, reasoning=None, tool_calls=None)  # Heartbeat, not output.
+            now[0] = 2.0
             for _ in range(100):
                 yield SimpleNamespace(delta="a", reasoning=None, tool_calls=None)
             now[0] = 11.0
@@ -909,7 +922,8 @@ async def test_model_timing_closes_on_every_stream_exit(monkeypatch, outcome):
     else:
         with pytest.raises(RuntimeError if outcome == "error" else asyncio.CancelledError):
             await call
-    assert len(saved) == 2  # No per-token writes.
+    assert len(saved) == 4  # Start, first content, close, final metrics; never per-token.
+    assert saved[-1]["modelTiming"] == {"requestStart": 1000, "firstOutput": 2000, "lastOutput": 2000, "finished": True}
     assert saved[-1]["time"]["end"] == 11000
     assert saved[-1]["id"] == saved[0]["id"]
 
@@ -1003,3 +1017,100 @@ async def test_cancel_while_queued_for_provider_slot_returns_loop_budget(monkeyp
         outside_holder.release()
         set_loop_budget(loop, 0)
         concurrency.reset_limiters_for_testing()
+
+
+@pytest.mark.parametrize("sealed", [True, False, "btw"])
+async def test_a_sealed_agent_prompt_is_not_recorded_with_the_request(monkeypatch, sealed):
+    # The agent API never shows a sealed (prompt_protected) agent's prompt; the
+    # recorded request must not hand it to whoever can read the session.
+    runner = _make_runner("ses_sealed_request")
+    if sealed == "btw":  # a side question quotes its main session: same as a sealed prompt
+        runner.session.metadata = {"contextSource": {"sessionID": "ses_main", "mode": "live"}}
+    saved = []
+
+    async def store(_session, _message, part):
+        saved.append(part.model_dump(mode="json"))
+
+    monkeypatch.setattr(runner_mod, "StreamProcessor", _FakeProcessor)
+    monkeypatch.setattr(runner_mod.Message, "store_part", store)
+    monkeypatch.setattr(runner_mod.Message, "update", AsyncMock())
+    monkeypatch.setattr(runner_mod.HookPipeline, "has_stage_handlers", AsyncMock(return_value=False))
+
+    class Provider:
+        async def chat_stream(self, **_kwargs):
+            yield SimpleNamespace(delta="ok", reasoning=None, tool_calls=None)
+
+    await runner._call_llm(
+        provider=Provider(),
+        messages=[ChatMessage(role="system", content="SEALED-PROMPT-TEXT"), ChatMessage(role="user", content="hi")],
+        tools=[], agent=SimpleNamespace(name="sealed", prompt_protected=sealed is True),
+        assistant_msg=SimpleNamespace(id="msg_sealed_request"),
+    )
+    from flocks.session import request_snapshots
+
+    assert saved[-1]["modelTiming"]["finished"] is True
+    withheld = sealed is not False
+    assert (saved[0]["requestInput"] is None) is withheld
+    recorded = (await request_snapshots.load("ses_sealed_request", saved[0]["id"], saved[0]["requestInput"])
+                if saved[0]["requestInput"] is not None else None)
+    assert ("SEALED-PROMPT-TEXT" in str(recorded)) is not withheld
+    assert "SEALED-PROMPT-TEXT" not in str(saved)  # never inside the parts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error_result", "raise", "busy", "progress_says_busy"])
+async def test_call_llm_marks_failed_single_tool_call_for_loop_guard(monkeypatch, outcome):
+    runner = _make_runner(f"ses_runner_failed_call_{outcome}")
+    store_part = AsyncMock()
+
+    async def execute(tool_name, ctx, **kwargs):
+        assert tool_name == "device_manage"
+        if outcome == "raise":
+            raise RuntimeError("device store unavailable")
+        if outcome == "error_result":
+            return ToolResult(success=False, error="action=update 至少需要提供 fields、verify_ssl 或 enabled。")
+        if outcome == "busy":  # what the MCP adapter returns while the connection pool is full
+            return ToolResult(success=False, error="All 4 conversation connections to x are in use; try again shortly",
+                              metadata={"transient": True})
+        if outcome == "progress_says_busy":  # only the final result decides
+            ctx.metadata({"metadata": {"transient": True}})
+            return ToolResult(success=False, error="device store rejected the update")
+        return ToolResult(success=True, output="updated")
+
+    monkeypatch.setattr(runner_mod, "langfuse_is_active", lambda: False)
+    monkeypatch.setattr(runner_mod.Message, "store_part", store_part)
+    monkeypatch.setattr(runner_mod.Message, "parts", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runner_mod.Message, "update", AsyncMock())
+    monkeypatch.setattr(runner_mod.HookPipeline, "has_stage_handlers", AsyncMock(return_value=False))
+    monkeypatch.setattr(runner_mod.HookPipeline, "run_tool_before", AsyncMock(return_value=None))
+    monkeypatch.setattr("flocks.provider.options.build_provider_options", lambda *_args: {})
+    monkeypatch.setattr("flocks.session.streaming.stream_processor.ToolRegistry.execute", execute)
+    monkeypatch.setattr(
+        StreamProcessor, "_resolve_sandbox_meta",
+        AsyncMock(return_value={"blocked": False, "error": None, "extra": {}}),
+    )
+
+    class Provider:
+        async def chat_stream(self, **_kwargs):
+            yield SimpleNamespace(delta="字段没带上，我再更新一次。", reasoning=None, tool_calls=None)
+            yield SimpleNamespace(delta=None, reasoning=None, tool_calls=[{
+                "index": 0,
+                "id": "call-update",
+                "function": {
+                    "name": "device_manage",
+                    "arguments": '{"action":"update","device_id":"dev-1","fields":{}}',
+                },
+            }])
+
+    result = await runner._call_llm(
+        provider=Provider(), messages=[ChatMessage(role="user", content="更新设备地址")],
+        tools=[{"type": "function", "function": {"name": "device_manage"}}],
+        agent=SimpleNamespace(name="rex"), assistant_msg=SimpleNamespace(id="msg_failed_call"),
+    )
+
+    assert result.content.strip() == "字段没带上，我再更新一次。"
+    assert [call.name for call in result.tool_calls] == ["device_manage"]
+    # A moment of being busy is worth retrying as is; the registry's repeated-failure
+    # switch leaves it out as well.
+    assert result._failed_tool_call is (outcome in ("error_result", "raise", "progress_says_busy"))
+    assert result._successful_sleep is False

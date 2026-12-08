@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import ProjectFolderDialog, { joinFolderPath } from './ProjectFolderDialog';
 
 const { apiGet, apiPost, apiPatch, toastMock } = vi.hoisted(() => ({
@@ -33,6 +33,7 @@ const homeListing = (extra: Partial<Listing> = {}): Listing => ({
 /** What the backend answers, keyed by the `path` it is asked for ('' = no path). */
 function serveFolders(byPath: Record<string, Listing | Error>) {
   apiGet.mockImplementation((_url: string, config?: { params?: { path?: string } }) => {
+    if (_url === '/api/project/workspace-root') return Promise.resolve({ data: {path: HOME, projectParent: HOME + '/projects'} });
     const answer = byPath[config?.params?.path ?? ''];
     if (!answer) return Promise.reject(new Error(`unexpected path ${config?.params?.path}`));
     return answer instanceof Error ? Promise.reject(answer) : Promise.resolve({ data: answer });
@@ -46,150 +47,142 @@ function httpError(status: number, message: string): Error {
   });
 }
 
-const nameInput = () => screen.getByLabelText('history.folderName') as HTMLInputElement;
-const directoryInput = () => screen.getByLabelText('history.folderPath') as HTMLInputElement;
-const browse = () => fireEvent.click(screen.getByRole('button', { name: 'history.chooseFolder' }));
+const nameInput = () => screen.getByLabelText('history.projectName');
+const directoryInput = () => screen.getByLabelText('history.folderPath');
+const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 
 async function renderDialog() {
   const onSaved = vi.fn();
-  render(<ProjectFolderDialog mode="create" onClose={vi.fn()} onSaved={onSaved} />);
-  // Let the default-root request and the effect that follows it settle before typing.
+  const onClose = vi.fn();
+  render(<ProjectFolderDialog mode="create" onClose={onClose} onSaved={onSaved} />);
   await act(async () => {});
-  expect(apiGet).toHaveBeenCalledTimes(1);
-  return { onSaved };
-}
-
-async function typeName(value: string, expectedDirectory: string) {
-  fireEvent.change(nameInput(), { target: { value } });
-  await waitFor(() => expect(directoryInput()).toHaveValue(expectedDirectory));
+  return { onSaved, onClose };
 }
 
 describe('ProjectFolderDialog', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
   });
 
-  it('opens the picker above a proposed directory that is not created yet, and keeps that directory', async () => {
-    // INC-14B4A77C: Browse on the directory the dialog itself filled in used to fail with a 400.
-    serveFolders({
-      '': homeListing(),
-      [`${HOME}/AAA`]: homeListing({ missing: true }),
-      [`${HOME}/projects`]: { path: `${HOME}/projects`, parent: HOME, roots: homeListing().roots, entries: [] },
-    });
+  it.each([
+    ['/home/u/workspace', '/home/u/workspace/projects/AAA'],
+    ['C:\\Flocks\\workspace', 'C:\\Flocks\\workspace\\projects\\AAA'],
+  ])('uses the configured workspace %s', async (root, expected) => {
+    apiGet.mockResolvedValue({ data: { path: root, projectParent: joinFolderPath(root, 'projects') } });
     await renderDialog();
-    await typeName('AAA', `${HOME}/AAA`);
-
-    browse();
-
-    expect(await screen.findByRole('button', { name: 'projects' })).toBeInTheDocument();
-    expect(apiGet).toHaveBeenLastCalledWith('/api/project/folders', { params: { path: `${HOME}/AAA`, nearest: true } });
-    expect(directoryInput()).toHaveValue(`${HOME}/AAA`);
-    expect(nameInput()).toHaveValue('AAA');
-    expect(toastMock.error).not.toHaveBeenCalled();
-
-    // Nothing was picked, so the directory still follows the name.
-    await typeName('AAB', `${HOME}/AAB`);
-
-    // Picking a listed folder is what replaces it.
-    fireEvent.click(screen.getByRole('button', { name: 'projects' }));
-    await waitFor(() => expect(directoryInput()).toHaveValue(`${HOME}/projects`));
-    expect(nameInput()).toHaveValue('AAB');
-  });
-
-  it('adopts the directory the server lists when it exists', async () => {
-    serveFolders({
-      '': homeListing(),
-      '~/projects': { path: `${HOME}/projects`, parent: HOME, roots: homeListing().roots, entries: [] },
-    });
-    await renderDialog();
-    fireEvent.change(directoryInput(), { target: { value: '~/projects' } });
-
-    browse();
-
-    await waitFor(() => expect(directoryInput()).toHaveValue(`${HOME}/projects`));
-    expect(nameInput()).toHaveValue('projects');
-    expect(screen.getByText('history.noSubfolders')).toBeInTheDocument();
-  });
-
-  it('says why the directory could not be read', async () => {
-    serveFolders({
-      '': homeListing(),
-      '/srv/elsewhere': httpError(403, 'Directory is outside the allowed roots'),
-    });
-    await renderDialog();
-    fireEvent.change(directoryInput(), { target: { value: '/srv/elsewhere' } });
-
-    browse();
-
-    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(
-      'history.folderBrowseFailed',
-      'Directory is outside the allowed roots',
-    ));
-    expect(directoryInput()).toHaveValue('/srv/elsewhere');
-    expect(screen.queryByRole('button', { name: 'history.parentFolder' })).not.toBeInTheDocument();
-  });
-
-  it('answers a missing name under the name field, without a failed-save toast', async () => {
-    serveFolders({ '': homeListing() });
-    await renderDialog();
-
-    fireEvent.click(screen.getByRole('button', { name: 'history.createFolder' }));
-
-    expect(await screen.findByText('history.folderNameEmpty')).toBeInTheDocument();
-    expect(nameInput()).toHaveAttribute('aria-invalid', 'true');
-    expect(toastMock.error).not.toHaveBeenCalled();
-    expect(apiPost).not.toHaveBeenCalled();
     fireEvent.change(nameInput(), { target: { value: 'AAA' } });
-    expect(screen.queryByText('history.folderNameEmpty')).not.toBeInTheDocument();
+    expect(directoryInput()).toHaveValue(expected);
+    expect(screen.getByLabelText('history.projectIntro')).toHaveAttribute('rows', '3');
+    expect(screen.getByRole('region', { name: 'history.context' })).toBeInTheDocument();
   });
 
-  it('drops the missing-directory answer once the directory fills in from the name', async () => {
+  it('selects native paths and saves description and references with the workbench project', async () => {
     serveFolders({ '': homeListing() });
-    await renderDialog();
-    fireEvent.click(screen.getByRole('button', { name: 'history.createFolder' }));
-    expect(await screen.findByText('history.folderPathEmpty')).toBeInTheDocument();
-
-    // Only the name is typed: the directory follows it under the default root.
-    await typeName('AAA', `${HOME}/AAA`);
-    expect(screen.queryByText('history.folderNameEmpty')).not.toBeInTheDocument();
-    expect(screen.queryByText('history.folderPathEmpty')).not.toBeInTheDocument();
-    expect(apiPost).not.toHaveBeenCalled();
+    const saved = { id: 'project-1' };
+    apiPost
+      .mockResolvedValueOnce({ data: { path: '/tmp/notes.txt' } })
+      .mockResolvedValueOnce({ data: { path: '' } })
+      .mockResolvedValueOnce({ data: { path: '/tmp/docs' } })
+      .mockResolvedValueOnce({ data: saved });
+    const { onSaved } = await renderDialog();
+    fireEvent.change(nameInput(), { target: { value: 'AAA' } });
+    fireEvent.change(screen.getByLabelText('history.projectIntro'), { target: { value: 'Test project' } });
+    click('history.addFile');
+    await waitFor(() => expect(screen.getByLabelText('history.filePath')).toHaveValue('/tmp/notes.txt'));
+    click('history.addFolder');
+    expect(apiPost).toHaveBeenCalledTimes(1);
+    const draft = screen.getByRole('textbox', { name: 'session:context.folderPathPlaceholder' });
+    const row = within(draft.parentElement!);
+    const browse = row.getByRole('button', { name: 'history.chooseFolder' });
+    const add = row.getByRole('button', { name: 'session:context.add' });
+    expect(add).toBeDisabled();
+    fireEvent.change(draft, { target: { value: '/tmp/manual' } });
+    fireEvent.click(browse);
+    await waitFor(() => expect(browse).toBeEnabled());
+    expect(draft).toHaveValue('/tmp/manual');
+    fireEvent.click(browse);
+    await waitFor(() => expect(draft).toHaveValue('/tmp/docs'));
+    expect(screen.getAllByLabelText('history.folderPath')).toHaveLength(1);
+    fireEvent.click(add);
+    expect(screen.getAllByLabelText('history.folderPath')).toHaveLength(2);
+    click('history.addFolder');
+    const next = screen.getByRole('textbox', { name: 'session:context.folderPathPlaceholder' });
+    fireEvent.change(next, { target: { value: '/tmp/manual' } });
+    fireEvent.keyDown(next, { key: 'Enter' });
+    click('history.createFolder');
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved));
+    expect(apiPost).toHaveBeenLastCalledWith('/api/project', {
+      name: 'AAA',
+      worktree: HOME + '/projects/AAA',
+      description: 'Test project',
+      references: [
+        { kind: 'file', path: '/tmp/notes.txt' },
+        { kind: 'folder', path: '/tmp/docs' },
+        { kind: 'folder', path: '/tmp/manual' },
+      ],
+    });
   });
 
-  it('drops the missing-name answer once a picked directory names the folder', async () => {
-    serveFolders({ '': homeListing() });
-    await renderDialog();
-    fireEvent.click(screen.getByRole('button', { name: 'history.createFolder' }));
-    expect(await screen.findByText('history.folderNameEmpty')).toBeInTheDocument();
-
-    browse();
-    await waitFor(() => expect(nameInput()).not.toHaveValue(''));
-    expect(screen.queryByText('history.folderNameEmpty')).not.toBeInTheDocument();
-    expect(screen.queryByText('history.folderPathEmpty')).not.toBeInTheDocument();
+  it('edits the existing project and persists its updated context', async () => {
+    const project = { id: 'p1', name: 'Old', worktree: '/work/old', description: 'Original',
+      references: [{ kind: 'file' as const, path: '/work/brief.md' }] };
+    apiGet.mockResolvedValue({ data: project });
+    apiPatch.mockResolvedValue({ data: { ...project, name: 'New' } });
+    const saved = vi.fn();
+    render(<ProjectFolderDialog mode="rename" project={project} onSaved={saved} onClose={vi.fn()} />);
+    await screen.findByDisplayValue('Original');
+    expect(nameInput()).toHaveValue('Old');
+    expect(screen.getByLabelText('history.filePath')).toHaveValue('/work/brief.md');
+    fireEvent.change(nameInput(), { target: { value: 'New' } });
+    fireEvent.change(screen.getByLabelText('history.projectIntro'), { target: { value: 'Updated' } });
+    fireEvent.change(screen.getByLabelText('history.filePath'), { target: { value: '/work/new.md' } });
+    click('history.saveName');
+    await waitFor(() => expect(saved).toHaveBeenCalled());
+    expect(apiPatch).toHaveBeenCalledWith('/api/project/p1', { name: 'New', description: 'Updated',
+      references: [{ kind: 'file', path: '/work/new.md' }] });
   });
 
-  it('says why the folder could not be saved', async () => {
+  it('selects a workspace file when the desktop picker is unavailable while editing', async () => {
+    const project = { id: 'p1', name: 'Existing', worktree: '/allowed/project' };
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === '/api/project/workspace-root') return { data: { path: HOME, projectParent: '/allowed' } };
+      if (url === '/api/workspace/list') return { data: [{ name: 'brief.md', path: 'brief.md', type: 'file' }] };
+      return { data: project };
+    });
+    apiPost.mockRejectedValue(httpError(403, 'Desktop unavailable'));
+    render(<ProjectFolderDialog mode="rename" project={project} onSaved={vi.fn()} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'history.addFile' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'brief.md' }));
+    expect(screen.getByLabelText('history.filePath')).toHaveValue(HOME + '/brief.md');
+  });
+
+  it('browses from the nearest existing ancestor and changes the path only on confirmation', async () => {
+    serveFolders({
+      '': homeListing(),
+      [HOME + '/projects/AAA']: homeListing({ missing: true }),
+      [HOME + '/projects']: homeListing({ path: HOME + '/projects', parent: HOME, entries: [] }),
+    });
+    apiPost.mockRejectedValue(httpError(403, 'Desktop unavailable'));
+    await renderDialog();
+    fireEvent.change(nameInput(), { target: { value: 'AAA' } });
+    click('history.chooseFolder');
+    fireEvent.click(await screen.findByRole('button', { name: 'projects/' }));
+    expect(directoryInput()).toHaveValue(HOME + '/projects/AAA');
+    await screen.findByText('history.noSubfolders');
+    click('history.useFolder');
+    expect(directoryInput()).toHaveValue(HOME + '/projects');
+  });
+
+  it('preserves the server error and keeps the form open on a failed save', async () => {
     serveFolders({ '': homeListing() });
     apiPost.mockRejectedValue(httpError(400, 'Project directory is outside the allowed roots'));
     const { onSaved } = await renderDialog();
-    await typeName('AAA', `${HOME}/AAA`);
-
-    fireEvent.click(screen.getByRole('button', { name: 'history.createFolder' }));
-
-    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith(
-      'history.folderCreateFailed',
+    fireEvent.change(nameInput(), { target: { value: 'AAA' } });
+    click('history.createFolder');
+    expect(await screen.findByRole('alert')).toHaveTextContent(
       'Project directory is outside the allowed roots',
-    ));
-    expect(apiPost).toHaveBeenCalledWith('/api/project', { name: 'AAA', worktree: `${HOME}/AAA` });
+    );
     expect(onSaved).not.toHaveBeenCalled();
-  });
-
-  it('proposes a Windows directory with backslashes only', async () => {
-    const winHome = 'C:\\ProgramData\\FlocksPro\\home';
-    serveFolders({ '': homeListing({ path: winHome, roots: [{ name: 'home', path: winHome }], entries: [] }) });
-    await renderDialog();
-
-    await typeName('AAA', 'C:\\ProgramData\\FlocksPro\\home\\AAA');
   });
 });
 

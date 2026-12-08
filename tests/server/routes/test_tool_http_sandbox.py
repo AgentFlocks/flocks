@@ -2,7 +2,10 @@
 
 The chat loop hands bash/read/write/edit the sandbox when sandbox mode applies;
 ``/api/tools/{name}/execute``, ``/batch`` and ``/{name}/test`` used to build a
-context without it, so the same call ran on the host.
+context without it, so the same call ran on the host. With sandbox mode on and
+no sandbox -- or no telling whether sandbox mode applies -- the call is refused
+(a failed tool result), never run on the host. See also
+``test_tool_routes_sandbox.py`` (B02).
 """
 
 from __future__ import annotations
@@ -63,6 +66,12 @@ def _capturing_bash(seen: list[dict]) -> Tool:
     )
 
 
+def _result(response) -> dict:
+    assert response.status_code == 200, response.text
+    body = response.json()
+    return body["results"][0] if "results" in body else body
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("endpoint", ["execute", "test", "batch"])
 async def test_http_call_carries_the_session_sandbox(client: AsyncClient, monkeypatch, endpoint) -> None:
@@ -103,7 +112,7 @@ async def test_http_call_carries_the_session_sandbox(client: AsyncClient, monkey
 @pytest.mark.asyncio
 async def test_http_call_is_refused_when_the_sandbox_cannot_start(client: AsyncClient, monkeypatch) -> None:
     async def docker_down(**_kwargs):
-        raise RuntimeError("failed to connect to the docker API")
+        raise RuntimeError("failed to connect to the docker API at unix:///var/run/docker.sock")
 
     _sandboxed(monkeypatch, docker_down)
     session_id, message_id = await _session_and_message()
@@ -114,8 +123,34 @@ async def test_http_call_is_refused_when_the_sandbox_cannot_start(client: AsyncC
             json={"params": {}, "sessionID": session_id, "messageID": message_id},
         )
 
-    assert response.status_code == 409, response.text
-    assert "not run on the host" in response.text
+    result = _result(response)
+    assert result["success"] is False
+    assert "not run on the host" in result["error"]
+    # Docker's failure is named in words of our own, not by its output.
+    assert "Cannot connect to the Docker daemon" in result["error"]
+    assert "docker.sock" not in result["error"]
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_http_call_is_refused_when_whether_the_sandbox_applies_is_unknown(
+    client: AsyncClient, monkeypatch
+) -> None:
+    def malformed(**_kwargs):
+        raise TypeError("sandbox.docker.env must be a mapping, got 'sk-live-123'")  # secret-guard: allow (test data)
+
+    monkeypatch.setattr("flocks.sandbox.runtime_status.resolve_sandbox_runtime_status", malformed)
+    session_id, message_id = await _session_and_message()
+    seen: list[dict] = []
+    with _replace_tool(_capturing_bash(seen)):
+        response = await client.post(
+            "/api/tools/bash/execute",
+            json={"params": {}, "sessionID": session_id, "messageID": message_id},
+        )
+
+    result = _result(response)
+    assert result["success"] is False and "TypeError" in result["error"]
+    assert "sk-live-123" not in result["error"]
     assert seen == []
 
 
@@ -138,46 +173,9 @@ async def test_http_call_without_sandbox_mode_runs_as_before(client: AsyncClient
 
 
 @pytest.mark.asyncio
-async def test_http_call_runs_as_the_messages_agent(client: AsyncClient, monkeypatch) -> None:
-    """The request cannot pick an unsandboxed agent for a sandboxed agent's message."""
-    from flocks.sandbox.types import SandboxContext, SandboxDockerConfig, SandboxToolPolicy
-
-    seen_agents: list[str] = []
-
-    def runtime_for(**kwargs):
-        seen_agents.append(kwargs["agent_id"])
-        return SimpleNamespace(sandboxed=kwargs["agent_id"] == "secops", tool_policy_metadata={})
-
-    async def ready(**kwargs):
-        return SandboxContext(
-            enabled=True, session_key=kwargs["session_key"], workspace_dir="/tmp/.flocks/sandboxes/agent",
-            agent_workspace_dir="/tmp", workspace_access="none", container_name="flocks-sbx-secops",
-            container_workdir="/workspace", docker=SandboxDockerConfig(env={}),
-            tools=SandboxToolPolicy(allow=[], deny=[]),
-        )
-
-    monkeypatch.setattr("flocks.sandbox.runtime_status.resolve_sandbox_runtime_status", runtime_for)
-    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", ready)
-    session = await Session.create(
-        project_id="default", directory=str(Path.cwd()), title="agent-bound", agent="secops",
-    )
-    message = await Message.create(session_id=session.id, role=MessageRole.USER, content="run", agent="secops")
-    seen: list[dict] = []
-    with _replace_tool(_capturing_bash(seen)):
-        for agent_field in ({}, {"agent": "rex"}):
-            response = await client.post(
-                "/api/tools/bash/execute",
-                json={"params": {}, "sessionID": session.id, "messageID": message.id, **agent_field},
-            )
-            assert response.status_code == 200, response.text
-    assert seen_agents == ["secops", "secops"]
-    assert all(extra["sandbox"]["container_name"] == "flocks-sbx-secops" for extra in seen)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [True, False])
-async def test_batch_refuses_before_any_call_runs(client: AsyncClient, monkeypatch, parallel) -> None:
-    """A batch whose second call needs an unavailable sandbox runs none of its calls."""
+async def test_batch_runs_no_sandboxed_call_on_the_host(client: AsyncClient, monkeypatch, parallel) -> None:
+    """In a batch the call that needs an unavailable sandbox is refused; a tool with no host reach runs."""
     async def docker_down(**_kwargs):
         raise RuntimeError("docker missing")
 
@@ -204,5 +202,8 @@ async def test_batch_refuses_before_any_call_runs(client: AsyncClient, monkeypat
                 "messageID": message_id,
             },
         )
-    assert response.status_code == 409, response.text
-    assert ran == [] and seen == []
+    assert response.status_code == 200, response.text
+    plain_result, bash_result = response.json()["results"]
+    assert plain_result["success"] is True and ran == ["plain"]
+    assert bash_result["success"] is False and "not run on the host" in bash_result["error"]
+    assert seen == []

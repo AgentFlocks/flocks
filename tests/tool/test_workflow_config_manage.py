@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -104,7 +105,7 @@ def workflow_config_route_fakes(
     monkeypatch.setattr(
         workflow_routes,
         "default_trigger_runtime",
-        SimpleNamespace(get_workflow_trigger_statuses=_fake_statuses),
+        SimpleNamespace(get_workflow_trigger_statuses=_fake_statuses, sync_lock=lambda _workflow_id: nullcontext()),
     )
 
     return stored

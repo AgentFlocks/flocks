@@ -15,6 +15,7 @@ would have polluted ``download_url``; progress now goes to stderr like the zh sc
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -177,3 +178,80 @@ def test_bootstrap_runs_under_posix_sh(script: str, tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert "syntax error" not in result.stderr
     assert "STUB_INSTALLER" in result.stdout
+
+
+OWNER = "<owner of the directory>"
+
+
+def _owner(path: Path) -> str:
+    """The owner name `ls -ld` shows, which is what the installers compare with $SUDO_USER."""
+    return subprocess.run(["ls", "-ld", str(path)], capture_output=True, text=True, check=True).stdout.split()[2]
+
+
+def _root_bin(tmp_path: Path) -> Path:
+    """A directory whose ``id -u`` says 0: the script believes it runs as root."""
+    root_bin = tmp_path / "root-bin"
+    root_bin.mkdir(exist_ok=True)
+    _write_exec(root_bin / "id", '#!/bin/sh\n[ "$1" = -u ] && echo 0 && exit 0\nexec /usr/bin/id "$@"\n')
+    return root_bin
+
+
+@pytest.mark.parametrize(("sudo_user", "refused"), [
+    (OWNER, True),             # sudo by the account that owns the directory
+    ("someone-else", False),   # root installing into a directory of another account
+    ("", False),               # root itself, no sudo
+])
+def test_sudo_into_the_callers_own_directory_is_refused(bootstrap, tmp_path: Path, sudo_user: str, refused: bool) -> None:
+    """`sudo bash install.sh` in your own directory installed for root: a root-owned copy in your
+    directory, the flocks command and data under /root, and nothing the account that ran sudo could use."""
+    run, install_dir, zh = bootstrap
+    if sudo_user == OWNER:
+        sudo_user = _owner(install_dir.parent)
+        if sudo_user == "root":
+            pytest.skip("pytest runs as root: the directory is root's, which the installers leave alone")
+
+    result = run(extra_env={"PATH": f"{_root_bin(tmp_path)}:{tmp_path / 'bin'}:{SYSTEM_PATH}", "SUDO_USER": sudo_user})
+
+    if refused:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "sudo" in result.stderr and sudo_user in result.stderr
+        assert ("用不了" if zh else "could not use it") in result.stderr
+        assert not install_dir.exists() and not (tmp_path / "urls").exists()
+        assert "STUB_INSTALLER" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "STUB_INSTALLER" in result.stdout
+
+
+@pytest.mark.parametrize(("sudo_user", "zh", "refused"), [
+    (OWNER, False, True),
+    (OWNER, True, True),
+    ("someone-else", False, False),
+    ("", False, False),
+])
+def test_installer_refuses_sudo_on_a_checkout_of_the_caller(tmp_path: Path, sudo_user: str, zh: bool, refused: bool) -> None:
+    """scripts/install.sh run with sudo on your own checkout: the same root install as above."""
+    source = (REPO_ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
+    function = re.search(r"^refuse_sudo_into_own_directory\(\) \{\n.*?^\}\n", source, re.S | re.M)
+    assert function is not None
+    checkout = tmp_path / "home" / "flocks"
+    checkout.mkdir(parents=True)
+    if sudo_user == OWNER:
+        sudo_user = _owner(checkout)
+        if sudo_user == "root":
+            pytest.skip("pytest runs as root: the checkout is root's, which the installer leaves alone")
+    script = (
+        'fail() { echo "FAIL: $1" >&2; exit 1; }\n'
+        f'is_zh_install() {{ {"true" if zh else "false"}; }}\n'
+        f'ROOT_DIR="{checkout}"\n' + function.group(0) + "refuse_sudo_into_own_directory\necho PASSED\n"
+    )
+
+    result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                            env={"PATH": f"{_root_bin(tmp_path)}:{SYSTEM_PATH}", "SUDO_USER": sudo_user})
+
+    if refused:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert str(checkout) in result.stderr and ("用不了" if zh else "could not use it") in result.stderr
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "PASSED" in result.stdout

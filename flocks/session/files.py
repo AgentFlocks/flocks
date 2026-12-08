@@ -20,6 +20,7 @@ from typing import Any, Iterable
 
 from flocks.config.config import Config
 from flocks.session.utils.file_extractor import file_url_to_path
+from flocks.utils.content_type import ContentType, detect_path, read_text_sample
 from flocks.utils.log import Log
 from flocks.utils.http_file_read_guard import assert_http_private_path_access, http_private_path_is_blocked
 from flocks.workspace.manager import WorkspaceManager, WorkspaceOutputScope
@@ -38,6 +39,7 @@ _INLINE_PREVIEW_MIME_TYPES = {
     "image/jpeg",
     "image/gif",
     "image/webp",
+    "image/bmp",
     "image/svg+xml",
 }
 
@@ -730,7 +732,43 @@ def _message_created_at(message: Any) -> int | None:
         return None
 
 
-def _preview_info(path: Path, mime_type: str, *, exists: bool) -> tuple[bool, bool, str]:
+def _content_type_of(path: Path, filename: str) -> ContentType | None:
+    try:
+        return detect_path(path, filename=filename)
+    except OSError:
+        return None
+
+
+def upload_content_type(resource: ResolvedSessionFile) -> ContentType | None:
+    """The type of an uploaded file found in its bytes; None when it cannot be read."""
+    return _content_type_of(resource.path, resource.filename)
+
+
+def read_upload_text_preview(resource: ResolvedSessionFile, max_bytes: int) -> tuple[str, bool]:
+    """Up to ``max_bytes`` of an uploaded text file in its own encoding, and whether more follows.
+
+    Raises ValueError when the bytes are not text, whatever the file is called.
+    """
+    found = upload_content_type(resource)
+    if found is None or not found.is_text:
+        raise ValueError("File type is not supported for text preview")
+    return read_text_sample(resource.path, found, max_bytes)
+
+
+def _preview_info(
+    path: Path,
+    mime_type: str,
+    *,
+    exists: bool,
+    found: ContentType | None = None,
+) -> tuple[bool, bool, str]:
+    if found is not None:
+        # Uploads: what the bytes are decides, the name does not.
+        if found.is_text:
+            return True, True, "text"
+        if found.mime in _INLINE_PREVIEW_MIME_TYPES:
+            return True, False, "inline"
+        return False, False, "unsupported"
     is_text = exists and WorkspaceManager.is_text_file(path)
     if is_text:
         return True, True, "text"
@@ -772,7 +810,10 @@ def _resource_descriptor(
             )
         )
         status = "changed" if changed else "ready"
-    can_preview, is_text, preview_status = _preview_info(path, mime_type, exists=exists)
+    found = _content_type_of(path, filename) if exists and origin == "user_upload" else None
+    if found is not None:
+        mime_type = found.mime
+    can_preview, is_text, preview_status = _preview_info(path, mime_type, exists=exists, found=found)
     file_key = hashlib.sha256(f"{origin}:{os.path.normcase(str(path))}".encode("utf-8")).hexdigest()
     return {
         "resourceID": resource_id,
@@ -880,30 +921,80 @@ def context_folder_entries(session: Any) -> list[dict[str, Any]]:
     return context_folder_entries_from_metadata(getattr(session, "metadata", None))
 
 
-def _assert_safe_context_root(target: Path) -> None:
-    if any(part.startswith(".") for part in target.parts if part not in {".", ".."}):
+def _assert_safe_context_root(target: Path, *, outputs_root: Path | None = None) -> None:
+    # The Session owner's own Workspace outputs sit where the install put the
+    # workspace: inside FLOCKS_ROOT, under a hidden ~/.flocks by default. Only
+    # the folders below that root are the owner's choice to check.
+    owned_output = outputs_root is not None and _is_within(outputs_root, target)
+    parts = target.relative_to(outputs_root).parts if owned_output else target.parts
+    if any(part.startswith(".") for part in parts if part not in {".", ".."}):
         raise ValueError("Hidden folders cannot be added to Session Context")
     forbidden = [
         Path.home().expanduser().resolve(strict=False) / ".ssh",
-        Path(os.getenv("FLOCKS_ROOT", str(Path.home() / ".flocks"))).expanduser().resolve(strict=False),
         Path("/proc"),
         Path("/sys"),
         Path("/dev"),
     ]
+    if not owned_output:
+        forbidden.append(
+            Path(os.getenv("FLOCKS_ROOT", str(Path.home() / ".flocks"))).expanduser().resolve(strict=False)
+        )
     if target == target.parent or any(_is_within(root, target) for root in forbidden):
         raise ValueError("Folder cannot be added to Session Context")
     if http_private_path_is_blocked(target, resolved=True):
         raise ValueError("Private folders cannot be added to Session Context")
 
 
-def validate_context_folder(path: str) -> str:
-    """Validate a user-selected read-only Context folder."""
+def _assert_safe_context_folder(target: Path, outputs_root: Path | None) -> None:
+    """A Context folder: of the Workspace, which holds every account's files,
+    only the current Session owner's own outputs. Checked again on each use,
+    as the Session may have changed hands since the folder was added."""
+
+    _assert_safe_context_root(target, outputs_root=outputs_root)
+    if outputs_root is not None and _is_within(outputs_root, target):
+        return
+    workspace = WorkspaceManager.get_instance().get_workspace_dir().expanduser().resolve(strict=False)
+    if _is_within(workspace, target):
+        raise ValueError("Only your own Workspace outputs can be added to Session Context")
+
+
+def context_outputs_root(session: Any) -> Path | None:
+    """The Session owner's Workspace outputs root, or None when it is unusable."""
+
+    try:
+        return session_outputs_root(session)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def validate_context_folder(path: str, *, outputs_root: Path | None = None) -> str:
+    """Validate a user-selected read-only Context folder.
+
+    A folder inside ``outputs_root`` (the Session owner's own Workspace
+    outputs, which the owner already opens in Workspace) needs no project
+    root: the service keeps the workspace in its data directory.
+    """
 
     from flocks.project.project import Project
 
+    if outputs_root is not None:
+        requested = Path(str(path or "").strip()).expanduser()
+        try:
+            target = requested.resolve(strict=True) if requested.is_absolute() else None
+        except (OSError, RuntimeError):
+            target = None
+        if target is not None and _is_within(outputs_root, target):
+            access = Project._directory_access(target)
+            if access == "missing":
+                raise ValueError("Project path must be a directory")
+            if access == "unreadable":
+                raise ValueError("Project directory is not readable")
+            _assert_safe_context_folder(target, outputs_root)
+            return str(target)
+
     normalized = Project.validate_worktree(path, create_if_missing=False)
     target = Path(normalized).resolve(strict=True)
-    _assert_safe_context_root(target)
+    _assert_safe_context_folder(target, outputs_root)
     return str(target)
 
 
@@ -939,7 +1030,7 @@ def resolve_context_root(session: Any, root_id: str) -> tuple[Path, str, str]:
     if entry is None:
         raise FileNotFoundError("Context folder not found")
     root = Path(entry["path"]).expanduser().resolve(strict=True)
-    _assert_safe_context_root(root)
+    _assert_safe_context_folder(root, context_outputs_root(session))
     return root, entry["displayName"], "folder"
 
 
@@ -1108,6 +1199,39 @@ def session_resource_metadata(resource: ResolvedSessionFile) -> dict[str, Any]:
     )
 
 
+async def project_context_references(session: Any) -> list[dict[str, str]]:
+    """Expose project-selected paths as references without granting HTTP file access."""
+    from flocks.project.project import DEFAULT_PROJECT_ID, TASK_SESSION_GROUP_ID, Project
+
+    project_id = getattr(session, "project_id", None)
+    if not project_id or project_id in {DEFAULT_PROJECT_ID, TASK_SESSION_GROUP_ID}:
+        return []
+    owner = Project.get_owner_user_id(project_id)
+    if not owner:
+        return []
+    project = await Project.get(project_id, owner_id=owner)
+    if not project or (owner != getattr(session, "owner_user_id", None) and not project.is_shared):
+        return []
+
+    from flocks.utils.http_file_read_guard import resolve_path_for_http_file_access
+
+    cfg = await Config.get()
+    seen: set[Path] = set()
+    references = []
+    for kind, path in [("folder", project.worktree), *((ref.kind, ref.path) for ref in project.references)]:
+        if Path(path) not in seen:
+            ref = {"kind": kind, "path": path}
+            if kind == "folder":
+                try:
+                    safe = await resolve_path_for_http_file_access(path, cfg)
+                    ref["status"] = await asyncio.to_thread(Project._directory_access, Path(safe))
+                except (OSError, RuntimeError, ValueError):
+                    ref["status"] = "unreadable"
+            references.append(ref)
+            seen.add(Path(path))
+    return references
+
+
 async def build_session_context(
     session: Any,
     *,
@@ -1131,12 +1255,12 @@ async def build_session_context(
         all_parts.extend(message.parts)
         for resource in _message_resources(session, message):
             resources_by_path[(resource.origin, resource.path)] = resource
+    visible = [resource for resource in resources_by_path.values() if not http_private_path_is_blocked(resource.path)]
+    # Describing an upload reads the start of it to learn its type.
+    descriptors = await asyncio.to_thread(lambda: [session_resource_metadata(resource) for resource in visible])
     outputs = []
     context_files = []
-    for resource in resources_by_path.values():
-        if http_private_path_is_blocked(resource.path):
-            continue
-        descriptor = session_resource_metadata(resource)
+    for resource, descriptor in zip(visible, descriptors):
         (outputs if resource.origin == "agent_output" else context_files).append(descriptor)
 
     from flocks.session.features.todo import Todo
@@ -1167,10 +1291,12 @@ async def build_session_context(
                     "displayName": path.name or "Project",
                     "status": status,
                 })
-        for entry in context_folder_entries(session):
+        folder_entries = context_folder_entries(session)
+        outputs_root = context_outputs_root(session) if folder_entries else None
+        for entry in folder_entries:
             path = Path(entry["path"]).expanduser()
             try:
-                _assert_safe_context_root(path.resolve(strict=False))
+                _assert_safe_context_folder(path.resolve(strict=False), outputs_root)
             except ValueError:
                 continue
             status = "available" if path.is_dir() and os.access(path, os.R_OK | os.X_OK) else "missing"
@@ -1190,7 +1316,10 @@ async def build_session_context(
         reverse=True,
     )
     skills = _skill_descriptors(all_parts)
-    count = len(outputs) + len(context_files) + len(roots) + (1 if progress else 0)
+    references = await project_context_references(session) if include_roots else []
+    if any(root["id"] == "project" for root in roots):
+        references = [ref for ref in references if Path(ref["path"]) != Path(session.directory)]
+    count = len(references) + len(outputs) + len(context_files) + len(roots) + (1 if progress else 0)
     return {
         "sessionID": str(session.id),
         "messageIDs": [str(message.info.id) for message in messages],
@@ -1202,6 +1331,7 @@ async def build_session_context(
         "progress": progress,
         "progressKnown": progress_known,
         "roots": roots,
+        "projectReferences": references,
         "skills": skills,
         "counts": {
             "total": count,

@@ -83,8 +83,8 @@ export const authApi = {
     await client.post('/api/auth/change-password', payload);
   },
 
-  resetPassword: async (): Promise<ResetPasswordResult> => {
-    const response = await client.post('/api/auth/reset-password');
+  resetPassword: async (currentPassword: string): Promise<ResetPasswordResult> => {
+    const response = await client.post('/api/auth/reset-password', { current_password: currentPassword });
     return response.data;
   },
 

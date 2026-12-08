@@ -144,7 +144,29 @@ async def route_list_devices(group_id: Optional[str] = None, refresh: bool = Fal
 
 @router.get("/templates", response_model=List[DeviceTemplate])
 async def route_list_device_templates(refresh: bool = False):
-    return await asyncio.to_thread(list_device_templates, refresh=refresh)
+    from flocks.auth.context import get_current_auth_user
+    from flocks.hub import access as hub_access
+
+    async def read():
+        templates = await asyncio.to_thread(list_device_templates, refresh=refresh)
+        # A device plugin an extension hides from this user (part of another
+        # user's private scene) is not offered as a template.
+        hidden = {
+            plugin_id.casefold()
+            for kind, plugin_id in await hub_access.hidden_plugins(get_current_auth_user())
+            if kind == "device"
+        }
+        if not hidden:
+            return templates
+        return [template for template in templates if (template.plugin_id or "").casefold() not in hidden]
+
+    # The templates first, who may see them after, as of one state of ownership.
+    try:
+        return await hub_access.consistent(read)
+    except hub_access.VisibilityChanging as exc:
+        raise HTTPException(
+            status_code=503, detail={"code": "hub_visibility_changing", "message": "场景目录正在更新，请稍后再试。"},
+        ) from exc
 
 
 @router.post("/sync")

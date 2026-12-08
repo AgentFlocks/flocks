@@ -15,9 +15,11 @@ async def upsert_task_specs(specs: Sequence[TaskSpec]) -> int:
     from flocks.task.manager import TaskManager
     from flocks.task.models import (
         ExecutionMode,
+        RetryConfig,
         SchedulerMode,
         SchedulerStatus,
         TaskPriority,
+        TaskScheduler,
         TaskSource,
         TaskTrigger,
         validate_cron_expression,
@@ -70,9 +72,6 @@ async def upsert_task_specs(specs: Sequence[TaskSpec]) -> int:
             existing.tags = spec.tags
             if spec.task_type == "scheduled" and normalized_cron:
                 existing.mode = SchedulerMode.CRON
-                existing.status = (
-                    SchedulerStatus.ACTIVE if spec.enabled else SchedulerStatus.DISABLED
-                )
                 existing.trigger = TaskTrigger(
                     cron=normalized_cron,
                     timezone=spec.timezone,
@@ -82,17 +81,28 @@ async def upsert_task_specs(specs: Sequence[TaskSpec]) -> int:
                         spec.timezone,
                     ),
                 )
-            await TaskStore.update_scheduler(existing)
+            # Not its status.  ``spec.enabled`` is what a new task starts with;
+            # after that, whether it runs is the user's: enabled or disabled in
+            # the task center, or deleted (kept as ARCHIVED so it does not come
+            # back).  This sync runs at every start, so writing the status
+            # turned a task the user had enabled off again at the next restart
+            # or upgrade.  (A backend from before update_scheduler_definition
+            # writes the status back as it was just read.)
+            update = getattr(TaskStore, "update_scheduler_definition", TaskStore.update_scheduler)
+            await update(existing)
             continue
 
         if spec.task_type != "scheduled" or not spec.cron:
             log.warn("task.plugin.missing_cron", {"dedup_key": spec.dedup_key})
             continue
 
-        await TaskManager.create_scheduler(
+        # Into the store as it is to start (TaskManager.create_scheduler always starts a task active).
+        manager = TaskManager._instance
+        scheduler = TaskScheduler(
             title=spec.title,
             description=spec.description,
             mode=SchedulerMode.CRON,
+            status=SchedulerStatus.ACTIVE if spec.enabled else SchedulerStatus.DISABLED,
             priority=priority,
             source=TaskSource(
                 source_type="scheduled_trigger",
@@ -110,10 +120,13 @@ async def upsert_task_specs(specs: Sequence[TaskSpec]) -> int:
             execution_mode=exec_mode,
             agent_name=spec.agent_name,
             context=spec.context,
+            retry=manager._default_retry.model_copy(deep=True) if manager else RetryConfig(),
             tags=spec.tags,
             created_by="system",
             dedup_key=spec.dedup_key,
         )
+        if await TaskStore.create_scheduler(scheduler) is None:
+            continue  # somebody else's start just did
         created += 1
 
     log.info("task.plugin.done", {"created": created, "total": len(specs)})

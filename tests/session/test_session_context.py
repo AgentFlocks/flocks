@@ -291,6 +291,41 @@ async def test_unbound_context_does_not_infer_project_from_directory(project_ses
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["developer-studio", "workbench"])
+async def test_project_context_before_first_message(tmp_path, monkeypatch, scope):
+    from flocks.project.project import Project, ProjectReference
+
+    root = tmp_path / ".flocks"
+    monkeypatch.setenv("FLOCKS_ROOT", str(root))
+    monkeypatch.setenv("FLOCKS_PROJECT_ROOTS", str(tmp_path))
+    session = _session(tmp_path)
+    session.directory = str(root / "workspace" / "projects" / "sample")
+    references = [
+        ProjectReference(kind="folder", path=str(tmp_path / "specs")),
+        ProjectReference(kind="file", path=str(tmp_path / "brief.md")),
+    ]
+    project = await Project.create(owner_id=session.owner_user_id, name="sample",
+                                   scope=scope, worktree=session.directory, references=references)
+    session.project_id = project.id
+    from flocks.workspace.manager import WorkspaceManager
+    monkeypatch.setattr(WorkspaceManager.get_instance(), "get_workspace_dir", lambda: root / "workspace")
+    (tmp_path / "specs").mkdir()
+    with (
+        patch("flocks.session.files._messages_with_parts", new=AsyncMock(return_value=([], False, None))),
+        patch("flocks.session.features.todo.Todo.get_snapshot", new=AsyncMock(return_value=[])),
+    ):
+        snapshot = await build_session_context(session, include_roots=True)
+        assert snapshot["projectReferences"] == [
+            {"kind": "folder", "path": session.directory, "status": "available"},
+            {**references[0].model_dump(), "status": "unreadable"}, references[1].model_dump(),
+        ]
+        assert snapshot["counts"]["total"] == 3
+        assert not (await build_session_context(session, include_roots=False))["projectReferences"]
+        session.project_id = "default"
+        assert not (await build_session_context(session, include_roots=True))["projectReferences"]
+
+
+@pytest.mark.asyncio
 async def test_registered_project_root_does_not_require_matching_session_owner(project_session):
     session = project_session
     session.owner_user_id = "other-session-owner"
@@ -567,6 +602,107 @@ async def test_hidden_project_root_is_not_exposed_as_context(tmp_path, project_s
     assert context["roots"] == []
     with pytest.raises(ValueError, match="Hidden folders"):
         resolve_context_root(session, "project")
+
+
+@pytest.mark.asyncio
+async def test_owner_outputs_in_hidden_flocks_root_are_a_context_folder(tmp_path, monkeypatch):
+    """INC-0C20C88B: the default workspace is inside the hidden FLOCKS_ROOT.
+
+    The Session owner's own outputs are accepted there; the rest of
+    FLOCKS_ROOT, another account's outputs, and hidden folders below the
+    outputs stay refused, also once the Session belongs to someone else.
+    """
+    from flocks.session.files import validate_context_folder
+
+    flocks_root = tmp_path / ".flocks"
+    monkeypatch.setenv("FLOCKS_ROOT", str(flocks_root))
+    monkeypatch.setenv("FLOCKS_WORKSPACE_DIR", str(flocks_root / "workspace"))
+    monkeypatch.setenv("FLOCKS_PROJECT_ROOTS", str(tmp_path))
+    monkeypatch.setattr(WorkspaceManager, "_instance", None)
+    session = _session(tmp_path)
+    session.owner_username = "alice"
+    outputs = session_outputs_root(session)
+    report = outputs / "2026-11-30" / "report.md"
+    report.parent.mkdir(parents=True)
+    report.write_text("report", encoding="utf-8")
+    (outputs / ".hidden").mkdir()
+    other = WorkspaceManager.get_instance().get_default_outputs_dir(username="bob", include_today=False)
+
+    stored = validate_context_folder(str(report.parent), outputs_root=outputs)
+    assert stored == str(report.parent.resolve())
+    with pytest.raises(ValueError, match="Hidden folders"):
+        validate_context_folder(str(other))
+    with pytest.raises(ValueError, match="Hidden folders"):
+        validate_context_folder(str(other), outputs_root=outputs)
+    with pytest.raises(ValueError, match="Hidden folders"):
+        validate_context_folder(str(outputs / ".hidden"), outputs_root=outputs)
+    with pytest.raises(ValueError, match="Hidden folders"):
+        validate_context_folder(str(flocks_root), outputs_root=outputs)
+
+    session.metadata = {"contextFolders": [{"id": "prt_outputs", "path": stored}]}
+    root, display_name, kind = resolve_context_root(session, "prt_outputs")
+    assert (root, display_name, kind) == (report.parent.resolve(), "2026-11-30", "folder")
+    assert resolve_context_root_path(session, "prt_outputs", "report.md").read_text(encoding="utf-8") == "report"
+    with (
+        patch("flocks.session.files._messages_with_parts", new=AsyncMock(return_value=([], False, None))),
+        patch("flocks.session.features.todo.Todo.get_snapshot", new=AsyncMock(return_value=[])),
+    ):
+        context = await build_session_context(session, include_roots=True)
+        assert [(item["id"], item["status"]) for item in context["roots"]] == [("prt_outputs", "available")]
+
+        # An administrator moved the Session to another account: the previous
+        # owner's outputs are no longer this Session's.
+        session.owner_username = "bob"
+        context = await build_session_context(session, include_roots=True)
+    assert context["roots"] == []
+    with pytest.raises(ValueError, match="Hidden folders"):
+        resolve_context_root(session, "prt_outputs")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("project_roots", ["home", "parent-of-workspace"])
+async def test_external_workspace_only_offers_the_current_owners_outputs(tmp_path, monkeypatch, project_roots):
+    """A Workspace configured outside FLOCKS_ROOT holds every account's files.
+
+    Of it only the current Session owner's outputs are a Context folder: once
+    the Session belongs to another account the previous owner's outputs are
+    no longer listed or opened, and no account adds another's outputs, even
+    when the project roots contain the Workspace.
+    """
+    from flocks.session.files import validate_context_folder
+
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("FLOCKS_ROOT", str(tmp_path / "flocks-root"))
+    monkeypatch.setenv("FLOCKS_WORKSPACE_DIR", str(workspace))
+    monkeypatch.setenv("FLOCKS_PROJECT_ROOTS", str(home if project_roots == "home" else tmp_path))
+    monkeypatch.setattr(WorkspaceManager, "_instance", None)
+    session = _session(tmp_path)
+    session.owner_username = "alice"
+    alice_outputs = session_outputs_root(session)
+    (alice_outputs / "report.md").write_text("report", encoding="utf-8")
+
+    stored = validate_context_folder(str(alice_outputs), outputs_root=alice_outputs)
+    session.metadata = {"contextFolders": [{"id": "prt_outputs", "path": stored}]}
+    assert resolve_context_root_path(session, "prt_outputs", "report.md").read_text(encoding="utf-8") == "report"
+
+    # An administrator took the Session over.
+    session.owner_user_id = "usr_admin"
+    session.owner_username = "admin"
+    admin_outputs = session_outputs_root(session)
+    with (
+        patch("flocks.session.files._messages_with_parts", new=AsyncMock(return_value=([], False, None))),
+        patch("flocks.session.features.todo.Todo.get_snapshot", new=AsyncMock(return_value=[])),
+    ):
+        context = await build_session_context(session, include_roots=True)
+    assert context["roots"] == []
+    with pytest.raises(ValueError):
+        resolve_context_root(session, "prt_outputs")
+    for path in (alice_outputs, workspace, workspace / "users"):
+        with pytest.raises(ValueError):
+            validate_context_folder(str(path), outputs_root=admin_outputs)
+    assert validate_context_folder(str(admin_outputs), outputs_root=admin_outputs) == str(admin_outputs)
 
 
 def test_chat_upload_staging_binds_to_session(tmp_path, monkeypatch):

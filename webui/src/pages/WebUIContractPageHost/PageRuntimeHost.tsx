@@ -4,6 +4,7 @@ import {
   type ErrorInfo,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -13,9 +14,13 @@ import i18n from '@/i18n';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { getApiBase } from '@/api/client';
 import { webuiContractPagesAPI } from '@/api/webuiContractPages';
+import { useOptionalToast } from '@/components/common/Toast';
+import { PaneActiveContext } from '@/components/layout/PaneActiveContext';
+import { useOptionalAuth } from '@/contexts/authState';
 import { useSSE } from '@/hooks/useSSE';
 import { useDelayedVisible } from '@/hooks/useDelayedVisible';
 import { loadWebUIContractPageBundle } from './runtime';
+import { usePageServerCodeNotice } from './serverCodeNotice';
 
 interface WebUIContractPageErrorBoundaryProps {
   children: ReactNode;
@@ -175,6 +180,17 @@ export default function PageRuntimeHost({ pageId, initialBuildHash }: PageRuntim
       }).catch(() => undefined);
     }, [pageId, refreshPage, tr]),
     reconnect: { maxRetries: 5, initialDelay: 2000 },
+  });
+
+  // The page's server code takes effect without an approval: say so once per
+  // user and version, bottom right and letting clicks through to the page
+  // (only its close button takes them).
+  const toast = useOptionalToast();
+  const auth = useOptionalAuth();
+  const paneActive = useContext(PaneActiveContext);
+  const userKey = auth?.user?.id || auth?.user?.username || undefined;
+  usePageServerCodeNotice(pageId, userKey, paneActive, () => {
+    toast.addToast({ type: 'info', title: tr('host.serverCodeUpdated'), placement: 'bottom-right', passThrough: true });
   });
 
   if (!pageId) {

@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -125,7 +126,7 @@ async def _login(
         async with session.post(
             url,
             json={"name": username, "password": password},
-            ssl=verify_ssl,
+            ssl=aiohttp_ssl(verify_ssl),
         ) as resp:
             data = await resp.json(content_type=None)
     except aiohttp.ClientError as exc:
@@ -159,7 +160,7 @@ async def _get_token(
             async with session.get(
                 f"{base_url}{API_V1}/keepalive",
                 headers={"Cookie": f"token={cached}"},
-                ssl=verify_ssl,
+                ssl=aiohttp_ssl(verify_ssl),
             ) as resp:
                 ka_data = await resp.json(content_type=None)
             if ka_data.get("code") == 0:
@@ -231,7 +232,7 @@ async def _call(
                 params=params,
                 json=json,
                 headers=headers,
-                ssl=verify_ssl,
+                ssl=aiohttp_ssl(verify_ssl),
             ) as resp:
                 if resp.status >= 400:
                     text = await resp.text()

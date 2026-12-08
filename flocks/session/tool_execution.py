@@ -163,6 +163,11 @@ async def build_session_tool_execution_payload(
     raw_input = redact_sensitive(dict(tool_input or {}))
     normalized_input = redact_sensitive(dict(validated_input or {}))
     tool_schema_digest = schema_digest(dict(tool_schema))
+    # Imported here: flocks.tool.path_utils needs the tool registry, which
+    # builds this payload.
+    from flocks.tool.path_utils import tool_working_dir
+
+    working_dir, sandboxed = tool_working_dir(extra, tool_name, validated_input or tool_input)
     context = ToolExecutionContext(
         execution=ToolExecutionIdentity(
             id=str(execution_context.get("execution_id") or message_id),
@@ -202,6 +207,8 @@ async def build_session_tool_execution_payload(
             raw_input=raw_input,
             validated_input=normalized_input,
             schema_digest=tool_schema_digest,
+            working_dir=working_dir,
+            sandboxed=sandboxed,
         ),
         safety_mode=ToolExecutionSafetyMode(
             runtime_mode=runtime_mode,

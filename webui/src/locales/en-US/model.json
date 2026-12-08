@@ -122,7 +122,8 @@
     "success": "succeeded",
     "failed": "failed",
     "configAdminOnly": "Only administrators can change model settings",
-    "noModelsMember": "Ask an administrator to add models"
+    "noModelsMember": "Ask an administrator to add models",
+    "settingsUnavailable": "Couldn't load which models are enabled. Only models known to be enabled are listed; refresh the page to try again."
   },
   "status": {
     "connected": "Connected",
@@ -173,6 +174,7 @@
     "apiKeyOptional": "(optional, leave empty for no-auth gateways)",
     "apiKeyOptionalHint": "If Base URL points to an internal/self-hosted endpoint with no auth, leave this empty and the system will use a placeholder.",
     "apiKeyOptionalPlaceholder": "Leave empty for no-auth gateway",
+    "apiKeyReplaceFull": "Enter a complete new API key, not a masked value.",
     "apiKeyKeepExisting": "Leave blank to keep the existing API key",
     "claimFreeKey": "Claim free key",
     "hide": "Hide",
@@ -247,7 +249,15 @@
       "caCertPlaceholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\nor a path on the server, e.g. /etc/pki/ca-trust/source/anchors/corp-ca.pem",
       "caCertHint": "Paste one or more CA certificates in PEM format, or enter the absolute path of a certificate file on the server. The system's root certificates stay trusted.",
       "disabledWarning": "Certificate verification is off: the gateway's certificate is not checked, and older TLS (RSA key exchange, TLS 1.0/1.1, …) is accepted. Only do this for trusted gateways on your internal network."
-    }
+    },
+    "reasoningEffort": "Reasoning effort",
+    "reasoningEffortDefault": "Use the global default ({{level}})",
+    "reasoningEffortUnsupported": "{{level}} (not supported by this model; {{effective}} is used)",
+    "reasoningEffortHint": "Higher levels think more and take more time and tokens. Applies to requests made after saving.",
+    "reasoningEffortOff": "Reasoning is off, so the effort has no effect.",
+    "reasoningEffortOffStillApplies": "Reasoning is off, but this model still sends the level chosen here.",
+    "reasoningEffortPinned": "This model's extra_body fixes reasoning_effort at {{level}}, and every request sends that; it can't be changed here. Edit the model's extra_body in flocks.json to change it.",
+    "reasoningEffortPinnedEmpty": "This model's extra_body sets reasoning_effort to an empty value, and every request sends that; it can't be changed here. Edit the model's extra_body in flocks.json to change it."
   },
   "wizard": {
     "providerSaved": "Provider Saved",
@@ -430,38 +440,46 @@
     "inventorySaveFailedAfterCredentials": "Connection information was saved, but the model list was not saved: {{error}}. Check and retry.",
     "saving": "Saving…",
     "checkKey": "Check connection",
-    "checkKeyHint": "Check whether the connection settings work.",
-    "checkModelListHint": "Check whether the connection settings work by fetching the model list.",
+    "checkKeyHint": "Check the connection by fetching the model list. Gateways without authentication can leave API Key empty.",
+    "checkModelListHint": "Check the connection and verify the API key by fetching the server's model list.",
     "check": "Check",
     "checkingKey": "Checking…",
     "checkFailed": "The connection check failed. Check the API proxy URL and the network, then try again; if it still fails, contact your administrator.",
-    "keyUnverified": "This service cannot independently verify the key.",
+    "keyUnverified": "The connection has not been confirmed. You can save the configuration, then test a specific model.",
     "supports_tools": "Tools",
     "supports_vision": "Vision",
     "supports_streaming": "Streaming",
     "supports_reasoning": "Reasoning",
     "keyCodes": {
       "models_discovered": "Select the models you want to add.",
-      "catalog_fallback": "This service cannot independently verify the key.",
-      "discovery_unsupported": "This service cannot independently verify the key.",
+      "catalog_fallback": "This service does not support model-list checks. You can save the provider, add a model manually, then test its connection.",
+      "discovery_unsupported": "This service does not support model-list checks. You can save the provider, add a model manually, then test its connection.",
       "missing_base_url": "Enter the API proxy URL.",
       "missing_credentials": "Enter the required credentials first.",
       "invalid_base_url": "The API proxy URL is not valid. Enter the full address.",
       "authentication_failed": "Authentication failed. Check your API key.",
-      "permission_denied": "Insufficient permissions to verify the key.",
+      "permission_denied": "Access to the model list was denied. Check the API key or gateway permissions.",
       "rate_limited": "Too many requests. Try again later.",
       "upstream_error": "The model service returned an error. Check its status and retry.",
       "connection_timeout": "Connection timed out. Check the address and network, then retry.",
       "connection_error": "Could not connect. Check the service address and network.",
-      "invalid_response": "This service cannot independently verify the key.",
+      "invalid_response": "The service returned an incompatible model-list format. You can save the provider, add a model manually, then test its connection.",
       "response_too_large": "The service response is too large. Reduce the returned list or add models manually.",
       "redirect_not_allowed": "The service returned a redirect. To protect credentials, it was not followed. Enter the final service URL and retry.",
-      "key_valid": "The key is valid.",
-      "model_list_verified": "Model list fetched successfully. Key verification passed.",
-      "key_check_unsupported": "This service cannot independently verify the key.",
+      "key_valid": "Connected to the service and verified the API key. Test model inference after saving.",
+      "model_list_verified": "Model list fetched and API key verified. Test model inference after saving.",
+      "key_check_unsupported": "Connected to the service and fetched the model list. You can save the configuration. This check does not verify the API key or model inference; test a specific model after saving.",
       "tls_certificate_failed": "SSL certificate verification failed: the gateway uses a self-signed certificate or one issued by an internal CA. Add the CA certificate under SSL certificate, or turn off Verify SSL certificate.",
       "tls_handshake_failed": "TLS handshake failed: the gateway uses an old TLS version or cipher suite, or the address has the wrong http/https scheme. Once the address is right, turning off Verify SSL certificate also accepts older TLS.",
       "invalid_ca_cert": "The CA certificate could not be loaded. Check its content or path."
     }
+  },
+  "reasoningLevels": {
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra high",
+    "max": "Max"
   }
 }

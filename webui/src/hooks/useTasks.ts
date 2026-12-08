@@ -12,6 +12,7 @@ import {
   PaginatedResponse,
 } from '@/api/task';
 import { createSharedResource, useSharedResource, type SharedResource } from './useSharedResource';
+import { usePageVisible, useVisibleInterval } from './usePageVisible';
 
 const ACTIVE_EXECUTION_STATUSES = new Set(['pending', 'queued', 'running']);
 const ACTIVE_SCHEDULER_STATUSES = new Set(['active']);
@@ -214,13 +215,9 @@ function usePollSharedResource<T>(
   resource: SharedResource<T>,
   pollInterval?: number,
 ) {
-  useEffect(() => {
-    if (!pollInterval) return;
-    const id = window.setInterval(() => {
-      void resource.fetch({ silent: true });
-    }, pollInterval);
-    return () => window.clearInterval(id);
-  }, [pollInterval, resource]);
+  useVisibleInterval(() => {
+    void resource.fetch({ silent: true });
+  }, pollInterval);
 }
 
 function useAdaptiveTaskPolling<T extends { status: string }>(
@@ -230,6 +227,10 @@ function useAdaptiveTaskPolling<T extends { status: string }>(
   pollInterval?: number,
 ) {
   const itemsRef = useRef(items);
+  // Off screen (another pane, a background tab) nothing is polled; coming
+  // back refreshes at once.
+  const visible = usePageVisible();
+  const missedRef = useRef(false);
 
   useEffect(() => {
     itemsRef.current = items;
@@ -237,6 +238,10 @@ function useAdaptiveTaskPolling<T extends { status: string }>(
 
   useEffect(() => {
     if (!pollInterval) return;
+    if (!visible) {
+      missedRef.current = true;
+      return;
+    }
 
     const scheduleDelay = () => {
       const hasActive = itemsRef.current.some((task) => activeStatuses.has(task.status));
@@ -251,12 +256,14 @@ function useAdaptiveTaskPolling<T extends { status: string }>(
       timerId = window.setTimeout(tick, scheduleDelay());
     };
 
-    timerId = window.setTimeout(tick, scheduleDelay());
+    const resumed = missedRef.current;
+    missedRef.current = false;
+    timerId = window.setTimeout(tick, resumed ? 0 : scheduleDelay());
     return () => {
       cancelled = true;
       window.clearTimeout(timerId);
     };
-  }, [activeStatuses, pollInterval, resource]);
+  }, [activeStatuses, pollInterval, resource, visible]);
 }
 
 export function __resetTaskResourcesForTesting(): void {

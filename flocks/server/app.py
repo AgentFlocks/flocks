@@ -511,6 +511,14 @@ async def _serving_lifespan(app: FastAPI):
     except Exception as e:
         log.warning("webui_pages.watcher.init_failed", {"error": str(e)})
 
+    # Scenes an earlier version left at 待配置 though they ask for no configuration are checked once.
+    try:
+        from flocks.hub.scenes.service import check_waiting_scenes
+
+        _schedule_startup_phase(app, log, "hub.scenes.check_waiting", check_waiting_scenes)
+    except Exception as e:
+        log.warning("hub.scenes.check_waiting.init_failed", {"error": str(e)})
+
     # Start Channel Gateway (connect enabled IM channels)
     try:
         from flocks.channel.gateway.manager import default_manager
@@ -1422,6 +1430,7 @@ from flocks.server.routes.workflow import router as workflow_router, webhook_rou
 # WebUI: Skill & Command routes
 from flocks.server.routes.skill import router as skill_router
 from flocks.server.routes.hub import router as hub_router
+from flocks.server.routes.hub_scenes import router as hub_scenes_router
 # REA reverse-analysis component install and session work
 from flocks.server.routes.rea import router as rea_router
 # WebUI: Hook management routes
@@ -1451,6 +1460,7 @@ from flocks.server.routes.auth import router as auth_router
 from flocks.server.routes.admin_users import router as admin_users_router
 from flocks.server.routes.notifications import router as notifications_router
 from flocks.server.routes.device import router as device_router
+from flocks.server.routes.plugin_groups import router as plugin_groups_router
 from flocks.server.routes.license import router as license_router
 from flocks.server.routes.enterprise_upgrade import router as enterprise_upgrade_router
 from flocks.server.routes.webui import router as webui_pages_router
@@ -1483,6 +1493,7 @@ app.include_router(workflow_webhook_router, tags=["WorkflowWebhook"])
 app.include_router(skill_router, prefix="/api", tags=["Skill"])
 # WebUI: Hub routes
 app.include_router(hub_router, prefix="/api", tags=["Hub"])
+app.include_router(hub_scenes_router, prefix="/api", tags=["Hub"])
 app.include_router(rea_router, prefix="/api", tags=["REA"])
 # WebUI: Hook management routes
 app.include_router(hooks_router, prefix="/api/hooks", tags=["Hooks"])
@@ -1521,6 +1532,7 @@ app.include_router(admin_users_router, prefix="/api/admin", tags=["Admin"])
 app.include_router(notifications_router, prefix="/api/notifications", tags=["Notifications"])
 # Device integration (named instances, SQL-backed)
 app.include_router(device_router, prefix="/api/devices", tags=["Device"])
+app.include_router(plugin_groups_router, prefix="/api/plugin-groups", tags=["PluginGroups"])
 app.include_router(webui_pages_router, prefix="/api", tags=["WebUI"])
 app.include_router(contracts_router, prefix="/api", tags=["AccessContracts"])
 

@@ -68,7 +68,9 @@
     "nameHint": "名称需为 1–32 个字符，不计首尾空格，不能包含控制字符。",
     "firstPlugin": "选择第一个可编辑的{{noun}}",
     "choosePlugin": "请选择{{noun}}",
-    "destination": "目标分组"
+    "destination": "目标分组",
+    "firstPluginOptional": "放入第一个{{noun}}（可不选）",
+    "noPlugin": "先不放，建一个空分组"
   },
   "validation": {
     "duplicate": "已有同名分组，请使用其他名称。",
@@ -87,13 +89,16 @@
   },
   "errors": {
     "missing": "所选{{noun}}或分组不可用，请刷新后重试。",
+    "hiddenByFilter": "这个分组里的{{noun}}都被当前筛选条件隐藏了，分组并不是空的。清除筛选后再改名或删除。",
     "readOnlyMembers": "以下{{noun}}的分组不能修改：{{items}}",
     "write": "无法保存此{{noun}}的分组。",
     "partial": "已保存 {{succeeded}} 个，失败 {{failed}} 个。",
     "failedItem": "{{item}}：{{reason}}",
     "changedAfterCheck": "检查后发生变化，请刷新后重试。",
     "details": "技术详情",
-    "refresh": "列表刷新失败，请刷新后重试。"
+    "refresh": "列表刷新失败，请刷新后重试。",
+    "list": "分组列表没有保存成功，请稍后重试。",
+    "listLoad": "分组列表读取失败，请刷新页面后重试。"
   },
   "drag": {
     "sourceLabel": "{{name}}。按 Alt+M 移入分组。",
