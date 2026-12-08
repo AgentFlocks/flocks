@@ -36,7 +36,11 @@ export default function ProviderKeyCheck({
       const { data } = await providerAPI.checkKey(providerId, credentials);
       if (current !== version.current) return;
       setResult({
-        status: data.status,
+        // A live model-list request succeeded, even if the endpoint cannot
+        // independently validate a key. This does not verify model inference.
+        status: data.status === 'unverified' && data.code === 'key_check_unsupported'
+          ? 'reachable'
+          : data.status,
         message: t(`compact.keyCodes.${data.code}`, { defaultValue: t('compact.keyUnverified') }),
       });
     } catch (error) {
@@ -70,7 +74,7 @@ export default function ProviderKeyCheck({
       {result && (
         <p
           role={result.status === 'invalid' ? 'alert' : 'status'}
-          className={`rounded-md px-3 py-2 text-xs ${result.status === 'valid' ? 'bg-green-50 text-green-700' : result.status === 'invalid' ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-800'}`}
+          className={`rounded-md px-3 py-2 text-xs ${result.status === 'valid' || result.status === 'reachable' ? 'bg-green-50 text-green-700' : result.status === 'invalid' ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-800'}`}
         >
           {result.message}
         </p>

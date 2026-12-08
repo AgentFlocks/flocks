@@ -1,4 +1,6 @@
-import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { listProjectFolder, projectFileUrl, readProjectFile } from '@/api/projectContextFolder';
+import { chooseLocalPath } from '@/api/projectPathPicker';
+import { Fragment, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, ChevronDown, Download, FileText, Folder, FolderPlus,
   Maximize2, RefreshCw, Search, SlidersHorizontal, Sparkles, X,
@@ -24,6 +26,8 @@ import { TodoList } from '@/components/common/TodoList';
 import { extractErrorMessage } from '@/utils/error';
 import SessionDatasetSection from './SessionDatasetSection';
 
+type FolderRow = SessionContextRoot & { referencePath?: string };
+
 interface PreviewState {
   node: WorkspaceNode;
   fileAccess: PreviewFileAccess;
@@ -48,8 +52,6 @@ export interface SessionContextPanelProps {
   onFocusMessage: (messageId: string) => void;
 }
 
-type FileFilter = 'all' | 'outputs' | 'context';
-type FileSort = 'updated' | 'name' | 'size';
 
 function fileTimestamp(file: SessionContextFile): number {
   return file.modifiedAt || file.createdAt || 0;
@@ -63,6 +65,8 @@ function toWorkspaceNode(file: SessionContextFile): WorkspaceNode {
     size: file.size ?? undefined,
     modified_at: file.modifiedAt ? file.modifiedAt / 1000 : undefined,
     is_text_file: file.isTextFile,
+    // Uploads are typed by their content; agent outputs by their names, as before.
+    mime_type: file.origin === 'user_upload' ? file.mimeType : undefined,
   };
 }
 
@@ -71,7 +75,7 @@ function Section({
   count,
   icon,
   children,
-  defaultOpen = true,
+  defaultOpen = Boolean(count),
   actions,
 }: {
   title: string;
@@ -79,15 +83,17 @@ function Section({
   icon: React.ReactNode;
   children: React.ReactNode;
   defaultOpen?: boolean;
-  actions?: React.ReactNode;
+  actions?: (open: boolean, expand: () => void) => React.ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [manualOpen, setManualOpen] = useState<boolean>();
+  const open = manualOpen ?? defaultOpen;
   return (
     <section className="border-b border-ui-border last:border-b-0">
       <div className="flex items-center gap-2 px-3 py-2.5">
         <button
           type="button"
-          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+          onClick={() => setManualOpen(!open)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           <span className="text-ui-secondary">{icon}</span>
@@ -99,7 +105,7 @@ function Section({
           )}
           <ChevronDown className={`ml-auto h-3.5 w-3.5 text-ui-muted transition-transform ${open ? 'rotate-180' : ''}`} />
         </button>
-        {actions}
+        {actions?.(open, () => setManualOpen(true))}
       </div>
       {open && <div className="px-3 pb-3">{children}</div>}
     </section>
@@ -126,12 +132,10 @@ export default function SessionContextPanel({
 }: SessionContextPanelProps) {
   const { t } = useTranslation('session');
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<FileFilter>('all');
-  const [sort, setSort] = useState<FileSort>('updated');
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
-  const [root, setRoot] = useState<SessionContextRoot | null>(null);
+  const [root, setRoot] = useState<FolderRow | null>(null);
   const [rootPath, setRootPath] = useState('');
   const [rootItems, setRootItems] = useState<SessionContextRootNode[]>([]);
   const [rootLoading, setRootLoading] = useState(false);
@@ -139,6 +143,7 @@ export default function SessionContextPanel({
   const [rootNextOffset, setRootNextOffset] = useState<number | null>(null);
   const [showFolderInput, setShowFolderInput] = useState(false);
   const [folderPath, setFolderPath] = useState('');
+  const [choosingFolder, setChoosingFolder] = useState(false);
   const [folderBusy, setFolderBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const scope = useMemo(() => ({ sessionId, active: true }), [sessionId]);
@@ -178,6 +183,7 @@ export default function SessionContextPanel({
     setRootItems([]);
     setRootHasMore(false);
     setRootNextOffset(null);
+    setChoosingFolder(false);
     setFolderBusy(false);
     setFolderPath('');
     setShowFolderInput(false);
@@ -209,18 +215,27 @@ export default function SessionContextPanel({
     const all = [...(snapshot?.outputs || []), ...(snapshot?.contextFiles || [])];
     const normalizedQuery = query.trim().toLowerCase();
     const filtered = all.filter((file) => {
-      if (filter !== 'all' && file.section !== filter) return false;
       return !normalizedQuery
         || file.displayName.toLowerCase().includes(normalizedQuery)
         || file.logicalPath.toLowerCase().includes(normalizedQuery)
         || file.mimeType.toLowerCase().includes(normalizedQuery);
     });
-    return filtered.sort((left, right) => {
-      if (sort === 'name') return left.displayName.localeCompare(right.displayName);
-      if (sort === 'size') return (right.size || 0) - (left.size || 0);
-      return fileTimestamp(right) - fileTimestamp(left);
-    });
-  }, [filter, query, snapshot, sort]);
+    return filtered.sort((left, right) => fileTimestamp(right) - fileTimestamp(left));
+  }, [query, snapshot]);
+  const projectReferences = snapshot?.projectReferences ?? [];
+  const visibleReferences = projectReferences.filter(({ path }) =>
+    path.toLowerCase().includes(query.trim().toLowerCase())
+  );
+  const folders: FolderRow[] = [
+    ...(snapshot?.roots ?? []),
+    ...visibleReferences.filter(ref => ref.kind === 'folder').map(({ path, status }) => ({
+      id: 'reference:' + path,
+      kind: 'project' as const,
+      referencePath: path,
+      displayName: path.split(/[\\/]/).filter(Boolean).pop() || path,
+      status: status ?? 'unreadable',
+    })),
+  ];
   const outputFiles = useMemo(
     () => files.filter((file) => file.section === 'outputs'),
     [files],
@@ -282,7 +297,7 @@ export default function SessionContextPanel({
     void openResource(file ?? requestedResourceID);
   }, [onRequestedResourceConsumed, openResource, requestedResourceID, sessionId, snapshot]);
 
-  const openRootFile = useCallback(async (selectedRoot: SessionContextRoot, item: SessionContextRootNode) => {
+  const openRootFile = useCallback(async (selectedRoot: FolderRow, item: SessionContextRootNode) => {
     const request = beginNavigation();
     if (!request) return;
     const node: WorkspaceNode = {
@@ -293,7 +308,11 @@ export default function SessionContextPanel({
       modified_at: item.modifiedAt ? item.modifiedAt / 1000 : undefined,
       is_text_file: item.isTextFile,
     };
-    const fileAccess: PreviewFileAccess = {
+    const referencePath = selectedRoot.referencePath;
+    const fileAccess: PreviewFileAccess = referencePath ? {
+      previewUrl: path => projectFileUrl(referencePath, path),
+      downloadUrl: path => projectFileUrl(referencePath, path),
+    } : {
       previewUrl: (path) => sessionApi.contextRootPreviewUrl(sessionId, selectedRoot.id, path),
       downloadUrl: (path) => sessionApi.contextRootDownloadUrl(sessionId, selectedRoot.id, path),
     };
@@ -301,7 +320,8 @@ export default function SessionContextPanel({
     setPreviewLoading(true);
     try {
       const content = item.isTextFile
-        ? await sessionApi.readContextRootFile(sessionId, selectedRoot.id, item.path, request.signal)
+        ? await (referencePath ? readProjectFile(referencePath, item.path, request.signal)
+          : sessionApi.readContextRootFile(sessionId, selectedRoot.id, item.path, request.signal))
         : null;
       if (!request.isCurrent()) return;
       setPreview({
@@ -323,7 +343,7 @@ export default function SessionContextPanel({
     }
   }, [beginNavigation, sessionId]);
 
-  const loadRoot = useCallback(async (selectedRoot: SessionContextRoot, path = '', offset = 0) => {
+  const loadRoot = useCallback(async (selectedRoot: FolderRow, path = '', offset = 0) => {
     if (offset > 0 && navigationRef.current) return;
     const request = beginNavigation();
     if (!request) return;
@@ -337,7 +357,9 @@ export default function SessionContextPanel({
       setRootNextOffset(null);
     }
     try {
-      const response = await sessionApi.listContextRoot(sessionId, selectedRoot.id, { path, offset }, request.signal);
+      const response = selectedRoot.referencePath
+        ? await listProjectFolder(selectedRoot.referencePath, path, request.signal)
+        : await sessionApi.listContextRoot(sessionId, selectedRoot.id, { path, offset }, request.signal);
       if (!request.isCurrent()) return;
       setRootItems((current) => offset === 0 ? response.items : [
         ...current, ...response.items.filter((item) => !current.some((loaded) => loaded.path === item.path)),
@@ -353,6 +375,21 @@ export default function SessionContextPanel({
       }
     }
   }, [beginNavigation, sessionId]);
+
+  async function browseFolder() {
+    setChoosingFolder(true);
+    setActionError(null);
+    try {
+      const path = await chooseLocalPath('folder');
+      if (path && scopeRef.current === scope && scope.active) setFolderPath(path);
+    } catch (error) {
+      if (scopeRef.current === scope && scope.active) {
+        setActionError(extractErrorMessage(error, t('context.folderBrowseFailed')));
+      }
+    } finally {
+      if (scopeRef.current === scope && scope.active) setChoosingFolder(false);
+    }
+  }
 
   const addFolder = useCallback(async () => {
     const path = folderPath.trim();
@@ -505,40 +542,23 @@ export default function SessionContextPanel({
           <button type="button" onClick={cancelNavigation} aria-label={t('context.back')} className="rounded p-1.5 text-ui-secondary"><ArrowLeft className="h-4 w-4" /></button>
         ) : <Sparkles className="h-4 w-4 text-ui-secondary" />}
         <span className="min-w-0 flex-1 truncate text-sm font-medium text-ui-text">{t('context.title')}</span>
+        <div className="relative w-28 min-w-0 max-w-[34%]">
+          <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ui-muted" />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            aria-label={t('context.searchPlaceholder')}
+            placeholder={t('context.searchPlaceholder')}
+            className="h-7 w-full rounded-lg border border-ui-control bg-ui-surface pl-8 pr-2 text-[13px] leading-5 text-ui-text outline-none placeholder:text-ui-muted focus:ring-2 focus:ring-ui-focus"
+          />
+        </div>
         <button type="button" onClick={() => void onRefresh()} className="rounded p-1.5 text-ui-secondary hover:bg-ui-hover" title={t('context.refresh')}>
           <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
         </button>
         <button type="button" onClick={closePanel} aria-label={t('context.close')} className="rounded p-1.5 text-ui-secondary hover:bg-ui-hover"><X className="h-4 w-4" /></button>
       </div>
 
-      {/* In a narrow panel the filters move under the search box instead of squeezing it. */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-ui-border px-3 py-2">
-        <div className="relative min-w-[10rem] flex-[1_1_10rem]">
-          <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ui-muted" />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder={t('context.searchPlaceholder')}
-            className="h-8 w-full rounded-lg border border-ui-control bg-ui-surface pl-8 pr-2 text-[13px] leading-5 text-ui-text outline-none placeholder:text-ui-muted focus:ring-2 focus:ring-ui-focus"
-          />
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <SlidersHorizontal className="h-3.5 w-3.5 text-ui-muted" />
-          <select value={filter} onChange={(event) => setFilter(event.target.value as FileFilter)} className="h-8 rounded-lg border border-ui-control bg-ui-surface px-2 text-[13px] leading-5 text-ui-secondary focus:outline-none focus:ring-2 focus:ring-ui-focus">
-            <option value="all">{t('context.filter.all')}</option>
-            <option value="outputs">{t('context.outputs')}</option>
-            <option value="context">{t('context.contextFiles')}</option>
-          </select>
-          <select value={sort} onChange={(event) => setSort(event.target.value as FileSort)} className="h-8 rounded-lg border border-ui-control bg-ui-surface px-2 text-[13px] leading-5 text-ui-secondary focus:outline-none focus:ring-2 focus:ring-ui-focus">
-            <option value="updated">{t('context.sort.updated')}</option>
-            <option value="name">{t('context.sort.name')}</option>
-            <option value="size">{t('context.sort.size')}</option>
-          </select>
-        </div>
-      </div>
-
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div ref={cacheUsageContainerRef} data-session-id={sessionId} />
         {(actionError || error) && <div className="m-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-600">{actionError || error}</div>}
         {snapshot?.hasMore && snapshot?.nextBefore && onLoadMore && (
           <button type="button" disabled={loading} onClick={() => void onLoadMore()} className="mx-3 mt-3 rounded-lg border border-ui-control bg-ui-surface px-3 py-2 text-[13px] leading-5 text-ui-secondary disabled:opacity-50">
@@ -546,53 +566,62 @@ export default function SessionContextPanel({
           </button>
         )}
         {loading && !snapshot ? <div className="py-10"><LoadingSpinner /></div> : (
-          <>
+          <Fragment key={sessionId}>
             <Section title={t('context.progress')} count={snapshot?.progress.length || 0} icon={<SlidersHorizontal className="h-4 w-4" />} defaultOpen={Boolean(snapshot?.progress.length)}>
               {snapshot?.progress.length ? <TodoList items={snapshot.progress} /> : <EmptySection>{t('context.noProgress')}</EmptySection>}
             </Section>
 
-            <Section title={t('context.outputs')} count={snapshot?.outputs.length || 0} icon={<Sparkles className="h-4 w-4" />}>
-              {outputFiles.length === 0 ? <EmptySection>{t('context.noOutputs')}</EmptySection> : (
-                <FileRows files={outputFiles} onOpen={openResource} onFocusMessage={onFocusMessage} sessionId={sessionId} />
-              )}
-            </Section>
-
             <Section
               title={t('context.contextFiles')}
-              count={(snapshot?.contextFiles.length || 0) + (snapshot?.roots.length || 0)}
+              count={projectReferences.length + (snapshot?.contextFiles.length || 0) + (snapshot?.roots.length || 0)}
               icon={<Folder className="h-4 w-4" />}
-              actions={snapshot?.canManageFolders ? (
-                <button type="button" onClick={() => setShowFolderInput((value) => !value)} className="rounded p-1 text-ui-muted hover:bg-ui-hover hover:text-ui-text" title={t('context.addFolder')}>
+              actions={(open, expand) => snapshot?.canManageFolders ? (
+                <button type="button" onClick={() => { expand(); setShowFolderInput(!open || !showFolderInput); }} className="rounded p-1 text-ui-muted hover:bg-ui-hover hover:text-ui-text" title={t('context.addFolder')}>
                   <FolderPlus className="h-3.5 w-3.5" />
                 </button>
               ) : undefined}
             >
               {snapshot?.canManageFolders && showFolderInput && (
                 <div className="mb-2 flex gap-1.5">
-                  <input value={folderPath} onChange={(event) => setFolderPath(event.target.value)} placeholder={t('context.folderPathPlaceholder')} className="h-8 min-w-0 flex-1 rounded-lg border border-ui-control bg-ui-surface px-2 text-[13px] leading-5 text-ui-text outline-none placeholder:text-ui-muted focus:ring-2 focus:ring-ui-focus" />
-                  <button type="button" disabled={folderBusy || !folderPath.trim()} onClick={() => void addFolder()} className="rounded-lg bg-ui-action px-2.5 text-[13px] font-medium text-ui-on-action disabled:opacity-50">
+                  <input disabled={choosingFolder || folderBusy} value={folderPath} onChange={(event) => setFolderPath(event.target.value)} placeholder={t('context.folderPathPlaceholder')} className="h-8 min-w-0 flex-1 rounded-lg border border-ui-control bg-ui-surface px-2 text-[13px] leading-5 text-ui-text outline-none placeholder:text-ui-muted focus:ring-2 focus:ring-ui-focus" />
+                  <button type="button" disabled={choosingFolder || folderBusy} onClick={() => void browseFolder()} className="shrink-0 rounded-lg border border-ui-control px-2.5 text-[13px] font-medium text-ui-text hover:bg-ui-hover disabled:opacity-50">
+                    {t('nav:history.chooseFolder')}
+                  </button>
+                  <button type="button" disabled={choosingFolder || folderBusy || !folderPath.trim()} onClick={() => void addFolder()} className="rounded-lg bg-ui-action px-2.5 text-[13px] font-medium text-ui-on-action disabled:opacity-50">
                     {folderBusy ? '…' : t('context.add')}
                   </button>
                 </div>
               )}
               <div className="space-y-1">
-                {(snapshot?.roots || []).map((item) => (
+                {folders.map((item) => (
                   <div key={item.id} className="group flex items-center gap-1 rounded-lg hover:bg-ui-hover">
-                    <button type="button" disabled={item.status !== 'available'} onClick={() => void loadRoot(item)} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left disabled:opacity-50">
+                    <button type="button" title={item.referencePath} disabled={item.status !== 'available'} onClick={() => void loadRoot(item)} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left disabled:opacity-50">
                       <Folder className="h-4 w-4 text-amber-500" />
                       <span className="min-w-0 flex-1 truncate text-sm leading-5 text-ui-text">{item.displayName}</span>
-                      <span className="text-xs leading-4 text-ui-muted">{item.kind === 'project' ? t('context.project') : t('context.folder')}</span>
+                      <span className="text-xs leading-4 text-ui-muted">{t(item.status === 'available' ? 'context.folder' : 'context.folderUnavailable')}</span>
                     </button>
-                    {item.kind === 'folder' && (
+                    {item.kind === 'folder' ? (
                       <button type="button" onClick={() => void removeFolder(item)} className="mr-1 rounded p-1 text-ui-muted opacity-0 hover:bg-ui-hover hover:text-red-500 group-hover:opacity-100 max-md:opacity-100"><X className="h-3 w-3" /></button>
-                    )}
+                    ) : <span aria-hidden="true" className="mr-1 w-5 shrink-0" />}
+                  </div>
+                ))}
+                {visibleReferences.filter(ref => ref.kind === 'file').map(({ path }) => (
+                  <div key={path} title={path} className="flex items-center gap-2 rounded-lg px-2 py-1.5">
+                    <FileText className="h-4 w-4 shrink-0 text-ui-muted" />
+                    <span className="min-w-0 flex-1 break-all text-sm leading-5 text-ui-text">{path}</span>
                   </div>
                 ))}
                 {contextFiles.length > 0 && (
                   <FileRows files={contextFiles} onOpen={openResource} onFocusMessage={onFocusMessage} sessionId={sessionId} />
                 )}
-                {(snapshot?.roots.length || 0) === 0 && contextFiles.length === 0 && <EmptySection>{t('context.noContext')}</EmptySection>}
+                {(snapshot?.roots.length || 0) === 0 && visibleReferences.length === 0 && contextFiles.length === 0 && <EmptySection>{t('context.noContext')}</EmptySection>}
               </div>
+            </Section>
+
+            <Section title={t('context.outputs')} count={snapshot?.outputs.length || 0} icon={<Sparkles className="h-4 w-4" />}>
+              {outputFiles.length === 0 ? <EmptySection>{t('context.noOutputs')}</EmptySection> : (
+                <FileRows files={outputFiles} onOpen={openResource} onFocusMessage={onFocusMessage} sessionId={sessionId} />
+              )}
             </Section>
 
             {(snapshot?.skills.length || 0) > 0 && (
@@ -605,8 +634,9 @@ export default function SessionContextPanel({
             <section aria-label={t('context.settings')}>
               <SessionDatasetSection sessionId={sessionId} />
             </section>
-          </>
+          </Fragment>
         )}
+        <div ref={cacheUsageContainerRef} data-session-id={sessionId} />
       </div>
       {previewPending}
     </div>

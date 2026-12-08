@@ -12,7 +12,6 @@ from pydantic import BaseModel, Field
 import hashlib
 import json
 import os
-import re
 import sys
 from pathlib import Path
 from datetime import datetime
@@ -25,6 +24,7 @@ from flocks.memory.injection import (
     render_memory_snapshot,
 )
 from flocks.utils.log import Log
+from flocks.utils.token_estimate import estimate_tokens
 
 
 log = Log.create(service="session.prompt")
@@ -40,9 +40,6 @@ OUTPUT_TOKEN_MAX = int(os.getenv("FLOCKS_OUTPUT_TOKEN_MAX", "32000"))
 # spend about one token per such character, versus roughly four characters per
 # token for ASCII text, so counting them as chars/4 under-reported Chinese
 # sessions ~4x.
-_CJK_CHAR_RE = re.compile(
-    r"[\u3000-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]"
-)
 
 SystemPromptCache = Dict[str, Any]
 AsyncPromptFactory = Callable[[], Awaitable[Optional[str]]]
@@ -166,6 +163,7 @@ class TurnPromptContext:
     sandbox_context: Optional[str] = None
     channel_context: Optional[str] = None
     additional_context: Optional[str] = None
+    project_references: Optional[str] = None
     text_tool_catalog: Optional[str] = None
     tool_results_reminder: Optional[str] = None
     repeated_tool_calls_reminder: Optional[str] = None
@@ -174,6 +172,8 @@ class TurnPromptContext:
     tool_revision: Optional[int] = None
     device_revision: Optional[int] = None
     minimal_prompt: Optional[bool] = None
+    # Where the session's intermediate files go (WorkspaceManager.session_process_dir).
+    process_dir: Optional[str] = None
 
 
 class SystemPrompt:
@@ -315,6 +315,7 @@ class SystemPrompt:
         session_id: Optional[str] = None,
         model_id: Optional[str] = None,
         provider_id: Optional[str] = None,
+        process_dir: Optional[str] = None,
     ) -> List[str]:
         """Build dynamic runtime metadata that should stay near the prompt tail."""
         del directory, vcs  # Reserved for future runtime metadata.
@@ -325,11 +326,19 @@ class SystemPrompt:
             "## Runtime Metadata",
             f"Today's date: {now.strftime('%A %b %d, %Y')}",
             (
-                "Agent outputs: use a filename-only path unless the user specifies a path; "
-                "the write tool routes it to this Session's dated Workspace outputs directory."
+                "Agent outputs (the deliverables the user asked for): use a filename-only path "
+                "unless the user specifies a path; the write tool routes it to this Session's "
+                "dated Workspace outputs directory."
             ),
-            f"Platform hint: {platform.system().lower()}",
         ]
+        if process_dir:
+            lines.append(
+                "Process files (working notes, drafts, intermediate data, raw query results, "
+                f"helper scripts): write them under {process_dir}/ with that absolute path, "
+                "never as filename-only outputs, so the outputs directory holds only "
+                "deliverables. When the task is done, name the deliverable files in your reply."
+            )
+        lines.append(f"Platform hint: {platform.system().lower()}")
         if session_id:
             lines.append(f"Session ID: {session_id}")
         if model_id:
@@ -479,13 +488,7 @@ class SessionPrompt:
         as provider-side counts.  The fixed 85 % × context_window overflow
         threshold tolerates the remaining slack without a safety margin.
         """
-        if not text:
-            return 0
-        if text.isascii():
-            return len(text) // 4
-        # ``sub`` counts in C; iterating matches cost ~2x on long CJK text.
-        cjk_chars = len(text) - len(_CJK_CHAR_RE.sub("", text))
-        return cjk_chars + (len(text) - cjk_chars) // 4
+        return estimate_tokens(text)
     
     @classmethod
     def count_message_tokens(cls, messages: List[Any]) -> int:
@@ -564,10 +567,52 @@ class SessionPrompt:
         """
         del policy, apply_safety_margin  # legacy parameters, kept for ABI
 
+        prefetched = await cls._prefetch_uncached_parts(session_id, messages)
         total = 0
         for msg in messages:
-            total += await cls._tokens_for_message(session_id, msg)
+            total += await cls._tokens_for_message(session_id, msg, prefetched)
         return total
+
+    @staticmethod
+    def _message_id_and_finish(msg: Any) -> tuple[Any, Any]:
+        if isinstance(msg, dict):
+            return msg.get('id'), msg.get('finish')
+        return getattr(msg, 'id', None), getattr(msg, 'finish', None)
+
+    @classmethod
+    async def _prefetch_uncached_parts(
+        cls,
+        session_id: str,
+        messages: list,
+    ) -> Optional[Dict[str, list]]:
+        """Parts of every message the token cache cannot answer, read at once.
+
+        ``Message.parts`` validates the session cache on every call; on the
+        PostgreSQL runtime that is a database round trip, so asking per
+        message cost one round trip per history entry on every agent step.
+        Returns ``None`` when the batch read fails, so each message falls back
+        to its own read (and its own error handling).
+        """
+        from flocks.session.message import Message
+
+        message_ids: list[str] = []
+        for msg in messages:
+            msg_id, finish = cls._message_id_and_finish(msg)
+            cacheable = bool(msg_id) and finish is not None and finish != "streaming"
+            if cacheable and msg_id in cls._message_token_cache:
+                continue
+            message_ids.append(msg_id or "")
+        if not message_ids:
+            return {}
+        try:
+            return await Message.parts_many(session_id, message_ids)
+        except Exception as exc:
+            log.debug("prompt.token_estimate.parts_many_failed", {
+                "session_id": session_id,
+                "count": len(message_ids),
+                "error": str(exc),
+            })
+            return None
 
     @classmethod
     async def estimate_tool_result_tokens(
@@ -614,7 +659,12 @@ class SessionPrompt:
         return total
 
     @classmethod
-    async def _tokens_for_message(cls, session_id: str, msg: Any) -> int:
+    async def _tokens_for_message(
+        cls,
+        session_id: str,
+        msg: Any,
+        prefetched: Optional[Dict[str, list]] = None,
+    ) -> int:
         """Return the token contribution of a single message (E6).
 
         Cached by ``msg.id`` for messages that have finished streaming
@@ -625,11 +675,14 @@ class SessionPrompt:
         flag (currently ``pruning.prune`` and
         ``pruning.truncate_oversized_tool_outputs``) MUST invalidate the
         affected ``msg.id`` via :meth:`invalidate_message_cache`.
+
+        ``prefetched`` maps message id to parts already read in one batch
+        (:meth:`_prefetch_uncached_parts`); a message missing from it is read
+        on its own.
         """
         from flocks.session.message import Message
 
-        msg_id = getattr(msg, 'id', None) if not isinstance(msg, dict) else msg.get('id')
-        finish = getattr(msg, 'finish', None) if not isinstance(msg, dict) else msg.get('finish')
+        msg_id, finish = cls._message_id_and_finish(msg)
         # ``finish is None`` means the message is still being streamed.
         cacheable = bool(msg_id) and finish is not None and finish != "streaming"
         if cacheable and msg_id in cls._message_token_cache:
@@ -649,7 +702,10 @@ class SessionPrompt:
         # Message parts (tool inputs/outputs, text parts, reasoning)
         parts: list = []
         try:
-            parts = await Message.parts(msg_id or "", session_id)
+            if prefetched is not None and (msg_id or "") in prefetched:
+                parts = prefetched[msg_id or ""]
+            else:
+                parts = await Message.parts(msg_id or "", session_id)
             for part in parts:
                 if part.type == "text":
                     if getattr(part, "ignored", False):
@@ -1199,6 +1255,7 @@ Do not repeat an identical tool call in the same response."""
     ) -> None:
         """Append per-turn values in the exact order sent to the model."""
         tail_values = [
+            ("project_references", turn_context.project_references),
             ("turn_additional_context", turn_context.additional_context),
             ("text_tool_catalog", turn_context.text_tool_catalog),
             ("tool_results_reminder", turn_context.tool_results_reminder),
@@ -1581,6 +1638,7 @@ Do not repeat an identical tool call in the same response."""
                 "runtime_day": runtime_day,
                 "model_id": model_id,
                 "provider_id": provider_id,
+                "process_dir": turn_context.process_dir,
             },
             builder=lambda: cls._join_prompt_parts(
                 SystemPrompt.runtime_metadata(
@@ -1589,6 +1647,7 @@ Do not repeat an identical tool call in the same response."""
                     session_id=session_id,
                     model_id=model_id,
                     provider_id=provider_id,
+                    process_dir=turn_context.process_dir,
                 ),
             ),
         ))

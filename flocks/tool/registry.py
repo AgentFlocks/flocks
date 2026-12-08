@@ -109,6 +109,47 @@ class ToolSchema(BaseModel):
         return schema
 
 
+def _allow_keys_in_free_form_objects(schema: Any) -> Any:
+    """Spell out ``additionalProperties: true`` on objects that declare no properties.
+
+    JSON Schema already allows any key there, but grammar-constrained tool-call
+    decoding (llama.cpp, xgrammar's default strict mode as used by vLLM and
+    SGLang) reads a missing ``additionalProperties`` as false, so the only
+    object the model can emit is ``{}`` (device_manage update looped on
+    ``fields={}``).  Objects with declared properties or an explicit key rule
+    (additionalProperties, patternProperties, unevaluatedProperties) are left
+    alone.  Returns a new dict where something changed; never mutates
+    ``schema``.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    patch: Dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in ("properties", "patternProperties", "$defs", "definitions") and isinstance(value, dict):
+            opened = {name: _allow_keys_in_free_form_objects(sub) for name, sub in value.items()}
+            if any(opened[name] is not value[name] for name in value):
+                patch[key] = opened
+        elif key in ("anyOf", "oneOf", "allOf", "prefixItems", "items") and isinstance(value, list):
+            opened_list = [_allow_keys_in_free_form_objects(sub) for sub in value]
+            if any(new is not old for new, old in zip(opened_list, value)):
+                patch[key] = opened_list
+        elif key in ("items", "additionalProperties", "not") and isinstance(value, dict):
+            opened_node = _allow_keys_in_free_form_objects(value)
+            if opened_node is not value:
+                patch[key] = opened_node
+    schema_type = schema.get("type")
+    if (
+        (schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type))
+        and not schema.get("properties")
+        and "additionalProperties" not in schema
+        and "patternProperties" not in schema
+        # additionalProperties: true would mark every key evaluated and void this rule.
+        and "unevaluatedProperties" not in schema
+    ):
+        patch["additionalProperties"] = True
+    return {**schema, **patch} if patch else schema
+
+
 def normalize_tool_group(value: Optional[str]) -> Optional[str]:
     """Validate native tool grouping metadata (not a runtime parameter)."""
     if value is None:
@@ -235,7 +276,7 @@ class ToolInfo(BaseModel):
                 if param.enum:
                     prop["enum"] = param.enum
 
-            properties[param.name] = prop
+            properties[param.name] = _allow_keys_in_free_form_objects(prop)
 
             if param.required:
                 required.append(param.name)
@@ -1075,7 +1116,7 @@ class ToolRegistry:
         ("flocks.tool.web", ["webfetch", "websearch"]),
         # Owner-scoped, read-only Knowledgebase retrieval (connection is lazy).
         # REA reverse-analysis cards and task progress (rea_analysis).
-        ("flocks.tool", ["knowledgebase", "rea"]),
+        ("flocks.tool", ["knowledgebase", "rea", "scene"]),
         # agent/ — agent delegation/coordination
         ("flocks.tool.agent", ["delegate_task", "task", "communication"]),
         # task/ — task/workflow
@@ -1699,16 +1740,19 @@ class ToolRegistry:
                 })
 
         if device_id:
-            from flocks.tool.credential_context import activate_device_credentials
-            async with activate_device_credentials(device_id) as activated:
-                if not activated:
-                    return ToolResult(
-                        success=False,
-                        error=f"设备 {device_id!r} 未找到或已禁用，请通过 device_manage(action='list') 确认 device_id 是否正确。",
-                    )
-                from flocks.session.ownership import require_execution_allowed
-                require_execution_allowed(ctx.session_id)
-                result = await tool.execute(ctx, **kwargs)
+            from flocks.tool.credential_context import DeviceSecretsUnreadable, activate_device_credentials
+            try:
+                async with activate_device_credentials(device_id) as activated:
+                    if not activated:
+                        return ToolResult(
+                            success=False,
+                            error=f"设备 {device_id!r} 未找到或已禁用，请通过 device_manage(action='list') 确认 device_id 是否正确。",
+                        )
+                    from flocks.session.ownership import require_execution_allowed
+                    require_execution_allowed(ctx.session_id)
+                    result = await tool.execute(ctx, **kwargs)
+            except DeviceSecretsUnreadable as exc:
+                return ToolResult(success=False, error=str(exc))
         else:
             from flocks.session.ownership import require_execution_allowed
             require_execution_allowed(ctx.session_id)
@@ -2027,6 +2071,9 @@ class ToolRegistry:
           - provider is set
           - native is False (user-level plugin)
           - enabled is True (tool-level default)
+          - it is not one a managed release put at the user level
+            (``flocks.plugin.shipped``): nobody installed that one, its service
+            stays off until somebody turns it on
 
         Ensures the corresponding api_services entry in flocks.json has
         ``enabled: true`` so that ``_sync_api_service_states()`` won't
@@ -2039,11 +2086,13 @@ class ToolRegistry:
             return
         try:
             from flocks.config.config_writer import ConfigWriter
+            from flocks.plugin.shipped import is_shipped
             from flocks.tool.tool_loader import API_LIKE_SOURCES
         except Exception:
             return
 
         seen_providers: set = set()
+        shipped: Dict[Path, bool] = {}
         for tool in cls._tools.values():
             info = tool.info
             if (
@@ -2056,6 +2105,13 @@ class ToolRegistry:
             provider = _api_service_storage_key(info.provider)
             if provider in seen_providers:
                 continue
+            definition = getattr(tool, "_yaml_path", None) or getattr(tool, "_definition_path", None)
+            if definition is not None:
+                package = Path(definition).parent
+                if package not in shipped:
+                    shipped[package] = is_shipped(package)
+                if shipped[package]:
+                    continue
             seen_providers.add(provider)
 
             existing = ConfigWriter.get_api_service_raw(provider)

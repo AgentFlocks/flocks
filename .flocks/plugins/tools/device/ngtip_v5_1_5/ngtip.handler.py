@@ -6,6 +6,7 @@ from typing import Any, Callable, Optional
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 DEFAULT_PLATFORM_BASE_URL = "http://YOUR_NGTIP_IP"
@@ -192,7 +193,7 @@ async def _get_request(
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=timeout)
         ) as session:
-            async with session.get(url, params=params, ssl=verify_ssl) as resp:
+            async with session.get(url, params=params, ssl=aiohttp_ssl(verify_ssl)) as resp:
                 if resp.status >= 400:
                     text = await resp.text()
                     return ToolResult(success=False, error=f"HTTP {resp.status}: {text[:500]}")
@@ -216,7 +217,7 @@ async def _post_request(
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=timeout)
         ) as session:
-            async with session.post(url, json=body, headers=headers, ssl=verify_ssl) as resp:
+            async with session.post(url, json=body, headers=headers, ssl=aiohttp_ssl(verify_ssl)) as resp:
                 if resp.status >= 400:
                     text = await resp.text()
                     return ToolResult(success=False, error=f"HTTP {resp.status}: {text[:500]}")

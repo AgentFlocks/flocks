@@ -6,6 +6,7 @@ state sync, and connectivity probing for device integrations.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import time
 import uuid
@@ -13,6 +14,7 @@ from typing import Optional
 
 import httpx
 
+from flocks.provider.tls import TLS_CERTIFICATE_FAILED, TLS_HANDSHAKE_FAILED, classify_tls_error
 from flocks.storage.storage import Storage
 from flocks.tool.device.models import (
     DEFAULT_GROUP_ID,
@@ -25,9 +27,12 @@ from flocks.tool.device.models import (
 )
 from flocks.tool.device.secrets import (
     delete_secrets,
+    is_unreadable_secret_draft,
     mask_for_display,
     persist_fields,
     resolve_for_runtime,
+    unreadable_secret_fields,
+    unreadable_secrets_message,
 )
 from flocks.tool.device.store import (
     delete_device_row,
@@ -43,6 +48,7 @@ from flocks.tool.device.store import (
     update_device_metadata,
 )
 from flocks.tool.device.sync import sync_service_tool_state
+from flocks.tool.device.tls import unverified_context
 
 _AUTO_INSTANCE_IGNORED_KEY = "device.auto_instance_ignored_storage_keys"
 _AUTO_INSTANCE_LOCKS: dict[int, asyncio.Lock] = {}
@@ -92,12 +98,12 @@ async def _forget_auto_instance_ignore(storage_key: str) -> None:
 
 
 def _user_device_template_storage_keys(*, refresh_templates: bool = False) -> set[str]:
-    from flocks.tool.device.plugin_index import list_device_templates
+    from flocks.tool.device.plugin_index import is_shipped_device_template, list_device_templates
 
     return {
         template.storage_key
         for template in list_device_templates(refresh=refresh_templates)
-        if template.source == "global" and template.installed
+        if template.source == "global" and template.installed and not is_shipped_device_template(template)
     }
 
 
@@ -119,7 +125,9 @@ async def ensure_user_device_instances(*, refresh_templates: bool = False) -> in
     concrete ``device_integrations`` rows, so a user-created local template
     would otherwise appear only in the right-side picker until the user manually
     added an instance. Auto-provision one editable instance per user-level
-    template when no instance for the same storage_key exists yet.
+    template when no instance for the same storage_key exists yet. A template
+    the installation ships gets none, also where a release has copied it to the
+    user level: an upgrade must not bring up devices nobody connected.
     """
     if refresh_templates:
         from flocks.tool.device.plugin_index import list_device_templates
@@ -283,30 +291,26 @@ async def test_device(
 
     db_fields: dict = json.loads(row["fields"] or "{}")
     resolved = _resolve_test_fields(db_fields, body)
-    persisted_base_url = (resolved.get("base_url") or "").strip()
-
-    override_base_url = (body.base_url.strip() if body and body.base_url else "")
-    base_url = override_base_url or persisted_base_url
-
-    if not base_url:
-        host = (resolved.get("host") or "").strip()
-        port = (resolved.get("port") or "").strip()
-        if host:
-            has_scheme = "://" in host
-            if has_scheme:
-                base_url = f"{host}:{port}" if port else host
-            else:
-                base_url = f"https://{host}:{port}" if port else f"https://{host}"
-
-    if not base_url:
-        return DeviceTestResult(
+    # Checked before the address: a device whose tools build their endpoint
+    # (Huawei Cloud WAF, from the region) has no address field to probe.
+    unreadable = unreadable_secret_fields(db_fields, resolved)
+    if unreadable:
+        result = DeviceTestResult(
             success=False,
-            message="未配置设备地址（base_url 或 host），请先填写",
+            message=unreadable_secrets_message(row["name"] or device_id, unreadable),
         )
+    else:
+        override_base_url = (body.base_url.strip() if body and body.base_url else "")
+        base_url = override_base_url or device_test_url(resolved)
 
-    verify_ssl = bool(body.verify_ssl) if body is not None and body.verify_ssl is not None else bool(row["verify_ssl"])
+        if not base_url:
+            return DeviceTestResult(
+                success=False,
+                message="未配置设备地址（base_url 或 host），请先填写",
+            )
 
-    result = await _probe(base_url, verify_ssl=verify_ssl)
+        verify_ssl = bool(body.verify_ssl) if body is not None and body.verify_ssl is not None else bool(row["verify_ssl"])
+        result = await _probe(base_url, verify_ssl=verify_ssl)
     await record_test_result(
         device_id,
         success=result.success,
@@ -314,6 +318,26 @@ async def test_device(
         latency_ms=result.latency_ms,
     )
     return result
+
+
+def device_test_url(fields: dict[str, str]) -> str:
+    """The address used for a device test, from base_url or host and port."""
+    base_url = (fields.get("base_url") or "").strip() or (fields.get("baseUrl") or "").strip()
+    host = base_url or (fields.get("host") or "").strip()
+    if not host:
+        return ""
+    if "://" not in host:
+        if ":" in host and not host.startswith("["):
+            # A bare IPv6 literal needs brackets in an HTTP URL. A host:port
+            # value already carries its port and must stay as supplied.
+            try:
+                if ipaddress.ip_address(host).version == 6:
+                    host = f"[{host}]"
+            except ValueError:
+                pass
+        host = f"https://{host}"
+    port = "" if base_url else (fields.get("port") or "").strip()
+    return f"{host}:{port}" if port else host
 
 
 def _resolve_test_fields(
@@ -335,8 +359,28 @@ def _resolve_test_fields(
         is_masked_secret = bool(persisted_value) and display_value != persisted_value
         if is_masked_secret and draft_value in {"", display_value}:
             continue
+        if not persisted_value and is_unreadable_secret_draft(db_fields.get(key), draft_value):
+            continue
         merged[key] = draft_value
     return merged
+
+
+def _tls_failure_message(exc: BaseException, *, verify_ssl: bool) -> Optional[str]:
+    """What to change, when TLS made the connection fail."""
+    code = classify_tls_error(exc)
+    if code == TLS_CERTIFICATE_FAILED:
+        return (
+            "SSL 证书校验失败：证书不受信任（自签名或内部 CA 签发）、已过期，或与地址里的主机名不符。"
+            "先核对地址和证书；设备本来就用自签名证书的，关闭「校验 SSL 证书」后再测试。"
+        )
+    if code == TLS_HANDSHAKE_FAILED:
+        if verify_ssl:
+            return (
+                "TLS 握手失败：设备的 TLS 版本或加密套件较旧，或地址的 http/https 写错了。"
+                "确认地址无误后，可以关闭「校验 SSL 证书」，同时会兼容旧版 TLS。"
+            )
+        return "TLS 握手失败：设备的 TLS 版本或加密套件不受支持，或地址的 http/https 写错了。"
+    return None
 
 
 async def _probe(base_url: str, *, verify_ssl: bool) -> DeviceTestResult:
@@ -346,7 +390,8 @@ async def _probe(base_url: str, *, verify_ssl: bool) -> DeviceTestResult:
         return int((time.monotonic() - start) * 1000)
 
     try:
-        async with httpx.AsyncClient(verify=verify_ssl, timeout=10.0) as client:
+        verify = True if verify_ssl else unverified_context()
+        async with httpx.AsyncClient(verify=verify, timeout=10.0) as client:
             resp = await client.get(base_url)
         ms = elapsed()
         return DeviceTestResult(
@@ -354,10 +399,11 @@ async def _probe(base_url: str, *, verify_ssl: bool) -> DeviceTestResult:
             message=f"HTTP {resp.status_code}，延迟 {ms}ms",
             latency_ms=ms,
         )
-    except httpx.ConnectError:
+    except httpx.ConnectError as exc:
         return DeviceTestResult(
             success=False,
-            message=f"无法连接到 {base_url}，请检查地址是否正确",
+            message=_tls_failure_message(exc, verify_ssl=verify_ssl)
+            or f"无法连接到 {base_url}，请检查地址是否正确",
             latency_ms=elapsed(),
         )
     except httpx.TimeoutException:

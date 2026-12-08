@@ -33,7 +33,33 @@ function fileExtension(name: string): string {
   return index >= 0 ? name.slice(index + 1).toLowerCase() : '';
 }
 
+// Previews of a type found in the content (session uploads).
+const MIME_PREVIEW_KINDS: Record<string, PreviewKind> = {
+  'image/png': 'image',
+  'image/jpeg': 'image',
+  'image/gif': 'image',
+  'image/webp': 'image',
+  'image/bmp': 'image',
+  'image/svg+xml': 'image',
+  'application/pdf': 'pdf',
+};
+const TEXT_MIME_PREVIEW_KINDS: Record<string, PreviewKind> = {
+  'text/markdown': 'markdown',
+  'text/html': 'html',
+  'application/json': 'json',
+  'application/x-ndjson': 'jsonl',
+  'text/csv': 'csv',
+};
+
 export function getPreviewKind(node: WorkspaceNode): PreviewKind {
+  const mime = node.mime_type?.split(';')[0].trim().toLowerCase();
+  if (mime) {
+    // The server read the bytes: a renamed or extensionless file previews as what it is.
+    const kind = MIME_PREVIEW_KINDS[mime];
+    if (kind) return kind;
+    if (node.is_text_file) return TEXT_MIME_PREVIEW_KINDS[mime] ?? 'text';
+    return 'unsupported';
+  }
   const ext = fileExtension(node.name);
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(ext)) return 'image';
   if (ext === 'pdf') return 'pdf';

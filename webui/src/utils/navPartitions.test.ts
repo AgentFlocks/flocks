@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AGENT_WORKSPACE,
   AGENT_WORKSHOP,
+  SCENE_MANAGEMENT,
   isOpenSceneWorkspace,
+  openTabsOnLoad,
   readCurrentWorkspace,
   readWorkspacePaths,
   resolveNavRoute,
@@ -11,6 +13,7 @@ import {
   sceneNavWorkspace,
   sceneWorkspaceIdOf,
   workspaceIdFromPath,
+  workspacePathsOnLoad,
 } from './navPartitions';
 import type { WebUIContractWorkspaceListItem } from '@/api/webuiContractPages';
 
@@ -53,11 +56,11 @@ describe('navPartitions', () => {
     expect(sceneWorkspaceIdOf(AGENT_WORKSPACE)).toBeNull();
   });
 
-  it('keeps settings and scene management separate from workspaces', () => {
+  it('keeps settings out of every module and makes scene management a module of its own', () => {
     expect(resolveNavRoute('/settings')).toEqual({ kind: 'settings' });
     expect(resolveNavRoute('/settings/audit-logs')).toEqual({ kind: 'settings' });
     for (const path of ['/scenes', '/scenes/suites', '/scenes/suites?workspace=code_audit_ui']) {
-      expect(resolveNavRoute(path)).toEqual({ kind: 'scenes' });
+      expect(resolveNavRoute(path)).toEqual({ kind: 'workspace', workspace: SCENE_MANAGEMENT });
     }
   });
 
@@ -120,6 +123,33 @@ describe('navPartitions', () => {
       .toEqual({ kind: 'workspace', workspace: sceneNavWorkspace('soc_ui') });
   });
 
+  it('opens a scene that is not pinned under scene management, and a pinned one under its own tab', () => {
+    const audit = scene({ id: 'code_audit_ui', route: '/contracts/webui/workspaces/code_audit_ui' });
+    const workspaces = [scene({}), audit];
+    const tabbed = new Set(['code_audit_ui']);
+    expect(resolveNavRoute('/contracts/webui/workspaces/soc_ui/soc-alerts', workspaces, [], tabbed))
+      .toEqual({ kind: 'workspace', workspace: SCENE_MANAGEMENT });
+    expect(resolveNavRoute(`${audit.route}/audit-home?view=audits`, workspaces, [], tabbed))
+      .toEqual({ kind: 'workspace', workspace: sceneNavWorkspace('code_audit_ui') });
+    // A workspace the list does not know stays a scene of its own (the layout sends it on).
+    expect(resolveNavRoute('/contracts/webui/workspaces/unknown/page', workspaces, [], tabbed))
+      .toEqual({ kind: 'workspace', workspace: sceneNavWorkspace('unknown') });
+    // While the pins are not known a scene page is a scene of its own, as before.
+    expect(resolveNavRoute('/contracts/webui/workspaces/soc_ui/soc-alerts', workspaces, [], null))
+      .toEqual({ kind: 'workspace', workspace: sceneNavWorkspace('soc_ui') });
+  });
+
+  it('remembers the page scene management was left on, the manager or a scene opened from it', () => {
+    saveWorkspacePaths({ [SCENE_MANAGEMENT]: '/scenes/suites?scene=demo&tab=detail&detail=overview' });
+    expect(readWorkspacePaths()).toEqual({ [SCENE_MANAGEMENT]: '/scenes/suites?scene=demo&tab=detail&detail=overview' });
+    saveWorkspacePaths({ [SCENE_MANAGEMENT]: '/contracts/webui/workspaces/board_ui/board-home' });
+    expect(readWorkspacePaths()).toEqual({ [SCENE_MANAGEMENT]: '/contracts/webui/workspaces/board_ui/board-home' });
+    saveWorkspacePaths({ [SCENE_MANAGEMENT]: '/tasks' });
+    expect(readWorkspacePaths()).toEqual({});
+    saveCurrentWorkspace(SCENE_MANAGEMENT);
+    expect(readCurrentWorkspace()).toBe(SCENE_MANAGEMENT);
+  });
+
   it('offers only installed, enabled, unlocked scenes in the switcher', () => {
     expect(isOpenSceneWorkspace(scene({}))).toBe(true);
     expect(isOpenSceneWorkspace(scene({ enabled: false }))).toBe(false);
@@ -147,6 +177,34 @@ describe('navPartitions', () => {
     const paths = { [sceneNavWorkspace('soc_ui')]: path };
     saveWorkspacePaths(paths);
     expect(readWorkspacePaths()).toEqual({ [sceneNavWorkspace('code_audit_ui')]: path });
+  });
+
+  it('starts the code audit workspace over on a page load and keeps the other modules where they were left', () => {
+    const audit = '/contracts/webui/workspaces/code_audit_ui';
+    const others = {
+      [AGENT_WORKSPACE]: '/sessions/s1',
+      [AGENT_WORKSHOP]: '/workflows/w1',
+      [sceneNavWorkspace('soc_ui')]: '/contracts/webui/workspaces/soc_ui/soc-alerts?severity=high',
+    };
+    const project = `${audit}/code-security-workspace?view=project&project_id=p1&scan_id=s1`;
+    expect(workspacePathsOnLoad({ ...others, [sceneNavWorkspace('code_audit_ui')]: project })).toEqual(others);
+    // The SOC memory older versions kept for audit pages goes too.
+    saveWorkspacePaths({ [sceneNavWorkspace('soc_ui')]: `${audit}/code-security-workspace?view=audits` });
+    expect(workspacePathsOnLoad(readWorkspacePaths())).toEqual({});
+    expect(workspacePathsOnLoad({})).toEqual({});
+  });
+
+  it('starts the code audit entries at their own pages on a page load', () => {
+    const list = '/contracts/webui/workspaces/code_audit_ui/code-security-workspace';
+    const tasks = `${list}?view=audits`;
+    const records = [
+      { href: '/workflows', path: '/workflows/w1' },
+      { href: '/contracts/webui/workspaces/soc_ui/soc-alerts', path: '/contracts/webui/workspaces/soc_ui/soc-alerts?severity=high' },
+      { href: list, path: `${list}?view=project&project_id=p1&scan_id=s1` },
+      { href: tasks, path: `${tasks}&scan_id=s2&mode=report` },
+    ];
+    expect(openTabsOnLoad(records)).toEqual([records[0], records[1], { href: list, path: list }, { href: tasks, path: tasks }]);
+    expect(openTabsOnLoad([])).toEqual([]);
   });
 
   it('drops the old SOC scene-catalog memory after moving scene management to the header', () => {

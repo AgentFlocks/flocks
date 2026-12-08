@@ -13,6 +13,7 @@ from urllib.parse import urljoin
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 SERVICE_ID = "tdp_api"
@@ -387,7 +388,7 @@ async def _post_json(
         params=params,
         json=payload,
         headers={"Content-Type": "application/json;charset=UTF-8"},
-        ssl=config.verify_ssl,
+        ssl=aiohttp_ssl(config.verify_ssl),
     ) as response:
         try:
             data = await response.json(content_type=None)
@@ -414,7 +415,7 @@ async def _get_binary(
         url,
         params=params,
         headers={"Content-Type": "application/octet-stream"},
-        ssl=config.verify_ssl,
+        ssl=aiohttp_ssl(config.verify_ssl),
     ) as response:
         if response.status != 200:
             return False, await _decode_error_response(response), response.headers

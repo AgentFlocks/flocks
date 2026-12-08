@@ -13,8 +13,9 @@ type TestInitialEntry = string | {
   key?: string;
 };
 
-const { capturedCreateRightPanelProps, mockWorkflowAPI } = vi.hoisted(() => ({
+const { capturedCreateRightPanelProps, capturedFlowCanvasProps, mockWorkflowAPI } = vi.hoisted(() => ({
   capturedCreateRightPanelProps: [] as any[],
+  capturedFlowCanvasProps: [] as any[],
   mockWorkflowAPI: {
     get: vi.fn(),
     update: vi.fn(),
@@ -22,7 +23,10 @@ const { capturedCreateRightPanelProps, mockWorkflowAPI } = vi.hoisted(() => ({
 }));
 
 vi.mock('../WorkflowDetail/FlowCanvas', () => ({
-  default: () => <div data-testid="flow-canvas">Flow canvas</div>,
+  default: (props: any) => {
+    capturedFlowCanvasProps.push(props);
+    return <div data-testid="flow-canvas">Flow canvas</div>;
+  },
 }));
 
 vi.mock('@/api/workflow', () => ({
@@ -108,6 +112,7 @@ describe('WorkflowCreate page', () => {
     window.localStorage.clear();
     vi.clearAllMocks();
     capturedCreateRightPanelProps.length = 0;
+    capturedFlowCanvasProps.length = 0;
     mockWorkflowAPI.get.mockRejectedValue(new Error('not restored'));
     mockWorkflowAPI.update.mockImplementation(async (_id: string, data: Record<string, unknown>) => ({
       data: {
@@ -169,6 +174,68 @@ describe('WorkflowCreate page', () => {
 
     expect(screen.getByTestId('flow-canvas')).toBeInTheDocument();
     expect(screen.getByText('工作流画布')).toBeVisible();
+  });
+
+  it('keeps the canvas graph when the 3-second refresh brings nothing new', async () => {
+    vi.useFakeTimers();
+    try {
+      const created = {
+        id: 'steady',
+        name: 'steady',
+        category: 'default',
+        status: 'draft',
+        createdAt: 0,
+        updatedAt: 0,
+        markdownContent: '# steady\n',
+        workflowJson: {
+          start: 'echo',
+          nodes: [{ id: 'echo', type: 'python' }],
+          edges: [],
+        },
+        stats: {
+          callCount: 0,
+          successCount: 0,
+          errorCount: 0,
+          totalRuntime: 0,
+          avgRuntime: 0,
+          thumbsUp: 0,
+          thumbsDown: 0,
+        },
+      };
+      let served: typeof created = created;
+      mockWorkflowAPI.get.mockImplementation(async () => ({ data: structuredClone(served) }));
+      renderWorkflowCreate();
+      act(() => {
+        capturedCreateRightPanelProps[0].onWorkflowCreated(structuredClone(created));
+      });
+      const graphShown = () => capturedFlowCanvasProps[capturedFlowCanvasProps.length - 1].workflowJson;
+      const firstGraph = graphShown();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(mockWorkflowAPI.get.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(graphShown()).toBe(firstGraph);
+
+      // A test run changes the stats, not the graph: the canvas keeps its view.
+      served = { ...created, stats: { ...created.stats, callCount: 1, successCount: 1 } };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      expect(graphShown()).toBe(firstGraph);
+
+      served = {
+        ...created,
+        workflowJson: { ...created.workflowJson, nodes: [...created.workflowJson.nodes, { id: 'next', type: 'python' }] },
+      };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      expect(graphShown()).not.toBe(firstGraph);
+      expect(graphShown().nodes.map((node: { id: string }) => node.id)).toEqual(['echo', 'next']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('launches workflow.md generation when a workflow exists without markdown', async () => {

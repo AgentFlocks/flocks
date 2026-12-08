@@ -9,6 +9,7 @@ import EmptyState from '@/components/common/EmptyState';
 import { useToast } from '@/components/common/Toast';
 import { useConfirm } from '@/components/common/ConfirmDialog';
 import { useTaskExecutions } from '@/hooks/useTasks';
+import { useVisibleInterval } from '@/hooks/usePageVisible';
 import { taskAPI, TaskExecution, TaskListParams } from '@/api/task';
 import { copyText } from '@/utils/clipboard';
 import { StatusBadge, PriorityBadge, SourceBadge, ModeBadge, ActionButton } from './components';
@@ -125,15 +126,9 @@ export default function QueuedSection({ onRefreshGlobal }: { onRefreshGlobal: ()
   // "completed" item becomes running again, or vice versa). Poll by ID while
   // the drawer is open so the badge and SessionChat live-state reflect the
   // latest backend truth instead of the last list snapshot.
-  useEffect(() => {
-    if (!selectedId) return;
-
-    const timerId = window.setInterval(() => {
-      void fetchDetailTask(selectedId);
-    }, DETAIL_POLL_INTERVAL_MS);
-
-    return () => window.clearInterval(timerId);
-  }, [selectedId, fetchDetailTask]);
+  useVisibleInterval(() => {
+    if (selectedId) void fetchDetailTask(selectedId);
+  }, selectedId ? DETAIL_POLL_INTERVAL_MS : null);
 
   const closeDetail = useCallback(() => {
     setSelectedId(null);

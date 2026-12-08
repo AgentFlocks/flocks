@@ -1,6 +1,8 @@
 """Regressions for the file/code tools found in the 2026-09-14 full-suite run (G3a)."""
 from __future__ import annotations
 
+import asyncio
+import os
 import time
 from pathlib import Path
 
@@ -38,8 +40,13 @@ async def test_read_counts_lines_without_trailing_newline_artifact(tmp_path: Pat
     assert "(End of file — total 0 lines)" in empty.output
 
 
-def test_truncate_output_ignores_trailing_newline():
+def test_truncate_output_ignores_trailing_newline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from flocks.tool import truncation
     from flocks.tool.truncation import truncate_output
+
+    monkeypatch.setenv("FLOCKS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(truncation, "_OUTPUT_DIR", tmp_path / "out")
+    (tmp_path / "out").mkdir()
 
     exact = "\n".join(str(i) for i in range(1000)) + "\n"
     assert truncate_output(exact).truncated is False
@@ -124,6 +131,7 @@ async def test_bash_bounds_output_memory_and_spills(tmp_path: Path, monkeypatch:
     from flocks.tool import truncation
     from flocks.tool.code import bash as bash_module
 
+    monkeypatch.setenv("FLOCKS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(truncation, "_OUTPUT_DIR", tmp_path / "spill")
     (tmp_path / "spill").mkdir()
     publishes: list[dict] = []
@@ -142,6 +150,57 @@ async def test_bash_bounds_output_memory_and_spills(tmp_path: Path, monkeypatch:
     assert "output truncated at" in result.output and "full output saved to:" in result.output
     assert Path(result.metadata["output_path"]).stat().st_size == 5_000_000
     assert len(publishes) < 100, "metadata publishing must be throttled"
+    # Published and recorded once complete, so cleanup can expire it.
+    assert os.listdir(truncation._records_dir(tmp_path / "spill")) == [
+        Path(result.metadata["output_path"]).name
+    ]
+    assert os.listdir(tmp_path / "data" / truncation._STAGING_DIR_NAME) == []
+
+
+async def test_bash_spills_output_after_a_read_that_ends_at_the_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from flocks.tool import truncation
+    from flocks.tool.code import bash as bash_module
+
+    monkeypatch.setenv("FLOCKS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(truncation, "_OUTPUT_DIR", tmp_path / "spill")
+    (tmp_path / "spill").mkdir()
+    ctx = ToolContext(session_id="s", message_id="m", extra={"workspace_dir": str(tmp_path)})
+    limit = bash_module.MAX_OUTPUT_BYTES
+    # Exactly the limit first, then more after a pause: two separate reads.
+    command = f"head -c {limit} /dev/zero | tr '\\0' a; sleep 0.5; printf tail"
+
+    result: ToolResult = await ToolRegistry.execute("bash", ctx, command=command)
+
+    assert result.success, result.error
+    saved = Path(result.metadata["output_path"]).read_bytes()
+    assert len(saved) == limit + 4 and saved.endswith(b"tail")
+
+
+async def test_bash_spill_of_a_cancelled_command_is_not_left_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from flocks.tool import truncation
+
+    monkeypatch.setenv("FLOCKS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(truncation, "_OUTPUT_DIR", tmp_path / "spill")
+    (tmp_path / "spill").mkdir()
+    ctx = ToolContext(session_id="s", message_id="m", extra={"workspace_dir": str(tmp_path)})
+    staging = tmp_path / "data" / truncation._STAGING_DIR_NAME
+    task = asyncio.create_task(
+        ToolRegistry.execute("bash", ctx, command="yes | head -c 3000000; sleep 5")
+    )
+    for _ in range(100):  # until the spill is being written
+        await asyncio.sleep(0.05)
+        if staging.exists() and os.listdir(staging):
+            break
+    assert os.listdir(staging)
+    assert os.listdir(tmp_path / "spill") == []  # nothing in the workspace yet
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Dropped with the cancel, and never published.
+    assert os.listdir(staging) == []
+    assert os.listdir(tmp_path / "spill") == []
 
 
 async def test_lsp_tool_rejects_zero_based_positions(tmp_path: Path):

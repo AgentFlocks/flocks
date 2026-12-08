@@ -15,6 +15,7 @@ Ported from original SessionPrompt.loop() pattern.
 import asyncio
 import hashlib
 import inspect
+import json
 import time
 from typing import Optional, List, Dict, Any, Callable, Awaitable, Literal
 from dataclasses import dataclass, field
@@ -61,6 +62,12 @@ log = Log.create(service="session.loop")
 
 
 MAX_OVERFLOW_COMPACTION_ATTEMPTS = 3
+# Rejections in a row of a request the provider found too long for the model
+# that are compacted and sent again; the next one ends the turn with the error.
+MAX_CONTEXT_OVERFLOW_RECOVERIES = 2
+# Replies in a row whose text tool call (DSML) could not be parsed that are
+# answered with a request to resend it; the next one ends the turn.
+MAX_TEXT_TOOL_CALL_RECOVERIES = 2
 POST_COMPACTION_COOLDOWN_STEPS = 2
 # Minimum spacing between mid-turn composer-meter pushes for one session.
 CONTEXT_USAGE_PUSH_INTERVAL_SECONDS = 1.5
@@ -123,6 +130,17 @@ class LoopContext:
     overflow_compaction_attempts: int = 0
     # Tool result truncation attempted once per run (matches OpenClaw toolResultTruncationAttempted)
     tool_result_truncation_attempted: bool = False
+    # Provider rejections of a too-long request answered by compacting and
+    # sending again, counted until a step gets through (see
+    # MAX_CONTEXT_OVERFLOW_RECOVERIES).
+    context_overflow_recoveries: int = 0
+    # Output limits the last refused request was sent with (one per place,
+    # SessionRunner._output_limits): its retries never send more, so input it
+    # saved is not spent on output again.  Cleared once a step gets through.
+    refused_output_limits: Optional[List[int]] = None
+    # Unparseable text tool calls answered with a request to resend, counted
+    # until a step gets through (see MAX_TEXT_TOOL_CALL_RECOVERIES).
+    text_tool_call_recoveries: int = 0
     # Cooldown window to prefer cheap cleanup over repeated full compaction.
     last_compaction_step: Optional[int] = None
     last_cleanup_step: Optional[int] = None
@@ -832,18 +850,306 @@ class SessionLoop:
         level: str,
         message: str,
         details: Optional[Dict[str, Any]] = None,
+        kind: Optional[str] = None,
     ) -> None:
         if not callbacks.event_publish_callback:
             return
+        payload: Dict[str, Any] = {
+            "sessionID": session_id,
+            "level": level,
+            "message": message,
+            "details": details or {},
+        }
+        if kind:
+            # Lets a client pick out the notices it shows (see the WebUI's
+            # session.notice handling).
+            payload["kind"] = kind
         try:
-            await callbacks.event_publish_callback("session.notice", {
-                "sessionID": session_id,
-                "level": level,
-                "message": message,
-                "details": details or {},
-            })
+            await callbacks.event_publish_callback("session.notice", payload)
         except Exception as exc:
             log.debug("loop.session_notice.publish_failed", {"error": str(exc)})
+
+    @classmethod
+    async def _free_context_after_rejection(
+        cls,
+        ctx: LoopContext,
+        callbacks: "LoopCallbacks",
+        last_user: MessageInfo,
+        refused: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Make room after the provider refused a request as too long.
+
+        Cut tool outputs to the (now known) window's share, drop expired ones
+        and summarise the history, as the overflow check does, without waiting
+        for an estimate to cross the threshold: the provider already said no.
+
+        Says whether the next request will be smaller than the refused one
+        (``refused``, StepResult.refused_request): "compacted" when a summary
+        was written, "resized" when the history as the runner sends it
+        (_sent_history_tokens, against the window the refused request was
+        sized for) or its output limit (fitted to the window now known) is
+        smaller, None when it would go out the same.
+        """
+        policy = cls._build_compaction_policy(ctx)
+        refused = refused or {}
+        sent_window = refused.get("context_window") or policy.context_window
+
+        async def load_messages() -> List[MessageInfo]:
+            if ctx.session_ctx:
+                return await ctx.session_ctx.get_messages()
+            return await Message.list(ctx.session.id)
+
+        messages = await load_messages()
+        try:
+            before = await cls._sent_history_tokens(ctx, messages, sent_window)
+        except Exception as exc:
+            log.warn("loop.context_rejection.estimate_failed", {
+                "session_id": ctx.session.id,
+                "error": str(exc),
+            })
+            before = None
+        try:
+            await SessionCompaction.truncate_oversized_tool_outputs(
+                ctx.session.id,
+                context_window_tokens=policy.context_window,
+            )
+        except Exception as exc:
+            log.warn("loop.context_rejection.truncate_failed", {
+                "session_id": ctx.session.id,
+                "error": str(exc),
+            })
+
+        publish = callbacks.event_publish_callback
+        session_id = ctx.session.id
+        progress_callback = None
+        if publish is not None:
+            async def progress_callback(stage: str, data: dict) -> None:
+                await publish("session.compaction_progress", {
+                    "sessionID": session_id,
+                    "stage": stage,
+                    "data": data,
+                })
+        if callbacks.on_compaction:
+            await callbacks.on_compaction()
+        try:
+            await SessionCompaction.prune(ctx.session.id, policy=policy)
+            result = await run_compaction(
+                ctx.session.id,
+                parent_message_id=last_user.id,
+                messages=messages,
+                provider_id=ctx.provider_id,
+                model_id=ctx.model_id,
+                auto=True,
+                event_publish_callback=publish,
+                status_after="busy",
+                policy=policy,
+                progress_callback=progress_callback,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warn("loop.context_rejection.compaction_failed", {
+                "session_id": ctx.session.id,
+                "error": str(exc),
+            })
+            result = "stop"
+
+        after = None
+        if before is not None:
+            try:
+                after = await cls._sent_history_tokens(
+                    ctx, await load_messages(), policy.context_window,
+                )
+            except Exception:
+                after = None
+        history_smaller = before is not None and after is not None and after < before
+        sent_limits = refused.get("output_limits") or []
+        configured_limits = refused.get("configured_output_limits") or []
+        request_tokens = refused.get("request_tokens")
+        next_limits = None
+        output_smaller = False
+        if (
+            any(limit > 0 for limit in sent_limits)
+            and len(configured_limits) == len(sent_limits)
+            and request_tokens
+            and before is not None
+            and after is not None
+        ):
+            from flocks.session.runner import next_output_limits
+
+            # The next request rebuilds its limits from the configuration,
+            # fits them to the window now known and holds them to what the
+            # refused request sent (LoopContext.refused_output_limits), with
+            # the very functions the runner uses.
+            next_limits, _budget = next_output_limits(
+                policy.context_window,
+                max(0, request_tokens - max(0, before - after)),
+                configured_limits,
+                thinking_budget=refused.get("thinking_budget"),
+                caps=sent_limits,
+            )
+            # Smaller only when every limit sent shrinks: which one the
+            # server reads (the SDK merges extra_body over the top level) is
+            # not known here.
+            output_smaller = all(
+                upcoming < sent
+                for upcoming, sent in zip(next_limits, sent_limits)
+                if sent > 0
+            )
+        if result == "continue":
+            freed: Optional[str] = "compacted"
+        elif history_smaller or output_smaller:
+            freed = "resized"
+        else:
+            freed = None
+        if result == "continue":
+            ctx.last_compaction_step = ctx.step
+            set_context_state(
+                ctx.session.id,
+                compaction_performed=True,
+                last_compaction_step=ctx.step,
+                last_compaction_reason="provider_rejection",
+            )
+            await cls._publish_runtime_event(callbacks, "context.compacted", {
+                "sessionID": ctx.session.id,
+                "step": ctx.step,
+                "reason": "provider_rejection",
+            })
+        if freed:
+            cls._schedule_context_usage_push(ctx, callbacks, force=True)
+        log.info("loop.context_rejection.freed", {
+            "session_id": ctx.session.id,
+            "step": ctx.step,
+            "compaction": result,
+            "estimate_before": before,
+            "estimate_after": after,
+            "sent_window": sent_window,
+            "output_limits": sent_limits,
+            "next_output_limits": next_limits,
+            "freed": freed,
+        })
+        return freed
+
+    @classmethod
+    async def _sent_history_tokens(
+        cls,
+        ctx: LoopContext,
+        messages: List[MessageInfo],
+        context_window: int,
+    ) -> int:
+        """Estimated size of the history as the runner sends it.
+
+        Like SessionPrompt.estimate_full_context_tokens, but each tool result
+        is counted as the runner puts it in the request
+        (SessionRunner._build_tool_output_text): cut to its share of the
+        window, or the placeholder of a compacted one.
+        """
+        from flocks.session.runner import SessionRunner
+        from flocks.utils.token_estimate import estimate_tokens
+
+        runner = SessionRunner(
+            session=ctx.session,
+            provider_id=ctx.provider_id,
+            model_id=ctx.model_id,
+        )
+        parts_by_message = await Message.parts_many(ctx.session.id, [msg.id for msg in messages])
+        total = 0
+        for message in messages:
+            for part in parts_by_message.get(message.id, []) or []:
+                part_type = getattr(part, "type", None)
+                if part_type in ("text", "reasoning"):
+                    if not getattr(part, "ignored", False):
+                        total += estimate_tokens(getattr(part, "text", "") or "")
+                    continue
+                if part_type != "tool":
+                    continue
+                state = getattr(part, "state", None)
+                if state is None:
+                    continue
+                tool_input = getattr(state, "input", None)
+                if tool_input:
+                    total += estimate_tokens(json.dumps(tool_input, ensure_ascii=False, default=str))
+                if getattr(state, "status", None) == "completed":
+                    text, _cut, _placeholder = runner._build_tool_output_text(
+                        part,
+                        getattr(part, "tool", None) or "tool",
+                        context_window,
+                    )
+                    total += estimate_tokens(text)
+                else:
+                    error = getattr(state, "error", None)
+                    if isinstance(error, str):
+                        total += estimate_tokens(error)
+        return total
+
+    @classmethod
+    async def _end_turn_on_context_overflow(
+        cls,
+        ctx: LoopContext,
+        callbacks: "LoopCallbacks",
+        last_user: MessageInfo,
+        window: Optional[int],
+    ) -> Any:
+        """Store a visible error for a request that cannot be made to fit.
+
+        The runner removed the refused attempt's message, so the error gets a
+        message of its own.  Returns the stop result the loop then handles
+        like any failed step.
+        """
+        from flocks.agent.registry import Agent
+        from flocks.session.runner import (
+            RunnerCallbacks,
+            SessionRunner,
+            StepResult,
+            context_overflow_message,
+        )
+
+        message = context_overflow_message(window)
+        runner_cbs = callbacks.runner_callbacks or RunnerCallbacks()
+        if callbacks.event_publish_callback and not runner_cbs.event_publish_callback:
+            runner_cbs.event_publish_callback = callbacks.event_publish_callback
+        runner = SessionRunner(
+            session=ctx.session,
+            provider_id=ctx.provider_id,
+            model_id=ctx.model_id,
+            agent_name=ctx.agent_name,
+            callbacks=runner_cbs,
+            session_ctx=ctx.session_ctx,
+        )
+        agent = (
+            await Agent.get(getattr(last_user, "agent", None) or ctx.agent_name)
+            or await Agent.get("rex")
+        )
+        error_dict = {
+            "name": "ContextOverflowError",
+            "message": message,
+            "data": {
+                "message": message,
+                "displayMessage": message,
+                "providerID": ctx.provider_id,
+                "modelID": ctx.model_id,
+                "contextWindow": window,
+            },
+        }
+        try:
+            await runner._create_error_assistant_message(
+                last_user=last_user,
+                agent=agent,
+                error_message=message,
+                error_dict=error_dict,
+                visible_text=message,
+            )
+        except Exception as exc:
+            log.warn("loop.context_rejection.error_message_failed", {
+                "session_id": ctx.session.id,
+                "error": str(exc),
+            })
+        log.error("loop.context_rejection.unrecoverable", {
+            "session_id": ctx.session.id,
+            "step": ctx.step,
+            "context_window": window,
+        })
+        return StepResult(action="stop", error=message)
 
     @classmethod
     def _has_recent_compaction_cooldown(cls, ctx: LoopContext) -> bool:
@@ -1739,6 +2045,13 @@ class SessionLoop:
                 ),
                 turn_additional_context=ctx.turn_additional_context,
                 session_start_pending=ctx.session_start_pending,
+                context_overflow_recovery=(
+                    ctx.context_overflow_recoveries < MAX_CONTEXT_OVERFLOW_RECOVERIES
+                ),
+                output_limit_caps=ctx.refused_output_limits,
+                text_tool_call_recovery=(
+                    ctx.text_tool_call_recoveries < MAX_TEXT_TOOL_CALL_RECOVERIES
+                ),
             )
             runner._step = ctx.trace_step
             ctx.execution_activity = runner.execution_activity
@@ -2157,6 +2470,7 @@ class SessionLoop:
                             log.error("loop.compaction_failed", {"session_id": ctx.session.id})
                             if callbacks.on_error:
                                 await callbacks.on_error("Compaction failed")
+                            loop_error = "Compaction failed"
                             break
 
                         if compaction_result == "skipped":
@@ -2170,8 +2484,9 @@ class SessionLoop:
                         
                     except Exception as e:
                         log.error("loop.compaction_error", {"error": str(e)})
+                        loop_error = f"Compaction error: {str(e)}"
                         if callbacks.on_error:
-                            await callbacks.on_error(f"Compaction error: {str(e)}")
+                            await callbacks.on_error(loop_error)
                         break
             
             # ----------------------------------------------------------------
@@ -2415,7 +2730,6 @@ class SessionLoop:
                             model_context=model_context,
                             policy=compaction_policy,
                         )
-
                         if not is_overflow and ctx.overflow_compaction_attempts:
                             # Back under the threshold: the last compaction
                             # worked, so a later overflow in this turn is new
@@ -2440,19 +2754,26 @@ class SessionLoop:
                                 "overflow_compaction_attempts": ctx.overflow_compaction_attempts,
                             })
 
-                            # Check if we've exhausted compaction attempts
-                            # (matches OpenClaw MAX_OVERFLOW_COMPACTION_ATTEMPTS)
-                            if ctx.overflow_compaction_attempts >= MAX_OVERFLOW_COMPACTION_ATTEMPTS:
+                            compaction_hist = _get_compaction_history(ctx.session.id)
+                            _in_cooldown = (
+                                compaction_hist.summary_cooldown_until > 0
+                                and compaction_hist.summary_cooldown_until
+                                > time.monotonic()
+                            )
+                            # Give up once the attempts are spent (matches
+                            # OpenClaw MAX_OVERFLOW_COMPACTION_ATTEMPTS), or
+                            # after one attempt while the summary model cools
+                            # down: until the cooldown ends every attempt skips
+                            # the summary the same way, so the remaining ones
+                            # only ended the turn the same way a moment later.
+                            if (
+                                ctx.overflow_compaction_attempts >= MAX_OVERFLOW_COMPACTION_ATTEMPTS
+                                or (ctx.overflow_compaction_attempts > 0 and _in_cooldown)
+                            ):
                                 # Distinguish "provider down / in cooldown" from
                                 # "context genuinely too large" so users get
                                 # actionable advice instead of a generic error.
-                                compaction_hist = _get_compaction_history(ctx.session.id)
                                 _provider_error = compaction_hist.summary_last_error
-                                _in_cooldown = (
-                                    compaction_hist.summary_cooldown_until > 0
-                                    and compaction_hist.summary_cooldown_until
-                                    > time.monotonic()
-                                )
                                 _cooldown_secs = max(
                                     0,
                                     round(compaction_hist.summary_cooldown_until
@@ -2463,23 +2784,30 @@ class SessionLoop:
                                     # Provider-side issue: cooldown still active
                                     # or last call recorded an error.  Tell the
                                     # user to wait / retry rather than open a new
-                                    # session (their context is fine).
+                                    # session (their context is fine).  The
+                                    # cooldown belongs to the session, so another
+                                    # model only helps if its window fits.
                                     _notice_msg = (
-                                        "摘要模型暂时不可用，上下文压缩跳过了本轮压缩。"
+                                        "摘要模型暂时不可用"
+                                        + (f"（{_provider_error}）" if _provider_error else "")
+                                        + "，上下文仍超过压缩阈值，本轮在调用对话模型前停止。"
                                         + (
-                                            f"冷却剩余约 {_cooldown_secs} 秒，"
-                                            if _in_cooldown else ""
+                                            f"冷却剩余约 {_cooldown_secs} 秒，到时发送「继续」即可重试；"
+                                            if _in_cooldown else "请稍后发送「继续」重试；"
                                         )
-                                        + "建议稍后继续，或切换到其他模型重试。"
+                                        + "也可以换用上下文窗口更大的模型。"
                                     )
                                     _error_msg = (
-                                        "Compaction skipped: summary provider unavailable "
-                                        f"({_provider_error or 'cooldown active'})."
+                                        "Context compaction is unavailable: the summary model failed"
+                                        + (f" ({_provider_error})" if _provider_error else "")
+                                        + ". The context is still over the compaction threshold, "
+                                        "so this turn stopped before calling the chat model."
                                         + (
-                                            f" Cooldown expires in ~{_cooldown_secs}s."
-                                            if _in_cooldown else ""
+                                            f" Retry in ~{_cooldown_secs}s"
+                                            if _in_cooldown else " Retry later"
                                         )
-                                        + " Wait for the provider to recover or switch models."
+                                        + ' (send "continue"), or switch to a model with a larger'
+                                        " context window."
                                     )
                                 else:
                                     # Context is genuinely too large even after
@@ -2513,12 +2841,22 @@ class SessionLoop:
                                     "session_id": ctx.session.id,
                                     "attempts": ctx.overflow_compaction_attempts,
                                     "max": MAX_OVERFLOW_COMPACTION_ATTEMPTS,
+                                    "reason": (
+                                        "attempts_exhausted"
+                                        if ctx.overflow_compaction_attempts
+                                        >= MAX_OVERFLOW_COMPACTION_ATTEMPTS
+                                        else "summary_cooldown"
+                                    ),
                                     "tokens": tokens_dict,
                                     "in_cooldown": _in_cooldown,
                                     "provider_error": _provider_error or None,
                                 })
                                 if callbacks.on_error:
                                     await callbacks.on_error(_error_msg)
+                                # The turn failed: without this the loop ends as
+                                # a normal stop with no reply, and the chat route
+                                # publishes an empty ``finish="stop"`` completion.
+                                loop_error = _error_msg
                                 break
 
                             await cls._push_context_usage_before_cleanup(ctx, callbacks)
@@ -2653,6 +2991,7 @@ class SessionLoop:
                                 log.error("loop.compaction_failed", {"session_id": ctx.session.id})
                                 if callbacks.on_error:
                                     await callbacks.on_error("Compaction failed")
+                                loop_error = "Compaction failed"
                                 break
 
                             if compaction_result == "skipped":
@@ -2746,7 +3085,126 @@ class SessionLoop:
                 await callbacks.on_step_end(ctx.step)
 
             await cls._record_step_patch(ctx, callbacks, last_user, step_snapshot)
-            
+
+            if step_result.context_overflow_recovery:
+                # The provider refused the request as too long for the model
+                # before anything ran; the runner already removed the empty
+                # attempt.  Free room now and send it again, or say why not.
+                if ctx.should_abort():
+                    break
+                ctx.context_overflow_recoveries += 1
+                window = step_result.context_window
+                refused_limits = (step_result.refused_request or {}).get("output_limits")
+                if refused_limits:
+                    # Never more output than the refused request asked for:
+                    # the input the retry saves must make it smaller.
+                    ctx.refused_output_limits = [
+                        min(limit, cap) if limit > 0 and cap > 0 else (limit or cap)
+                        for limit, cap in zip(
+                            refused_limits,
+                            ctx.refused_output_limits or refused_limits,
+                        )
+                    ]
+                # Not cut short by Stop once started: compaction archives the
+                # old messages one by one and writes the summary last, and a
+                # cancel in between would lose them from the model's view.
+                # Like the overflow check's compaction, Stop takes effect
+                # right after it.
+                freed = await cls._free_context_after_rejection(
+                    ctx,
+                    callbacks,
+                    last_user,
+                    step_result.refused_request,
+                )
+                if ctx.should_abort():
+                    break
+                # Sent again only when it will be smaller: summarised, tool
+                # results cut to a smaller window's share, or an output limit
+                # fitted to it.
+                if freed:
+                    await cls._publish_session_notice(
+                        callbacks,
+                        ctx.session.id,
+                        level="info",
+                        kind="context-overflow-retry",
+                        message=(
+                            f"模型返回的上下文上限是 {window} tokens，本次请求超出，"
+                            + (
+                                "已压缩历史后重试。"
+                                if freed == "compacted"
+                                else "已按这个上限缩短请求后重试。"
+                            )
+                            + f"如果模型设置里的上下文窗口比这个数大，建议改成 {window}。"
+                            if window
+                            else "模型提示本次请求超出上下文上限，已压缩历史后重试。"
+                        ),
+                        details={
+                            "contextWindow": window,
+                            "compacted": freed == "compacted",
+                            "attempt": ctx.context_overflow_recoveries,
+                            "maxAttempts": MAX_CONTEXT_OVERFLOW_RECOVERIES,
+                        },
+                    )
+                    log.warn("loop.context_overflow_recovery", {
+                        "session_id": ctx.session.id,
+                        "step": ctx.step,
+                        "context_window": window,
+                        "attempt": ctx.context_overflow_recoveries,
+                    })
+                    turn_state = set_turn_state(
+                        ctx.session.id,
+                        step=ctx.step,
+                        status="continued",
+                        continue_reason="context_overflow",
+                        queued_message_detected=False,
+                    )
+                    await cls._publish_runtime_event(
+                        callbacks,
+                        "turn.continued",
+                        turn_state.model_dump(by_alias=True),
+                    )
+                    continue
+                # Nothing could be summarised or cut (a new session whose first
+                # input is too long, a turn just compacted): the same request
+                # would be refused the same way.  End the turn saying so.
+                step_result = await cls._end_turn_on_context_overflow(
+                    ctx,
+                    callbacks,
+                    last_user,
+                    window,
+                )
+            ctx.context_overflow_recoveries = 0
+            ctx.refused_output_limits = None
+            if step_result.text_tool_call_recovery:
+                # The reply's text tool call could not be parsed and nothing
+                # of it ran; the runner asked the model to resend it.
+                ctx.text_tool_call_recoveries += 1
+                await cls._publish_session_notice(
+                    callbacks,
+                    ctx.session.id,
+                    level="info",
+                    kind="text-tool-call-retry",
+                    message="模型返回的工具调用格式不完整，没有执行，已让模型重新发起。",
+                    details={
+                        "attempt": ctx.text_tool_call_recoveries,
+                        "maxAttempts": MAX_TEXT_TOOL_CALL_RECOVERIES,
+                    },
+                )
+                turn_state = set_turn_state(
+                    ctx.session.id,
+                    step=ctx.step,
+                    status="continued",
+                    continue_reason="text_tool_call_retry",
+                    queued_message_detected=False,
+                )
+                await cls._publish_runtime_event(
+                    callbacks,
+                    "turn.continued",
+                    turn_state.model_dump(by_alias=True),
+                )
+                continue
+            ctx.text_tool_call_recoveries = 0
+
             # Handle result
             if step_result.action == "stop":
                 loop_error = step_result.error
@@ -2855,6 +3313,13 @@ class SessionLoop:
                                 "modelID": ctx.model_id,
                             },
                             provider=last_user.provider if hasattr(last_user, "provider") else ctx.provider_id,
+                            # The next step takes its execution mode from the
+                            # latest user message; keep a Plan turn in Plan.
+                            **(
+                                {"executionMode": last_user.executionMode}
+                                if getattr(last_user, "executionMode", None)
+                                else {}
+                            ),
                             synthetic=True,
                             part_metadata={
                                 "goalContinuation": True,

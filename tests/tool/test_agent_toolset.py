@@ -77,6 +77,25 @@ def test_resolve_agent_initial_tools_expands_empty_rex_tools_to_builtin_tools(mo
     assert permission == []
 
 
+def test_resolve_agent_initial_tools_keeps_a_same_named_rex_junior_as_declared(monkeypatch) -> None:
+    # A managed or plugin definition named rex-junior keeps exactly what it
+    # declares: no built-in tools by name, and its deny rules stay.
+    monkeypatch.setattr(
+        "flocks.agent.toolset.get_all_enabled_builtin_tool_names",
+        lambda: ["read", "write", "bash", "delegate_task", "rag_retrieve"],
+    )
+
+    tools, permission = resolve_agent_initial_tools(
+        raw_tools=[],
+        legacy_permission_config={"edit": "deny"},
+        agent_name="rex-junior",
+        available_tool_names=["read", "write", "bash", "delegate_task", "rag_retrieve"],
+    )
+
+    assert tools == []
+    assert [rule.permission for rule in permission] == ["edit"]
+
+
 def test_resolve_agent_initial_tools_keeps_empty_non_rex_tools_empty() -> None:
     tools, permission = resolve_agent_initial_tools(
         raw_tools=[],
@@ -105,6 +124,7 @@ def test_builtin_agent_yaml_tool_names_match_current_registry_surface() -> None:
         "read",
         "run_workflow",
         "run_workflow_node",
+        "send_to_session",
         "session_manage",
         "skill_load",
         "task",

@@ -54,7 +54,7 @@ describe('useSSE', () => {
     }));
 
     expect(eventSourceCtor).toHaveBeenCalledWith(
-      'http://127.0.0.1:8000/api/event',
+      'http://127.0.0.1:8000/api/event?text_delta=1',
       { withCredentials: true },
     );
 
@@ -324,6 +324,63 @@ describe('useSSE', () => {
     });
 
     expect(onReconnect).toHaveBeenCalledTimes(1);
+    hook.unmount();
+  });
+
+  function partEvent(properties: Record<string, unknown>, text?: string) {
+    const part: Record<string, unknown> = {
+      id: 'part-1', messageID: 'message-1', sessionID: 'session-1', type: 'text', time: { start: 1 },
+    };
+    if (text !== undefined) part.text = text;
+    return new MessageEvent('message', {
+      data: JSON.stringify({ type: 'message.part.updated', properties: { part, ...properties } }),
+    });
+  }
+
+  it('hands subscribers whole texts rebuilt from streamed appends', () => {
+    const onEvent = vi.fn();
+    const hook = renderHook(() => useSSE({ url: '/api/event', onEvent }));
+    const source = eventSources[0];
+
+    act(() => {
+      source.onopen?.(new Event('open'));
+      source.onmessage?.(partEvent({ delta: 'Hello' }, 'Hello'));
+      source.onmessage?.(partEvent({ textAppend: ', world', textBase: 5 }));
+    });
+
+    expect(onEvent).toHaveBeenCalledTimes(2);
+    const rebuilt = onEvent.mock.calls[1][0];
+    expect(rebuilt.properties.part.text).toBe('Hello, world');
+    expect(rebuilt.properties.delta).toBe(', world');
+    expect(rebuilt.properties).not.toHaveProperty('textAppend');
+    hook.unmount();
+  });
+
+  it('reconnects and recovers when a streamed append does not fit', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const onEvent = vi.fn();
+    const onReconnect = vi.fn();
+    const hook = renderHook(() => useSSE({ url: '/api/event', onEvent, onReconnect }));
+    const staleSource = eventSources[0];
+
+    act(() => {
+      staleSource.onopen?.(new Event('open'));
+      staleSource.onmessage?.(partEvent({ textAppend: 'lost', textBase: 9 }));
+    });
+
+    expect(onEvent).not.toHaveBeenCalled();
+    expect(staleSource.readyState).toBe(FakeEventSource.CLOSED);
+    expect(eventSourceCtor).toHaveBeenCalledTimes(2);
+
+    // The new connection starts from whole texts again.
+    act(() => {
+      eventSources[1].onopen?.(new Event('open'));
+      eventSources[1].onmessage?.(partEvent({}, 'Hello'));
+      eventSources[1].onmessage?.(partEvent({ textAppend: '!', textBase: 5 }));
+    });
+
+    expect(onReconnect).toHaveBeenCalledTimes(1);
+    expect(onEvent.mock.calls.at(-1)?.[0].properties.part.text).toBe('Hello!');
     hook.unmount();
   });
 });

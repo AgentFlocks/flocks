@@ -890,6 +890,58 @@ class TestBootstrapUserApiServices:
         mock_set = self._run_bootstrap(tools, get_raw_side_effect=lambda _: None)
         mock_set.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "recorded, installed_from_hub, expected",
+        [
+            # INC-D2F0A4B8: an upgrade to a managed release copied the shipped plugins to the user level,
+            # and every shipped service flocks.json did not name came on with its tools.
+            (["tools/api/fofa"], False, False),
+            # Not among what the release copied, or no release at all: somebody put it there.
+            (["tools/api/greynoise"], False, True),
+            (None, False, True),
+            # Installed over the release's copy.
+            (["tools/api/fofa"], True, True),
+        ],
+    )
+    @pytest.mark.parametrize("changed", [False, True])  # a release keeps a copy somebody changed, whole
+    def test_bootstrap_leaves_a_plugin_a_release_put_at_the_user_level_off(
+        self, tmp_path, monkeypatch, recorded, installed_from_hub, expected, changed,
+    ):
+        import json
+        import shutil
+        from pathlib import Path
+
+        from flocks.config.config import Config
+        from flocks.hub import local
+        from flocks.tool import registry as registry_module
+
+        monkeypatch.setenv("FLOCKS_ROOT", str(tmp_path / "root"))
+        monkeypatch.setenv("FLOCKS_DATA_DIR", str(tmp_path / "root" / "data"))
+        monkeypatch.setattr(Config, "_global_config", None)
+        plugins = tmp_path / "root" / "plugins"
+        package = plugins / "tools" / "api" / "fofa"
+        shutil.copytree(
+            Path(registry_module.__file__).resolve().parents[2] / ".flocks" / "plugins" / "tools" / "api" / "fofa", package,
+        )
+        if changed:
+            for name in ("_provider.yaml", "search.yaml"):
+                (package / name).write_text((package / name).read_text(encoding="utf-8") + "\n# mine\n", encoding="utf-8")
+        if recorded is not None:
+            (plugins / ".flockspro-shipped.json").write_text(
+                json.dumps({"version": 1, "packages": {name: "a digest" for name in recorded}}), encoding="utf-8",
+            )
+        if installed_from_hub:
+            local.save_installed_record(local.make_record(
+                plugin_type="tool", plugin_id="fofa", version="1", source="bundled", install_path=package,
+            ))
+        tool = _make_api_tool("fofa_search", "fofa")
+        tool._yaml_path = package / "search.yaml"
+
+        mock_set = self._run_bootstrap({"fofa_search": tool}, get_raw_side_effect=lambda _: None)
+
+        assert mock_set.called is expected
+        Config._global_config = None
+
     def test_bootstrap_then_sync_keeps_disabled_tool_off(self):
         """End-to-end: bootstrap respects explicit disabled, sync keeps tool disabled."""
         tool = _make_api_tool("my_api_tool", "my_service")

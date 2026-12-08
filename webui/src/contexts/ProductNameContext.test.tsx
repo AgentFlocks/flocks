@@ -1,4 +1,5 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { useEffect } from "react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ProductNameProvider, useProductName } from "./ProductNameContext";
 
@@ -92,6 +93,34 @@ describe("ProductNameProvider", () => {
     await waitFor(() =>
       expect(screen.getByTestId("logo-url")).toHaveTextContent("/api/config/ui-favicon?v=42"),
     );
+  });
+
+  it("names what the tab shows ahead of the product name in the tab's title", async () => {
+    let resolveDisplay!: (config: unknown) => void;
+    uiConfigApi.getDisplay.mockReturnValue(new Promise((resolve) => { resolveDisplay = resolve; }));
+    function PageTitle({ title }: { title: string | null }) {
+      const { setPageTitle } = useProductName();
+      useEffect(() => {
+        setPageTitle(title);
+        return () => setPageTitle(null);
+      }, [setPageTitle, title]);
+      return null;
+    }
+    const tree = (title: string | null) => (
+      <ProductNameProvider>
+        <PageTitle title={title} />
+      </ProductNameProvider>
+    );
+
+    const view = render(tree("漏洞管理"));
+    await waitFor(() => expect(document.title).toBe("漏洞管理 - Flocks"));
+    // The product name arriving later keeps the page's name in front.
+    await act(async () => {
+      resolveDisplay({ displayName: "Acme SOC", configuredDisplayName: "Acme SOC", faviconUrl: null });
+    });
+    await waitFor(() => expect(document.title).toBe("漏洞管理 - Acme SOC"));
+    view.rerender(tree(null));
+    await waitFor(() => expect(document.title).toBe("Acme SOC"));
   });
 
   it("falls back to the default name when the display config cannot be loaded", async () => {

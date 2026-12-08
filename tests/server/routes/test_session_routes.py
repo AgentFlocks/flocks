@@ -279,6 +279,36 @@ class TestSessionCRUD:
         assert profile["network_mode"] == "require-confirm"
 
     @pytest.mark.asyncio
+    async def test_create_session_a_program_says_it_drives(self, client: AsyncClient):
+        """A caller that says it is a program gets the api entry; that is never inferred."""
+        resp = await client.post("/api/session", json={"entry": "api"})
+        assert resp.status_code == status.HTTP_200_OK
+        from flocks.session.execution_profile import get_session_execution_profile
+
+        profile = await get_session_execution_profile(resp.json()["id"])
+        assert profile is not None
+        assert (profile["entry"], profile["source"]) == ("api", "api.session.create")
+        assert (profile["permission_mode"], profile["runtime_mode"], profile["network_mode"]) == (
+            "auto-allow-all",
+            "exe-mode",
+            "auto-deny-all",
+        )
+
+        for entry in ("webui", None):
+            stated = await client.post("/api/session", json={"entry": entry})
+            assert stated.status_code == status.HTTP_200_OK
+            profile = await get_session_execution_profile(stated.json()["id"])
+            assert profile is not None
+            assert (profile["entry"], profile["source"]) == ("webui", "webui.session.create")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("entry", ["workflow", "task", "channel", "delegate", "", 1, "API", ["api"]])
+    async def test_create_session_rejects_an_entry_a_client_cannot_state(self, client: AsyncClient, entry):
+        resp = await client.post("/api/session", json={"entry": entry})
+        assert resp.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+        assert (await client.get("/api/session")).json() == []
+
+    @pytest.mark.asyncio
     async def test_create_session_emits_canonical_created_event(
         self,
         client: AsyncClient,
@@ -2918,6 +2948,188 @@ class TestSessionReplayCancellation:
         ]
 
 
+class TestSessionReplayTodos:
+    """A replay takes the todo list back with the history (INC-B08AE540)."""
+
+    @pytest.fixture
+    async def replay_history(self, session_id, monkeypatch):
+        from flocks.session.agent_inbox import AgentInbox
+        from flocks.session.session_loop import SessionLoop
+
+        monkeypatch.setattr(AgentInbox, "_inboxes", {})
+        monkeypatch.setattr(AgentInbox, "_children", {})
+        monkeypatch.setattr(AgentInbox, "_wakes", {})
+        monkeypatch.setattr(SessionLoop, "_active_loops", {})
+        monkeypatch.setattr(session_routes, "_prepare_replay_runtime", AsyncMock(return_value={"agent_name": "rex"}))
+        monkeypatch.setattr("flocks.snapshot.Snapshot.track", AsyncMock(return_value=None))
+        user = await Message.create(session_id, MessageRole.USER, "Original question")
+        assistant = await Message.create(session_id, MessageRole.ASSISTANT, "Old answer", parentID=user.id)
+        return user, assistant
+
+    @staticmethod
+    async def _todo_write(session_id, message_id, call_id, old, new):
+        await Message.store_part(session_id, message_id, ToolPart(
+            sessionID=session_id, messageID=message_id, callID=call_id, tool="todo",
+            state=ToolStateCompleted(
+                input={"action": "write", "todos": new}, output="", title=f"{len(new)} todos",
+                metadata={"action": "write", "todos": new, "oldTodos": old, "newTodos": new},
+                time={"start": 1, "end": 2},
+            ),
+        ))
+
+    @staticmethod
+    async def _replay(client, session_id, monkeypatch, action, target_id):
+        from flocks.session.lifecycle.revert import SessionRevert
+
+        scheduled = []
+        monkeypatch.setattr(session_routes, "_schedule_background_coro", lambda coro, **kw: scheduled.append(coro))
+
+        async def provide(*, directory, init, fn):
+            return await fn()
+
+        async def replay(session_id, session, user_message, working_directory, runtime=None):
+            await SessionRevert.cleanup(session)
+
+        monkeypatch.setattr("flocks.project.instance.Instance.provide", provide)
+        monkeypatch.setattr(session_routes, "_run_existing_user_message", replay)
+        response = await client.post(
+            f"/api/session/{session_id}/message/{target_id}/{action}",
+            json={"text": "Edited question"},
+        )
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert len(scheduled) == 1
+        await scheduled.pop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["resend", "regenerate"])
+    async def test_replay_drops_the_plan_written_by_dropped_replies(
+        self, client, session_id, replay_history, monkeypatch, action,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        old_plan = [
+            {"id": "old-1", "content": "Scan the old target", "status": "in_progress", "priority": "medium"},
+            {"id": "old-2", "content": "Report on the old target", "status": "pending", "priority": "medium"},
+        ]
+        await self._todo_write(session_id, assistant.id, "todo-old", [], old_plan)
+        # As a stopped run leaves it: the step in progress goes back to pending.
+        await Todo.update(session_id, [TodoInfo(**{**item, "status": "pending"}) for item in old_plan])
+
+        target = user if action == "resend" else assistant
+        await self._replay(client, session_id, monkeypatch, action, target.id)
+
+        assert await Message.get(session_id, assistant.id) is None
+        assert await Todo.get_snapshot(session_id) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["resend", "regenerate"])
+    async def test_replay_brings_back_the_plan_of_the_kept_history(
+        self, client, session_id, replay_history, monkeypatch, action,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        first_plan = [{"id": "a", "content": "Earlier step", "status": "pending", "priority": "medium"}]
+        await self._todo_write(session_id, assistant.id, "todo-first", [], first_plan)
+        second_user = await Message.create(session_id, MessageRole.USER, "Second question")
+        second_assistant = await Message.create(
+            session_id, MessageRole.ASSISTANT, "Second answer", parentID=second_user.id,
+        )
+        second_plan = [
+            {"id": "a", "content": "Earlier step", "status": "completed", "priority": "medium"},
+            {"id": "b", "content": "Later step", "status": "in_progress", "priority": "medium"},
+        ]
+        await self._todo_write(session_id, second_assistant.id, "todo-second", first_plan, second_plan)
+        await Todo.update(session_id, [TodoInfo(**item) for item in second_plan])
+
+        target = second_user if action == "resend" else second_assistant
+        await self._replay(client, session_id, monkeypatch, action, target.id)
+
+        assert await Todo.get_snapshot(session_id) == [TodoInfo(**first_plan[0])]
+        assert [await Message.get_text_content(m) for m in await Message.list(session_id)][:2] == [
+            "Original question", "Old answer",
+        ]
+
+    async def _fork_after_two_planned_turns(self, client, session_id, user, assistant):
+        """Two turns that each wrote the plan, then a fork of the whole history."""
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        first_plan = [{"id": "a", "content": "Earlier step", "status": "pending", "priority": "medium"}]
+        await self._todo_write(session_id, assistant.id, "todo-first", [], first_plan)
+        second_user = await Message.create(session_id, MessageRole.USER, "Second question")
+        second_assistant = await Message.create(
+            session_id, MessageRole.ASSISTANT, "Second answer", parentID=second_user.id,
+        )
+        second_plan = [
+            {"id": "a", "content": "Earlier step", "status": "completed", "priority": "medium"},
+            {"id": "b", "content": "Later step", "status": "pending", "priority": "medium"},
+        ]
+        await self._todo_write(session_id, second_assistant.id, "todo-second", first_plan, second_plan)
+        await Todo.update(session_id, [TodoInfo(**item) for item in second_plan])
+        await asyncio.sleep(0.01)  # a fork is made after the history it copies
+        response = await client.post(f"/api/session/{session_id}/fork", json={})
+        assert response.status_code == status.HTTP_200_OK
+        fork_id = response.json()["id"]
+        copied = await Message.list(fork_id)
+        assert [await Message.get_text_content(m) for m in copied] == [
+            "Original question", "Old answer", "Second question", "Second answer",
+        ]
+        # The fork's plan is its own: it starts without one.
+        assert await Todo.get_snapshot(fork_id) is None
+        return fork_id, copied
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["resend", "regenerate"])
+    async def test_replay_in_a_fork_leaves_out_plans_copied_from_the_source(
+        self, client, session_id, replay_history, monkeypatch, action,
+    ):
+        from flocks.session.features.todo import Todo
+
+        user, assistant = replay_history
+        fork_id, copied = await self._fork_after_two_planned_turns(client, session_id, user, assistant)
+
+        target = copied[2] if action == "resend" else copied[3]
+        await self._replay(client, fork_id, monkeypatch, action, target.id)
+
+        assert not await Todo.get_snapshot(fork_id)
+
+    @pytest.mark.asyncio
+    async def test_replay_in_a_fork_goes_back_to_the_plan_the_fork_had(
+        self, client, session_id, replay_history, monkeypatch,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        fork_id, copied = await self._fork_after_two_planned_turns(client, session_id, user, assistant)
+        own_user = await Message.create(fork_id, MessageRole.USER, "Question asked in the fork")
+        own_assistant = await Message.create(
+            fork_id, MessageRole.ASSISTANT, "Answer in the fork", parentID=own_user.id,
+        )
+        own_plan = [{"id": "c", "content": "Step of the fork", "status": "in_progress", "priority": "medium"}]
+        await self._todo_write(fork_id, own_assistant.id, "todo-fork", [], own_plan)
+        await Todo.update(fork_id, [TodoInfo(**{**own_plan[0], "status": "pending"})])
+
+        await self._replay(client, fork_id, monkeypatch, "resend", copied[2].id)
+
+        assert await Todo.get_snapshot(fork_id) == []
+
+    @pytest.mark.asyncio
+    async def test_replay_keeps_the_plan_when_dropped_replies_did_not_write_it(
+        self, client, session_id, replay_history, monkeypatch,
+    ):
+        from flocks.session.features.todo import Todo, TodoInfo
+
+        user, assistant = replay_history
+        kept = [TodoInfo(id="kept", content="Plan made before", status="pending")]
+        await Todo.update(session_id, kept)
+
+        await self._replay(client, session_id, monkeypatch, "resend", user.id)
+
+        assert await Message.get(session_id, assistant.id) is None
+        assert await Todo.get_snapshot(session_id) == kept
+
+
 class TestSessionUtilities:
     """clear, abort, status, metrics, recent endpoints."""
 
@@ -3517,6 +3729,75 @@ class TestSessionContext:
         assert download.content == b"# Paper"
 
     @pytest.mark.asyncio
+    async def test_uploads_are_typed_read_and_previewed_by_their_content(
+        self,
+        client: AsyncClient,
+        session_id: str,
+    ):
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
+        uploads = {
+            "screenshot.txt": png,
+            "告警记录": "告警日志：主机外联可疑域名\n".encode("gbk"),
+            "photo.png": b"just text, not a picture\n",
+            "sample.exe": b"\x7fELF\x02\x01\x01\x00" + bytes(range(256)),
+        }
+        parts = []
+        for index, (name, body) in enumerate(uploads.items()):
+            staged = await client.post(
+                "/api/workspace/upload?purpose=chat",
+                files={"files": (name, body, "application/octet-stream")},
+            )
+            assert staged.status_code == status.HTTP_200_OK
+            result = staged.json()["uploaded"][0]
+            assert result.get("error") is None
+            parts.append({
+                "type": "file", "id": f"prt_content_{index}", "uploadID": result["uploadID"],
+                "mime": "application/octet-stream", "filename": name,
+            })
+        message = await client.post(
+            f"/api/session/{session_id}/message",
+            json={"parts": [{"type": "text", "text": "看看这些"}, *parts], "noReply": True},
+        )
+        assert message.status_code == status.HTTP_200_OK
+
+        history = await client.get(f"/api/session/{session_id}/message")
+        stored = {part["filename"]: part for item in history.json() for part in item["parts"] if part["type"] == "file"}
+        # The stored type is what the bytes are, not what the client said.
+        assert {name: part["mime"] for name, part in stored.items()} == {
+            "screenshot.txt": "image/png",
+            "告警记录": "text/plain",
+            "photo.png": "text/plain",
+            "sample.exe": "application/x-executable",
+        }
+
+        context = await client.get(f"/api/session/{session_id}/context")
+        files = {item["displayName"]: item for item in context.json()["contextFiles"]}
+        assert {name: (item["mimeType"], item["isTextFile"], item["previewStatus"]) for name, item in files.items()} == {
+            "screenshot.txt": ("image/png", False, "inline"),
+            "告警记录": ("text/plain", True, "text"),
+            "photo.png": ("text/plain", True, "text"),
+            "sample.exe": ("application/x-executable", False, "unsupported"),
+        }
+
+        def url(name: str, action: str) -> str:
+            return f"/api/session/{session_id}/context/files/{files[name]['resourceID']}/{action}"
+
+        text = await client.get(url("告警记录", "content"))
+        assert text.status_code == status.HTTP_200_OK
+        assert text.json()["content"] == "告警日志：主机外联可疑域名\n"
+        image = await client.get(url("screenshot.txt", "preview"))
+        assert image.status_code == status.HTTP_200_OK
+        assert image.headers["content-type"] == "image/png"
+        assert image.headers["x-content-type-options"] == "nosniff"
+        assert image.content == png
+        for name, action in [("photo.png", "preview"), ("sample.exe", "preview"), ("sample.exe", "content"),
+                             ("screenshot.txt", "content")]:
+            refused = await client.get(url(name, action))
+            assert refused.status_code == status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, (name, action)
+        metadata = await client.get(url("screenshot.txt", "metadata"))
+        assert metadata.json()["mimeType"] == "image/png"
+
+    @pytest.mark.asyncio
     async def test_prompt_async_preserves_upload_owner_for_background_binding(
         self,
         client: AsyncClient,
@@ -3779,6 +4060,138 @@ class TestSessionContext:
             f"/api/session/{session_id}/context/roots/{root_id}/list"
         )
         assert missing.status_code == status.HTTP_404_NOT_FOUND
+
+    @pytest.mark.asyncio
+    async def test_owner_outputs_folder_can_be_added_outside_project_roots(
+        self,
+        client: AsyncClient,
+        tmp_path,
+        monkeypatch,
+    ):
+        """INC-0C20C88B: an account's own outputs could not be added to Context.
+
+        The Windows service keeps the workspace in its data root
+        (``C:\\ProgramData\\FlocksPro\\data\\workspace``), outside the project
+        roots (the owner's profile and the service's home) and inside
+        FLOCKS_ROOT; the Context folder check refused both.
+        """
+        from flocks.session.files import session_outputs_root
+        from flocks.session.session import Session
+        from flocks.workspace.manager import WorkspaceManager
+
+        data_root = tmp_path / "ProgramData" / "FlocksPro" / "data"
+        home = tmp_path / "home"
+        home.mkdir()
+        monkeypatch.setenv("FLOCKS_ROOT", str(data_root))
+        monkeypatch.setenv("FLOCKS_WORKSPACE_DIR", str(data_root / "workspace"))
+        monkeypatch.setenv("FLOCKS_PROJECT_ROOTS", str(home))
+        monkeypatch.setattr(WorkspaceManager, "_instance", None)
+
+        created = await client.post("/api/session", json={"title": "outputs"})
+        assert created.status_code == status.HTTP_200_OK
+        session_id = created.json()["id"]
+        session = await Session.get_by_id(session_id)
+        outputs = session_outputs_root(session)
+        dated = outputs / "2026-11-30"
+        dated.mkdir(parents=True)
+        (dated / "chart.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+        (dated / "notes.md").write_text("bash output", encoding="utf-8")
+        (dated / ".cache").mkdir()
+
+        for folder in (outputs, dated):
+            added = await client.post(
+                f"/api/session/{session_id}/context/folders", json={"path": str(folder)},
+            )
+            assert added.status_code == status.HTTP_200_OK, added.text
+            root_id = added.json()["id"]
+            prefix = "" if folder == dated else "2026-11-30/"
+            listing = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/list",
+                params={"path": prefix.rstrip("/")},
+            )
+            assert listing.status_code == status.HTTP_200_OK
+            assert [item["name"] for item in listing.json()["items"]] == ["chart.svg", "notes.md"]
+            content = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/content",
+                params={"path": f"{prefix}notes.md"},
+            )
+            assert content.status_code == status.HTTP_200_OK
+            assert content.json()["content"] == "bash output"
+            preview = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/preview",
+                params={"path": f"{prefix}chart.svg"},
+            )
+            assert preview.status_code == status.HTTP_200_OK
+
+        context = await client.get(f"/api/session/{session_id}/context")
+        assert [(root["displayName"], root["status"]) for root in context.json()["roots"]] == [
+            ("outputs", "available"), ("2026-11-30", "available"),
+        ]
+
+        other_account = outputs.parents[1] / "someone-else" / "outputs"
+        other_account.mkdir(parents=True)
+        rejected = {
+            str(other_account): "outside the allowed roots",
+            str(data_root / "workspace"): "outside the allowed roots",
+            str(dated / ".cache"): "Hidden folders",
+        }
+        for path, detail in rejected.items():
+            response = await client.post(
+                f"/api/session/{session_id}/context/folders", json={"path": path},
+            )
+            assert response.status_code == status.HTTP_400_BAD_REQUEST, path
+            assert detail in response.json()["message"]
+
+    @pytest.mark.asyncio
+    async def test_outputs_folder_stops_opening_once_it_is_not_the_owners(
+        self,
+        client: AsyncClient,
+        tmp_path,
+        monkeypatch,
+    ):
+        """A Workspace outside FLOCKS_ROOT: a Context folder holding the
+        previous owner's outputs is refused by every entry point once the
+        Session owner's outputs are elsewhere (as after a takeover)."""
+        from flocks.session.files import session_outputs_root
+        from flocks.session.session import Session
+        from flocks.workspace.manager import WorkspaceManager
+
+        workspace = tmp_path / "workspace"
+        monkeypatch.setenv("FLOCKS_WORKSPACE_DIR", str(workspace))
+        monkeypatch.setattr(WorkspaceManager, "_instance", None)
+
+        created = await client.post("/api/session", json={"title": "outputs"})
+        assert created.status_code == status.HTTP_200_OK
+        session_id = created.json()["id"]
+        session = await Session.get_by_id(session_id)
+        outputs = session_outputs_root(session)
+        (outputs / "report.md").write_text("report", encoding="utf-8")
+        added = await client.post(
+            f"/api/session/{session_id}/context/folders", json={"path": str(outputs)},
+        )
+        assert added.status_code == status.HTTP_200_OK, added.text
+        root_id = added.json()["id"]
+        opened = await client.get(
+            f"/api/session/{session_id}/context/roots/{root_id}/content", params={"path": "report.md"},
+        )
+        assert opened.status_code == status.HTTP_200_OK
+
+        await Session.update(session.project_id, session_id, owner_username="taken-over-by")
+        moved = await Session.get_by_id(session_id)
+        assert session_outputs_root(moved) != outputs
+
+        context = await client.get(f"/api/session/{session_id}/context")
+        assert context.json()["roots"] == []
+        for endpoint, path in (("list", ""), ("content", "report.md"), ("preview", "report.md"), ("download", "report.md")):
+            response = await client.get(
+                f"/api/session/{session_id}/context/roots/{root_id}/{endpoint}", params={"path": path},
+            )
+            assert response.status_code == status.HTTP_400_BAD_REQUEST, endpoint
+        again = await client.post(
+            f"/api/session/{session_id}/context/folders", json={"path": str(outputs)},
+        )
+        assert again.status_code == status.HTTP_400_BAD_REQUEST
+        assert "own Workspace outputs" in again.json()["message"]
 
 
 class TestSessionContextRegressions:

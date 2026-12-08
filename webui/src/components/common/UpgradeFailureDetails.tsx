@@ -3,6 +3,7 @@ import { Check, Copy, XCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { EnterpriseUpgradeState } from '@/api/enterpriseUpgrade';
 import type { ReleaseUpdateOutcome } from '@/utils/releaseUpdate';
+import { copyText } from '@/utils/clipboard';
 
 /** Where an upgrade stopped and why: what somebody needs to act on it, or to pass it on. */
 export interface UpgradeFailure {
@@ -61,7 +62,8 @@ export default function UpgradeFailureDetails({ failure }: { failure: UpgradeFai
       logPath ? `${t('failure.logPath')}${logPath}` : '',
       hasLog ? logTail!.join('\n') : '',
     ].filter(Boolean).join('\n');
-    await navigator.clipboard?.writeText(text).then(() => {
+    // copyText also copies on a page opened as http://IP:port, where navigator.clipboard is undefined.
+    await copyText(text).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
     }).catch(() => {});

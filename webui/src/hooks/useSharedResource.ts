@@ -28,6 +28,8 @@ export interface SharedResource<T> {
   subscribe: (listener: () => void) => () => void;
   fetch: (options?: SharedResourceFetchOptions) => Promise<T>;
   invalidate: () => void;
+  /** Drop the data and any read in flight (e.g. it belongs to another signed-in account). */
+  clear: () => void;
   resetForTesting: () => void;
 }
 
@@ -188,6 +190,21 @@ export function createSharedResource<T>(options: CreateSharedResourceOptions<T>)
       generation += 1;
       lastStartedAt = 0;
       updateSnapshot({ updatedAt: 0 });
+    },
+    clear: () => {
+      // A read still in flight belongs to the old data: its generation no longer matches.
+      generation += 1;
+      inFlight = null;
+      inFlightGeneration = null;
+      lastStartedAt = 0;
+      snapshot = {
+        data: options.initialData,
+        loading: true,
+        error: null,
+        initialized: false,
+        updatedAt: 0,
+      };
+      emit();
     },
     resetForTesting: () => {
       inFlight = null;

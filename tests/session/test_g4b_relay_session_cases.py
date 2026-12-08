@@ -287,7 +287,8 @@ async def test_overflow_compaction_gives_up_after_three_attempts():
     assert [p["data"]["attempt"] for p in progress] == [1, 2, 3]
     on_error.assert_awaited_once()
     assert "3 compaction attempts" in on_error.await_args.args[0]
-    assert result.action in {"stop", "error"}
+    assert result.action == "error"
+    assert result.error == on_error.await_args.args[0]
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,11 @@ Flocks TUI expects Config format:
 
 import asyncio
 import copy
+import os
 import re
+import stat
+import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, Any, NamedTuple, Optional
@@ -265,6 +269,49 @@ class ToolFailurePreference(BaseModel):
         ...,
         alias="disableOnRepeatedFailure",
     )
+
+
+class SandboxEngineInfo(BaseModel):
+    """Whether this server's Docker can run the sandbox."""
+
+    state: str
+    version: Optional[str] = None
+    detail: Optional[str] = None
+
+
+class SandboxSetupInfo(BaseModel):
+    """Whether Docker can be installed from the settings page, and how a run stands."""
+
+    model_config = {"populate_by_name": True}
+
+    available: bool = False
+    state: str = "idle"
+    detail: Optional[str] = None
+    restarts_service: bool = Field(False, alias="restartsService")
+    restarting: bool = False
+
+
+class SandboxPreference(BaseModel):
+    """Sandbox mode and what it needs, as the settings page shows them."""
+
+    model_config = {"populate_by_name": True}
+
+    enabled: bool
+    visible: bool
+    engine: SandboxEngineInfo
+    image: str
+    image_state: str = Field(..., alias="imageState")
+    bundle_available: bool = Field(False, alias="bundleAvailable")
+    install_command: Optional[str] = Field(None, alias="installCommand")
+    start_command: Optional[str] = Field(None, alias="startCommand")
+    account: Optional[str] = None
+    setup: SandboxSetupInfo = Field(default_factory=SandboxSetupInfo)
+
+
+class SandboxPreferenceUpdate(BaseModel):
+    """Turn sandbox mode on or off."""
+
+    enabled: bool
 
 
 class DataRetentionUpdateRequest(BaseModel):
@@ -759,6 +806,241 @@ async def update_tool_failure_preference(
         log.error("config.tool_failure.update.error", {"error": str(e)})
         raise HTTPException(status_code=400, detail=str(e))
 
+
+
+# ---------------------------------------------------------------------------
+# sandbox — run tools in a Docker container instead of on the server
+# ---------------------------------------------------------------------------
+
+# Loading the packaged image takes seconds; pulling one can take minutes. With
+# the probes before and after and the trial container, a request stays under
+# the page's own wait (webui/src/api/sandboxConfig.ts).
+SANDBOX_IMAGE_PREPARE_TIMEOUT_S = 240.0
+SANDBOX_SMOKE_TIMEOUT_S = 45.0
+
+
+def _sandbox_refusal(code: str, message: str, reason: Optional[str] = None) -> HTTPException:
+    """Why sandbox mode was not turned on.
+
+    ``code`` is what the page words in the reader's language; ``reason`` is
+    Docker's own line, shown beside it as it is.
+    """
+    detail: Dict[str, Any] = {"code": code, "message": message}
+    if reason:
+        detail["reason"] = reason
+    return HTTPException(status_code=409, detail=detail)
+
+
+async def _sandbox_state():
+    """The sandbox configuration in effect and what this server's Docker says of it."""
+    from flocks.sandbox.config import resolve_sandbox_config_for_agent
+    from flocks.sandbox.engine import probe_sandbox_engine
+    from flocks.sandbox.setup import setup_status
+    from flocks.updater.deploy import is_managed_deployment
+
+    config = await Config.get()
+    config_data = config.model_dump(by_alias=True, exclude_none=True)
+    sandbox = resolve_sandbox_config_for_agent(config_data)
+    probe = await probe_sandbox_engine(sandbox.docker.image)
+    # On Linux a Docker that is installed and not answering is started with one
+    # command; elsewhere (Docker Desktop) there is no one line to give.
+    start_command = (
+        "sudo systemctl start docker"
+        if probe.state == "not_running" and sys.platform.startswith("linux")
+        else None
+    )
+    setup = await setup_status(probe.state, probe.account, probe.bundle_available)
+    enabled = sandbox.mode == "on"
+    preference = SandboxPreference(
+        enabled=enabled,
+        # A managed install offers sandbox mode on Linux only. One that has it on anyway (turned on
+        # before, or carried over in flocks.json) keeps the switch: it is still in effect, and this is
+        # the one place it is seen and turned off.
+        visible=enabled or sys.platform.startswith("linux") or not is_managed_deployment(),
+        engine=SandboxEngineInfo(state=probe.state, version=probe.version, detail=probe.detail),
+        image=sandbox.docker.image,
+        imageState=probe.image_state,
+        bundleAvailable=probe.bundle_available,
+        installCommand=probe.install_command,
+        startCommand=start_command,
+        account=probe.account,
+        setup=SandboxSetupInfo(
+            available=setup.available,
+            state=setup.state,
+            detail=setup.detail,
+            restartsService=setup.restarts_service,
+            restarting=setup.restarting,
+        ),
+    )
+    return sandbox, preference
+
+
+async def _sandbox_preference() -> SandboxPreference:
+    return (await _sandbox_state())[1]
+
+
+def _restore_config_file(path: Path, original: Optional[bytes], mode: Optional[int]) -> None:
+    """Put flocks.json back exactly as it was before a write that did not take.
+
+    Its bytes and its permissions: the file holds keys, and a copy written the
+    plain way would be one every account on the machine can read. The copy is
+    made as the writer makes its own (private from the start), given the mode
+    the file had, then moved into place.
+    """
+    if original is None:
+        if path.exists():
+            path.unlink()
+    else:
+        fd, temporary = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp", prefix=".flocks_")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(original)
+            if mode is not None:
+                os.chmod(temporary, mode)
+            os.replace(temporary, str(path))
+        except Exception:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+    Config.clear_cache()
+
+
+@router.get(
+    "/sandbox",
+    response_model=SandboxPreference,
+    summary="Get sandbox mode and Docker status",
+)
+async def get_sandbox_preference(_admin: object = Depends(require_admin)) -> SandboxPreference:
+    """Return whether sandbox mode is on and whether this server's Docker can run it."""
+    try:
+        return await _sandbox_preference()
+    except Exception as e:
+        log.error("config.sandbox.get.error", {"error": str(e)})
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post(
+    "/sandbox/setup",
+    response_model=SandboxPreference,
+    status_code=202,
+    summary="Install the packaged Docker for sandbox mode",
+)
+async def start_sandbox_setup(_admin: object = Depends(require_admin)) -> SandboxPreference:
+    """Have the Docker the offline package carries installed on this server.
+
+    Returns once the install is under way; ``GET /sandbox`` follows it in
+    ``setup``. Only where the server can have it done: it runs as root, or
+    root left the helper for its account (``flocks/sandbox/setup.py``).
+    """
+    from flocks.sandbox.setup import SetupRunning, SetupUnavailable, start_setup
+
+    _sandbox, current = await _sandbox_state()
+    if current.engine.state == "ready":
+        raise _sandbox_refusal("setup_not_needed", "Docker is usable on this server already.")
+    try:
+        await start_setup(current.engine.state, current.account, current.bundle_available)
+    except SetupRunning as e:
+        raise _sandbox_refusal("setup_running", str(e))
+    except SetupUnavailable as e:
+        raise _sandbox_refusal("setup_unavailable", str(e))
+    except OSError as e:
+        log.error("config.sandbox.setup.error", {"error": str(e)})
+        raise _sandbox_refusal("setup_unavailable", "The install could not be asked for.", str(e))
+    # Answered from what was just seen, without asking Docker again: the install may restart this
+    # service within the second, and the answer should be out by then.
+    current.setup = SandboxSetupInfo(
+        available=current.setup.available, state="running", restartsService=current.setup.restarts_service)
+    return current
+
+
+@router.patch(
+    "/sandbox",
+    response_model=SandboxPreference,
+    summary="Turn sandbox mode on or off",
+)
+async def update_sandbox_preference(
+    request: SandboxPreferenceUpdate,
+    _admin: object = Depends(require_admin),
+) -> SandboxPreference:
+    """Write ``sandbox.mode`` in flocks.json; the rest of the section stays.
+
+    Turning it on first makes sure a sandbox can run here: Docker answers, the
+    image is on the machine (loaded from the offline package, else pulled) and
+    one throwaway container runs with the options the configuration gives the
+    real one. With sandbox mode on, a tool whose sandbox cannot be prepared is
+    refused, so a server that cannot run one would be left with tools that
+    only fail.
+
+    The mode in effect comes from every configuration source merged; when one
+    that takes precedence over flocks.json sets it, the write would change
+    nothing, so it is undone and the request refused.
+    """
+    from flocks.sandbox.docker import ensure_docker_image
+    from flocks.sandbox.engine import docker_reason, smoke_test_sandbox
+    from flocks.server.config_mutation import GLOBAL_CONFIG_MUTATION_LOCK
+
+    # The files as they are now, not as they were when the configuration was
+    # last loaded: the write below takes flocks.json fresh from disk, and what
+    # is checked here has to be what that write puts into effect (an image or
+    # a network edited in by hand since).
+    Config.clear_cache()
+    if request.enabled:
+        # Outside the configuration lock: preparing the image can take minutes.
+        sandbox, current = await _sandbox_state()
+        if current.engine.state != "ready":
+            raise _sandbox_refusal(
+                "engine_unavailable",
+                f"Docker is not usable on this server ({current.engine.state}).",
+                current.engine.detail,
+            )
+        try:
+            await ensure_docker_image(current.image, timeout_s=SANDBOX_IMAGE_PREPARE_TIMEOUT_S)
+        except Exception as e:
+            log.warn("config.sandbox.image_unavailable", {"image": current.image, "error": str(e)})
+            reason = docker_reason(str(e)) or type(e).__name__
+            raise _sandbox_refusal(
+                "image_unavailable",
+                f"Sandbox image {current.image} is not available: {reason}",
+                reason,
+            )
+        failure = await smoke_test_sandbox(sandbox.docker, timeout_s=SANDBOX_SMOKE_TIMEOUT_S)
+        if failure:
+            log.warn("config.sandbox.smoke_failed", {"image": current.image, "error": failure})
+            raise _sandbox_refusal(
+                "smoke_failed",
+                f"Docker could not run a sandbox container: {failure}",
+                failure,
+            )
+
+    wanted = "on" if request.enabled else "off"
+    try:
+        async with GLOBAL_CONFIG_MUTATION_LOCK.hold():
+            path = ConfigWriter._get_config_path()
+            original = path.read_bytes() if path.exists() else None
+            mode = stat.S_IMODE(path.stat().st_mode) if original is not None else None
+            data = ConfigWriter._read_raw()
+            existing = data.get("sandbox")
+            section = dict(existing) if isinstance(existing, dict) else {}
+            section["mode"] = wanted
+            data["sandbox"] = section
+            ConfigWriter._write_raw(data)
+            result = await _sandbox_preference()
+            if result.enabled != request.enabled:
+                _restore_config_file(path, original, mode)
+                raise _sandbox_refusal(
+                    "overridden",
+                    f"sandbox.mode stays {'on' if result.enabled else 'off'}: a configuration that takes "
+                    f"precedence over {path.name} sets it (config.json beside it, FLOCKS_CONFIG or "
+                    "FLOCKS_CONFIG_CONTENT). Change it there.",
+                )
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.error("config.sandbox.update.error", {"error": str(e)})
+        raise HTTPException(status_code=400, detail=str(e))
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
+import shutil
+from urllib.parse import urlsplit
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -18,10 +21,11 @@ from flocks.project.project import (
     Project,
     ProjectDeletionError,
     ProjectInfo,
+    ProjectReference,
     ProjectNameConflictError,
     ProjectPathConflictError,
 )
-from flocks.server.auth import require_user
+from flocks.server.auth import is_local_request, require_user
 from flocks.session.policy import SessionPolicy
 from flocks.session.session import Session, SessionInfo
 from flocks.utils.log import Log
@@ -36,11 +40,15 @@ class ProjectUpdateRequest(BaseModel):
     """Editable project properties."""
 
     name: str
+    description: Optional[str] = None
+    references: Optional[List[ProjectReference]] = None
 
 
 class ProjectCreateRequest(BaseModel):
     """Register an existing project directory."""
 
+    description: Optional[str] = None
+    references: Optional[List[ProjectReference]] = None
     worktree: str
     name: Optional[str] = None
     scope: str = Field(WORKBENCH_PROJECT_SCOPE, pattern=PROJECT_SCOPE_PATTERN)
@@ -177,16 +185,26 @@ async def create_project(request: Request, payload: ProjectCreateRequest):
     """Register an existing directory without writing project database rows."""
 
     user = require_user(request)
+    if any(not Path(ref.path).is_absolute() for ref in payload.references or []):
+        raise HTTPException(status_code=400, detail="Context paths must be absolute")
     try:
         return await Project.create(
             owner_id=user.id,
             name=payload.name,
             worktree=payload.worktree,
             scope=payload.scope,
+            description=payload.description,
+            references=payload.references,
         )
     except ProjectPathConflictError as exc:
         if exc.project.scope != payload.scope:
             raise HTTPException(status_code=409, detail="该目录已在另一工作区登记，请选择其他目录") from exc
+        if (payload.description is not None or payload.references is not None) and (
+            exc.project.description != (payload.description or "")
+            or exc.project.references != (payload.references or [])
+            or exc.project.name != payload.name
+        ):
+            raise HTTPException(status_code=409, detail="A different project already uses this directory") from exc
         return exc.project
     except ProjectNameConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -195,6 +213,65 @@ async def create_project(request: Request, payload: ProjectCreateRequest):
     except Exception as exc:
         log.error("project.create.error", {"error": str(exc)})
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/workspace-root")
+async def workspace_root(request: Request):
+    from flocks.workspace.manager import WorkspaceManager
+
+    require_user(request)
+    workspace = WorkspaceManager.get_instance().get_workspace_dir().resolve()
+    preferred = (workspace / "projects").resolve()
+    roots = Project.allowed_roots()
+    parent = preferred if any(preferred.is_relative_to(root) for root in roots) else next(iter(roots), None)
+    return {"path": str(workspace), "projectParent": str(parent) if parent else None}
+
+
+class PickerRequest(BaseModel):
+    kind: Literal["folder", "file"]
+
+
+@router.post("/choose-path")
+async def choose_path(request: Request, payload: PickerRequest):
+    """A local administrator may open the server desktop's native picker."""
+    user = require_user(request)
+    origin = urlsplit(request.headers.get("origin", ""))
+    if not is_local_request(request) or user.role != "admin" or origin.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        raise HTTPException(status_code=403, detail="Local desktop picker unavailable")
+    folder = payload.kind == "folder"
+    if sys.platform == "darwin":
+        args = ["osascript", "-e", f"POSIX path of (choose {payload.kind})"]
+    elif sys.platform == "win32":
+        dialog = "FolderBrowserDialog" if folder else "OpenFileDialog"
+        field = "SelectedPath" if folder else "FileName"
+        script = (
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); Add-Type -AssemblyName System.Windows.Forms; "
+            f"$d=New-Object System.Windows.Forms.{dialog}; if ($d.ShowDialog() -eq 'OK') {{ [Console]::Write($d.{field}) }}"
+        )
+        args = ["powershell.exe", "-NoProfile", "-STA", "-Command", script]
+    elif shutil.which("zenity"):
+        args = ["zenity", "--file-selection"] + (["--directory"] if folder else [])
+    elif shutil.which("kdialog"):
+        args = ["kdialog", "--getexistingdirectory" if folder else "--getopenfilename"]
+    else:
+        raise HTTPException(status_code=503, detail="Desktop picker unavailable")
+    try:
+        proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Desktop picker unavailable") from exc
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=408, detail="Desktop picker timed out") from exc
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if proc.returncode and (b"(-128)" in stderr or (proc.returncode == 1 and not stderr.strip())):
+        return {"path": ""}
+    if proc.returncode:
+        raise HTTPException(status_code=503, detail="Desktop picker unavailable")
+    return {"path": stdout.decode("utf-8").rstrip("\r\n")}
 
 
 @router.get("/current", response_model=ProjectInfo, summary="Get current project")
@@ -302,15 +379,20 @@ async def browse_project_folders(
     )
 
 
-@router.patch("/{project_id}", response_model=ProjectInfo, summary="Rename project")
+@router.patch("/{project_id}", response_model=ProjectInfo, summary="Update project settings")
 async def update_project(project_id: str, payload: ProjectUpdateRequest, request: Request):
     user = require_user(request)
     if not payload.name or not payload.name.strip():
         # Project.update raises a plain ValueError for this, which the handler
         # below maps to 404; a blank name is a client error, not a missing project.
         raise HTTPException(status_code=400, detail="Project name cannot be empty")
+    if any(not Path(ref.path).is_absolute() for ref in payload.references or []):
+        raise HTTPException(status_code=400, detail="Project references require absolute paths")
     try:
-        return await Project.update(project_id, owner_id=user.id, name=payload.name)
+        return await Project.update(
+            project_id, owner_id=user.id, name=payload.name,
+            description=payload.description, references=payload.references,
+        )
     except ProjectNameConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProjectDeletionError as exc:

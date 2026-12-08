@@ -99,6 +99,9 @@ class TestSubagents:
         assert agent.mode == "subagent"
         assert agent.delegatable is True
         assert agent.hidden is False
+        # Delegated work writes files, runs commands and delegates further.
+        assert {"read", "write", "bash", "delegate_task"} <= set(agent.tools)
+        assert "tool_search" not in agent.tools
 
     @pytest.mark.asyncio
     async def test_prometheus_agent(self):

@@ -33,16 +33,15 @@ vi.mock('@ext/registry', () => ({ default: registryMock }));
 vi.mock('@/components/common/InstallationResultBanner', () => ({ InstallationResultBanner: () => null }));
 vi.mock('@/contexts/AuthContext', () => ({ useAuth }));
 vi.mock('@/contexts/ProductNameContext', () => ({
-  useProductName: () => ({ productName: 'Flocks', configuredDisplayName: null, faviconUrl: '/favicon.svg', hasCustomFavicon: false, loading: false }),
+  useProductName: () => ({ productName: 'Flocks', configuredDisplayName: null, faviconUrl: '/favicon.svg', hasCustomFavicon: false, loading: false, setPageTitle: () => undefined }),
 }));
 vi.mock('@/hooks/useWebUIContractPages', () => ({
   useWebUIContractPages: () => ({ pages: [], workspaces: [], loading: false, error: null, refetch: vi.fn() }),
 }));
+// The app wraps the layout in its toast provider; the scene pin menu in the header uses it.
+vi.mock('@/components/common/Toast', () => ({ useToast: () => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() }) }));
 vi.mock('@/hooks/useSceneSuiteUpdates', () => ({ useSceneSuiteUpdates: () => ({ hasUnseenSuites: false }) }));
 vi.mock('@/hooks/useTasks', () => ({ useTaskDashboard: () => ({ counts: null }) }));
-vi.mock('@/hooks/useTokenPolicyNotice', () => ({
-  useTokenPolicyNotice: () => ({ ready: true, notice: null, close: vi.fn(), onPresented: vi.fn() }),
-}));
 vi.mock('@/hooks/useLayoutOpenTabs', () => ({ useLayoutOpenTabs: () => { const [v, s] = React.useState<any[]>([]); return [v, s]; } }));
 vi.mock('@/hooks/useWorkspacePageOrders', () => ({ useWorkspacePageOrders: () => ({ apply: (_id: string, items: any[]) => items }) }));
 vi.mock('./SessionHistoryPanel', () => ({ default: () => <div data-testid="history-panel" /> }));

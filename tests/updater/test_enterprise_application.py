@@ -193,7 +193,7 @@ async def test_ea1b_none_while_the_hosts_identifier_cannot_be_read(machine: Path
         raise MachineIdUnreadable("ioreg 没有给出 IOPlatformUUID（退出码 1）")
 
     monkeypatch.setattr(application, "machine_names", unreadable)
-    with pytest.raises(enterprise.EnterpriseUpgradeError, match="读不到这台机器的标识"):
+    with pytest.raises(enterprise.EnterpriseUpgradeError, match="机器标识读取失败"):
         await application.apply(dict(FORM), "admin")
     assert seen == [] and await Storage.get("console:upgrade_request_pending") is None
 
@@ -236,7 +236,7 @@ async def test_ea2_the_listing(machine: Path, monkeypatch: pytest.MonkeyPatch):
     console(monkeypatch, slow)
     monkeypatch.setattr(application, "_REFRESH_SECONDS", 0.1)
     listing = await application.applications()
-    assert [item["status"] for item in listing["items"]] == ["approved", "rejected"] and "太慢" in listing["note"]
+    assert [item["status"] for item in listing["items"]] == ["approved", "rejected"] and "响应超时" in listing["note"]
 
 
 async def test_ea3_withdrawal(machine: Path, monkeypatch: pytest.MonkeyPatch):
@@ -764,7 +764,7 @@ async def test_ea8c_a_patch_for_another_token_changes_nothing(machine: Path, hea
     (httpx.Response(401), "云账号登录已失效", True),
     (httpx.Response(403), "HTTP 403", False),
     (httpx.Response(502), "HTTP 502", False),
-    (httpx.Response(200, content=b"<html>not json</html>"), "读不懂", False),
+    (httpx.Response(200, content=b"<html>not json</html>"), "无法识别", False),
 ])
 async def test_ea8d_what_console_says_is_said(machine: Path, heartbeats, monkeypatch: pytest.MonkeyPatch, answer, said, forgets):
     _lapsed_licence(machine)
@@ -809,7 +809,7 @@ async def test_ea8f_nothing_to_sync_or_nobody_to_ask(machine: Path, heartbeats, 
 
     with monkeypatch.context() as patched:
         patched.delenv("FLOCKS_CONSOLE_BASE_URL")
-        with pytest.raises(enterprise.EnterpriseUpgradeError, match="没有配置 Console"):
+        with pytest.raises(enterprise.EnterpriseUpgradeError, match="未配置 Console 地址"):
             await application.sync_licence()
 
     with monkeypatch.context() as patched:
@@ -828,7 +828,7 @@ async def test_ea8g_a_file_that_cannot_be_written_is_said(machine: Path, heartbe
     heartbeats(lambda r: httpx.Response(200, json={"ok": True, "license_patch": _renewal(licence)}))
     os.chmod(licence.parent, 0o500)
     try:
-        with pytest.raises(enterprise.EnterpriseUpgradeError, match="写不进"):
+        with pytest.raises(enterprise.EnterpriseUpgradeError, match="写入本机授权文件失败"):
             await application.sync_licence()
     finally:
         os.chmod(licence.parent, 0o700)

@@ -79,4 +79,23 @@ describe('hubAPI.installStream', () => {
     const { hubAPI } = await import('./hub');
     await expect(hubAPI.installStream('component', 'scene', vi.fn())).rejects.toThrow('HTTP 502');
   });
+
+  it('treats a stream that ends without its closing event as an unknown result', async () => {
+    const chunk = new TextEncoder().encode(
+      'data: {"event":"start","id":"demo","type":"component","name":"Demo","total":1}\n\n',
+    );
+    const reader = {
+      read: vi.fn()
+        .mockResolvedValueOnce({ done: false, value: chunk })
+        .mockResolvedValueOnce({ done: true, value: undefined }),
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, body: { getReader: () => reader } }) as unknown as Response));
+    const { hubAPI, HUB_STREAM_INCOMPLETE } = await import('./hub');
+    const onProgress = vi.fn();
+
+    const failure = await hubAPI.installStream('component', 'demo', onProgress).catch((error: unknown) => error);
+
+    expect(onProgress).toHaveBeenCalledTimes(1);
+    expect((failure as { detail?: { code?: string } }).detail?.code).toBe(HUB_STREAM_INCOMPLETE);
+  });
 });

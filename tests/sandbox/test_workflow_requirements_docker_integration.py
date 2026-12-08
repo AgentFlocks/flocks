@@ -30,7 +30,7 @@ def _docker_test_enabled() -> bool:
 
 
 @pytest.mark.asyncio
-async def test_real_docker_workflow_requirements_install_and_marker_cache() -> None:
+async def test_real_docker_workflow_requirements_install_and_marker_cache(monkeypatch) -> None:
     """Requirements should install in container and reuse marker cache."""
     if not _docker_test_enabled():
         pytest.skip("Set FLOCKS_RUN_DOCKER_TEST=1 to run real Docker integration test")
@@ -71,6 +71,12 @@ async def test_real_docker_workflow_requirements_install_and_marker_cache() -> N
                 }
             },
         }
+
+        # The runner decides sandbox or host from the server's own
+        # configuration (sandbox.mode), not from what the tool context carries.
+        from flocks.workflow import runner as workflow_runner
+
+        monkeypatch.setattr(workflow_runner, "_load_config_data", lambda: dict(config_data))
 
         try:
             sandbox_ctx = await resolve_sandbox_context(

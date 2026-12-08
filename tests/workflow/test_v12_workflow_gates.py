@@ -119,6 +119,32 @@ def test_python_node_is_refused_when_the_gate_denies_it(hook_pipeline) -> None:
     assert [entry["outcome"]["status"] for entry in recorder.after] == ["deny"]
 
 
+def test_python_node_gate_is_told_the_sandbox_its_code_runs_in(hook_pipeline, monkeypatch, tmp_path) -> None:
+    """sandbox.mode picks a sandbox for the node's code where the tool context names none: the gate
+    is told the code runs in it, and where. Refused at the gate here, so no container is started."""
+    from flocks.workflow import runner as runner_module
+
+    recorder = _Recorder(deny={WORKFLOW_CODE_TOOL_NAME})
+    hook_pipeline.register("test-recorder", recorder, order=1)
+    workflow = {"start": "p", "nodes": [{"id": "p", "type": "python", "code": "outputs['x'] = 1"}], "edges": []}
+
+    on_the_host = _run(workflow)
+    sandbox = {
+        "container_name": "not-started", "workspace_dir": str(tmp_path / "sandbox"),
+        "container_workdir": "/workspace", "workspace_access": "rw", "agent_workspace_dir": str(tmp_path),
+    }
+    monkeypatch.setattr(runner_module, "resolve_python_sandbox", lambda _tool_context: dict(sandbox))
+    in_a_sandbox = _run(workflow)
+
+    assert (on_the_host.status, in_a_sandbox.status) == ("FAILED", "FAILED")
+    told = [entry["tool_execution"]["tool"] for entry in recorder.before]
+    assert [(tool["name"], tool["sandboxed"]) for tool in told] == [
+        (WORKFLOW_CODE_TOOL_NAME, False), (WORKFLOW_CODE_TOOL_NAME, True),
+    ]
+    assert told[1]["working_dir"] == str(tmp_path / "sandbox")
+    assert told[0]["working_dir"] != told[1]["working_dir"]
+
+
 def test_python_node_outcome_reaches_the_after_stage(hook_pipeline) -> None:
     recorder = _Recorder()
     hook_pipeline.register("test-recorder", recorder, order=1)

@@ -1,6 +1,7 @@
+import { useState } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { FileListActions, FileListRow, FileListTable, PreviewPanelHeader, WorkspaceFileSplit } from './WorkspaceFileView';
+import { FILE_LIST_WINDOW_FROM, FileListActions, FileListRow, FileListRows, FileListTable, PreviewPanelHeader, WorkspaceFileSplit } from './WorkspaceFileView';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -181,5 +182,84 @@ describe('file view presentation', () => {
     expect(screen.getByTitle('notes.md').parentElement).toHaveClass('px-4', 'py-2.5', 'border-b');
     expect(screen.getByText('24 B').parentElement).toHaveClass('px-4', 'py-1.5', 'bg-gray-50');
     expect(screen.getByRole('button', { name: 'Download' })).toBeInTheDocument();
+  });
+});
+
+describe('FileListRows', () => {
+  const ROW = 39;
+  const VIEWPORT = 390;
+  const fileNames = (count: number) => Array.from({ length: count }, (_, index) => `report-${String(index).padStart(5, '0')}.md`);
+
+  function Listing({ count, onOpen }: { count: number; onOpen?: (name: string) => void }) {
+    const [scroll, setScroll] = useState<HTMLDivElement | null>(null);
+    return <div ref={setScroll} data-testid="scroll">
+      <FileListTable header={<th>Name</th>}>
+        <FileListRows items={fileNames(count)} rowKey={name => name} scrollElement={scroll}>
+          {(name, row) => <FileListRow {...row} key={name} onClick={() => onOpen?.(name)}><td>{name}</td></FileListRow>}
+        </FileListRows>
+      </FileListTable>
+    </div>;
+  }
+
+  const fileRows = () => screen.getAllByRole('row').filter(row => row.textContent?.startsWith('report-'));
+  const spacerHeights = () => [...document.querySelectorAll<HTMLElement>('tr[aria-hidden="true"] > td')].map(cell => cell.style.height);
+
+  beforeEach(() => {
+    // jsdom lays nothing out: give the scroll area and the rows the sizes the list has in a browser.
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === 'scroll') return VIEWPORT;
+      return this.tagName === 'TR' && this.dataset.index !== undefined ? ROW : 0;
+    });
+  });
+
+  function scrollTo(top: number) {
+    const scroll = screen.getByTestId('scroll');
+    Object.defineProperty(scroll, 'scrollTop', { configurable: true, value: top });
+    fireEvent.scroll(scroll);
+  }
+
+  it('renders every row of an ordinary directory', () => {
+    render(<Listing count={200} />);
+    expect(fileRows()).toHaveLength(200);
+    expect(spacerHeights()).toEqual([]);
+  });
+
+  it('keeps only the rows around the viewport of a directory of thousands of files', () => {
+    const onOpen = vi.fn();
+    render(<Listing count={6000} onOpen={onOpen} />);
+    // Opening this directory used to put 6000 rows in the page: seconds to draw, and again for every re-sort.
+    const first = fileRows();
+    expect(first.length).toBeLessThan(40);
+    expect(first[0]).toHaveTextContent('report-00000.md');
+    expect(first[0]).toHaveAttribute('aria-rowindex', '2');
+    const [before, after] = spacerHeights();
+    expect(before).toBe('0px');
+    // The scroll height is that of all 6000 rows, so the scrollbar still spans the directory.
+    expect(parseInt(after, 10) + first.length * ROW).toBe(6000 * ROW);
+
+    scrollTo(3000 * ROW);
+    const middle = fileRows();
+    expect(middle.length).toBeLessThan(40);
+    expect(screen.queryByText('report-00000.md')).not.toBeInTheDocument();
+    expect(screen.getByText('report-03000.md')).toBeInTheDocument();
+    const [above, below] = spacerHeights().map(height => parseInt(height, 10));
+    expect(above + middle.length * ROW + below).toBe(6000 * ROW);
+    expect(above).toBe(Number(middle[0].dataset.index) * ROW);
+    fireEvent.click(screen.getByText('report-03000.md'));
+    expect(onOpen).toHaveBeenCalledWith('report-03000.md');
+
+    scrollTo(6000 * ROW - VIEWPORT);
+    expect(screen.getByText('report-05999.md')).toBeInTheDocument();
+    expect(spacerHeights()[1]).toBe('0px');
+  });
+
+  it('starts keeping a window when a reloaded directory has grown past the limit', () => {
+    const { rerender } = render(<Listing count={20} />);
+    expect(fileRows()).toHaveLength(20);
+    rerender(<Listing count={FILE_LIST_WINDOW_FROM} />);
+    expect(fileRows().length).toBeLessThan(40);
+    rerender(<Listing count={20} />);
+    expect(fileRows()).toHaveLength(20);
+    expect(spacerHeights()).toEqual([]);
   });
 });

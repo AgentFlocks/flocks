@@ -11,6 +11,7 @@ from urllib.parse import urlencode, quote
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -250,7 +251,7 @@ async def _request(
             "X-Auth-Token": cfg.token,
         }
 
-    connector = aiohttp.TCPConnector(ssl=cfg.verify_ssl)
+    connector = aiohttp.TCPConnector(ssl=aiohttp_ssl(cfg.verify_ssl))
     async with aiohttp.ClientSession(connector=connector) as session:
         req_kwargs: dict[str, Any] = {
             "headers": headers,

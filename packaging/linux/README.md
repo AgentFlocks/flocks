@@ -11,6 +11,7 @@
 - [文件](#文件)
 - [怎么构建](#怎么构建)
 - [装到机器上是什么样](#装到机器上是什么样)
+- [沙箱模式要用的 Docker 和镜像](#沙箱模式要用的-docker-和镜像)
 - [旧数据怎么带过来](#旧数据怎么带过来)
 - [装到指定目录（FLOCKS_OFFLINE_BASE）](#装到指定目录flocks_offline_base)
 - [和原来的升级方式是什么关系](#和原来的升级方式是什么关系)
@@ -33,6 +34,10 @@
 | `installer/relocate.py` | 构建时 `scan` 出 venv 和 `tools/` 里写死构建路径的文件，写成 `installer/relocate.list`；装到别的目录时 `apply` 按清单改写 |
 | `smoke-test.sh` | 在模拟的客户内网里（见下文「在 Docker 里模拟客户内网」，`SMOKE_NETWORK=none` 改成完全无网络）用一次性容器装一遍（镜像默认是 `build_image`，也就是支持的最老系统），检查：包里所有二进制过 `glibc_floor`、cryptography 的原生模块能加载、env 里有 `UV_NO_SYNC=1`、以服务用户和服务环境执行技能用的 `uv run python -c ...` 不触发重建和下载、装在非默认端口（默认 5273，`SMOKE_PORT` 可改）、建管理员、不带变量重跑安装包要沿用端口、`SMOKE_INIT=systemd` 时验 systemd / firewalld / 模拟重启、`FLOCKS_OFFLINE_SKIP_START=1` 只装不启动；`SMOKE_BASE=/data` 时整套检查换成基目录布局跑（基目录挂一个单独的卷，像独立数据盘），另外验 `/opt/flocks` 下什么都没建、venv 里不再有 `/opt/flocks`、不带变量重跑能找到原目录、目录不存在 / 在 `/var/tmp` 下 / 换到另一个基目录都被拒绝。另外：env 是 source 模式且没有离线开关、安装根下没有 `bundle/`；重跑把老包留下的离线 env 切回在线；装过本包不带的组件（`run/*-bundle-installed.json` 在）和受外部管理进程托管（`config/deployment.json` 写着 managed）的实例都拒绝覆盖、什么都不动；已装版本更新时拒绝覆盖、上次在线升级没完成时放行恢复并改回版本标记，输出 PASS/FAIL |
 | `intranet-sim.sh` / `intranet-allowlist.txt` | 模拟客户内网：被测容器只能访问离线安装手册里给服务器放行的地址，其余域名解析不了、其余地址和端口连不上 |
+| `sandbox/build-sandbox-bundle.sh` | 做安装包里的 `sandbox/`：Docker 静态程序和沙箱默认镜像，版本和摘要钉在 `versions.manifest.json` 的 `sandbox` 段，下载后逐个核对。不需要 Docker，也不要求构建机和目标是同一种架构；`build-offline-run.sh` 会调它，企业版的发布包也用它 |
+| `sandbox/export_image.py` | 按摘要从镜像仓库取镜像，写成 `docker load` 能导入的归档（不经过本机 Docker，不动本机的镜像和标签）；`resolve` 子命令打印一个标签各架构的摘要，升级镜像时用 |
+| `sandbox/install-docker.sh` / `sandbox/docker.service` | 随包带到客户机器上的安装脚本（root）：机器上没有 Docker 时装上自带的并注册成 systemd 的 docker 服务，把运行 Flocks 的账号加进 docker 组，导入镜像，试跑一个容器；`--check` 只看不改 |
+| `sandbox/test-install-docker.sh` | 在断网、跑着 systemd 的容器里把上面的安装脚本走一遍，输出 PASS/FAIL：`test-install-docker.sh <sandbox 目录> <镜像>` |
 | `verify-install.sh` | 在装好的真机上跑的验收脚本（root）：布局（从 `/usr/local/bin/flocks` 读出装在哪，默认布局和基目录布局都认）、systemd、firewalld、建管理员/登录、env 没有离线开关、`--rerun` 重复执行安装包，输出 PASS/FAIL。`--port` 默认读机器上的 `FLOCKS_PORT`（`--rerun` 会把它作为显式端口传给安装脚本，写死 5173 会把 5273 的实例悄悄挪走）；不传 `--admin-pass` 时用包内 Python 的 `secrets` 生成随机密码（原来的 `tr </dev/urandom \| head -c 16` 在 `pipefail` 下必定 exit 141） |
 
 CI：`.github/workflows/linux-offline-run.yml` 在 x86_64（`ubuntu-latest`）和 aarch64（`ubuntu-24.04-arm`）两个原生 runner 上各起一个 RHEL 8.10（UBI 8.10）容器构建，手动触发上传两个 artifact，发布 Release 时把 `flocks-offline-x86_64.run`、`flocks-offline-aarch64.run` 挂到 Release 资产；交付给客户时改名成说明书写死的 `flocks-offline.run`。
@@ -71,6 +76,7 @@ docker run --rm -it -v "$PWD":/src -v ~/.cache/flocks-offline-build:/root/.cache
 /opt/flocks/tools/{python,node,uv}     运行时，root 所有
 /opt/flocks/flocks                      仓库副本 + .venv + webui/dist，flocks 用户所有（升级要写它）
 /opt/flocks/cache/uv                    构建机的 uv 缓存，UV_OFFLINE=1 时兜底
+/opt/flocks/sandbox                     沙箱模式要用的 Docker 静态程序、沙箱镜像和安装脚本（见下文），root 所有
 /opt/flocks/installer, versions.json    这次安装用的脚本和版本信息
 /etc/flocks/flocks.env                  服务环境变量；改 IP/端口/控制台地址就改它然后 systemctl restart flocks
 /etc/systemd/system/flocks.service      oneshot + RemainAfterExit，ExecStart=flocks start，ExecStop=flocks stop
@@ -93,6 +99,40 @@ docker run --rm -it -v "$PWD":/src -v ~/.cache/flocks-offline-build:/root/.cache
 systemd 用 oneshot 而不是把 `service-daemon` 放前台，是因为在线升级的 `restart_handoff` 会先 `stop_all` 再自己拉起新的 `flocks start`；前台模式下主进程一退 systemd 会连 handoff 一起杀掉。oneshot 下 `systemctl status` 只能看到 active (exited)，看进程用 `sudo flocks status`。
 
 调试用的环境变量（客户不需要）：`FLOCKS_OFFLINE_DRY_RUN=1` 只打印计划；`FLOCKS_OFFLINE_SKIP_SYSTEMD=1` 在容器里用 `flocks start` 直接起；`FLOCKS_OFFLINE_SKIP_FIREWALL=1`、`FLOCKS_OFFLINE_SKIP_START=1`（只装不启动，smoke 里有真跑；之前这条分支调了一个还没定义的函数，exit 127）、`FLOCKS_OFFLINE_PORT`、`FLOCKS_OFFLINE_HEALTH_TIMEOUT`。
+
+## 沙箱模式要用的 Docker 和镜像
+
+沙箱模式（`flocks.json` 的 `sandbox.mode`，网页上是「设置 → 偏好设置 → 使用沙箱模式执行」）让智能体的命令和工作流代码在 Docker 容器里执行，读写文件的工具仍在服务进程里，但只能碰沙箱的工作目录，以及这台服务器上的记忆和技能目录。它要两样东西：机器上有能用的 Docker，Docker 里有沙箱镜像（默认 `python:slim`）。离线的机器两样都下载不了，所以安装包自带，放在 `/opt/flocks/sandbox`：
+
+```
+sandbox/docker/                     dockerd、docker、containerd、containerd-shim-runc-v2、runc、docker-init、docker-proxy（静态程序）
+sandbox/images/python-slim.tar.gz   docker load 用的镜像归档
+sandbox/install-docker.sh           安装脚本；docker.service 是它注册的 systemd 单元
+sandbox/manifest.json               运行时读它（flocks/sandbox/engine.py）；engine.txt、images.txt 是给安装脚本读的
+```
+
+安装包默认不装 Docker：沙箱模式默认是关的，装一个 root 的守护进程也不该由安装包替客户决定。要用的时候在服务器上执行一次（装的时候带 `FLOCKS_OFFLINE_SANDBOX=1` 则顺带做掉）：
+
+```
+sudo sh /opt/flocks/sandbox/install-docker.sh --user flocks
+sudo systemctl restart flocks
+```
+
+它做的事：机器上的 Docker 已经能用就不动；装了 Docker 但没运行也不动，提示先启动；一个都没有才把自带的装到 `/opt/flocks-docker/bin`，注册成 `docker.service` 并启动（没有 systemd 的机器装不了，脚本会说明）。然后把 `--user` 给的账号加进 docker 组，导入镜像，按沙箱的参数试跑一个容器。重复执行不会改已经就位的东西，也从不删东西。
+
+有一点要让客户的管理员知道：docker 组的账号等于能以 root 身份操作这台机器（Docker 的性质，不是我们加的）。服务账号进了 docker 组以后，以它的身份运行的程序都有这个能力，包括沙箱模式关闭时智能体直接在服务器上执行的命令。所以这一步是显式的、要管理员自己执行，脚本加组时也会打印这段提醒；只在信任能用 Flocks 的人时做，并保持沙箱模式开启。这是现有沙箱设计（服务进程直接调 docker）带来的，要彻底避开得换成 rootless Docker 或者受限的代理，还没有做。机器上没有 iptables 时，Docker 按 `"iptables": false` 启动（写在 `/etc/docker/daemon.json`），容器没有外网，沙箱默认也不需要。
+
+没执行这一步的机器，设置页的开关是灰的，旁边直接给出这条命令。命令只在 `sandbox/` 目录整个归 root 所有时才给（离线包是 root 装的，满足）；目录归普通账号所有的安装，那个账号能改里面的脚本，页面就不让 root 去执行它，只说明要管理员从安装包来装。镜像不用提前导：运行时发现 Docker 里没有沙箱镜像，会先从 `sandbox/images` 导入，包里没带才去拉。
+
+**在设置页一键安装。** 默认安装会留一个 root 助手（`sandbox/setup-helper.sh install`）：systemd 的 `flocks-sandbox-setup.socket` 和 `flocks-sandbox-setup@.service`，状态在 `/var/lib/flocks-sandbox-setup`。客户在「设置 → 偏好设置 → 使用沙箱模式执行」点「一键安装」，服务连一下 `/run/flocks-sandbox-setup.sock`（只有服务账号连得上），systemd 就以 root 起一次助手，执行 `install-docker.sh --user flocks`，结果和输出写在状态目录的 `status`、`log` 里，页面跟着显示进度。账号进了 docker 组而服务的进程还没带上这个组时，助手最后重启 `flocks.service`（运行中的进程拿不到新的组），正在跑的会话会中断，点之前的确认框里写了。机器上已有 Docker、只是服务账号没权限时，同一个按钮负责把账号加进组。服务本身以 root 运行的安装不用助手，点了直接执行 `install-docker.sh`。用 socket 而不是让服务写文件，是因为服务单元加了 `ProtectSystem=strict` 之类的限制也照样连得上。
+
+留着这个助手，等于允许服务账号自己要到 Docker，而能用 Docker 就等于能以 root 身份操作这台机器。沙箱关着的时候，智能体在服务器上执行的命令也是这个账号的身份，它们同样连得上那个 socket。助手只做一件事：跑包里那份归 root 所有的 `install-docker.sh`，账号在装助手时就定死，连接里什么都不取；安装目录或它的上级目录有别的账号改得了的东西时（比如 `FLOCKS_OFFLINE_BASE` 指到一个共享目录，或者指到一个软链，而软链指向的地方别人改得了），安装包不以 root 运行 `sandbox/` 里的任何脚本，带了 `FLOCKS_OFFLINE_SANDBOX=1` 也一样；助手不注册，页面也不给命令。这时安装结束会提示管理员把安装包解到只有 root 能写的目录（`bash flocks-offline.run --noexec --target /root/flocks-offline`），执行那里的 `sandbox/install-docker.sh --user flocks`，再重启服务。但这一件事的结果就是那个账号上了 Docker。不想要：安装时带 `FLOCKS_OFFLINE_SANDBOX_BUTTON=0`，或者之后执行 `sudo sh /opt/flocks/sandbox/setup-helper.sh disable`，页面就只给命令，由管理员在终端里装。停用是记下来的：以后用新版安装包升级不会把它重新打开，要恢复执行 `setup-helper.sh enable`，或者升级时带 `FLOCKS_OFFLINE_SANDBOX_BUTTON=1`。没有 systemd 的机器没有这个助手。
+
+沙箱容器默认以运行服务的账号的 uid:gid 运行（`sandbox.docker.user` 可以改；rootless 的 Docker 不传，那里容器里的 root 就是运行守护进程的账号）。容器里的 root 去掉全部 capability 之后写不进从服务账号挂进来的工作目录，2026-11-25 在 EL8 容器里实测是 `Permission denied`，所以不再用容器里的 root。
+
+版本钉在 `versions.manifest.json` 的 `sandbox` 段。升级 Docker：把 `docker.version` 和两个架构的 `sha256` 换成新包的（官方不发校验文件，下载地址响应头的 ETag 是 MD5，可以拿来和镜像站下的包对一下）。升级镜像：`python3 packaging/linux/sandbox/export_image.py resolve --image docker.io/library/python:slim` 打印各架构的摘要，填进 `image.digest`。构建机连不上 `registry-1.docker.io` 时设 `FLOCKS_SANDBOX_REGISTRY_MIRROR=<镜像站主机>`（内容按摘要核对，用哪个站都一样），或者用 `FLOCKS_SANDBOX_IMAGE_ARCHIVE` 直接给一个 `docker save` 出来的归档（只核对镜像名和架构，内容不按钉住的摘要核对，由给归档的人负责；只支持按目标架构单独导出的归档，比如 `docker save --platform linux/arm64`）；Docker 静态包的镜像站用 `FLOCKS_DOCKER_STATIC_BASE_URL`（`build-in-docker.sh --cn` 会设成清华站）。不想带这一份（约 110 MB）就加 `--no-sandbox`。
+
+2026-11-25 用 `sandbox/test-install-docker.sh` 在断网的容器里验过（aarch64）：RHEL 8.10、Rocky 9.3、Debian 10、Ubuntu 24.04、openEuler 22.03，各 16 项全过。CentOS 7 的 systemd 在 cgroup v2 的宿主上起不来，没法在容器里验；x86_64 和真实内核（RHEL 8 的 4.18、cgroup v1）也还没验。
 
 ## 旧数据怎么带过来
 

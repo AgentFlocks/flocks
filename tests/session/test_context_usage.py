@@ -51,6 +51,9 @@ def context_usage_mocks(monkeypatch):
     async def fake_parts(message_id: str, session_id: str | None = None):
         return list(state["parts"].get(message_id, []))
 
+    async def fake_parts_many(session_id: str, message_ids: list[str]):
+        return {message_id: list(state["parts"].get(message_id, [])) for message_id in message_ids}
+
     async def fake_estimate(session_id: str, messages: list):
         return state["estimate"] if messages else 0
 
@@ -63,6 +66,7 @@ def context_usage_mocks(monkeypatch):
     context_usage.reset_observation_baselines()
     monkeypatch.setattr(context_usage.Message, "list", fake_list)
     monkeypatch.setattr(context_usage.Message, "parts", fake_parts)
+    monkeypatch.setattr(context_usage.Message, "parts_many", fake_parts_many)
     monkeypatch.setattr(
         context_usage.SessionPrompt,
         "estimate_full_context_tokens",
@@ -560,3 +564,43 @@ async def test_breakdown_counts_a_streamed_answer_once():
     )
 
     assert breakdown["conversation"] == context_usage.SessionPrompt.count_tokens(answer)
+
+
+@pytest.mark.asyncio
+async def test_breakdown_reads_history_parts_in_one_batch(monkeypatch):
+    """The context meter's breakdown reads the whole history with one
+    ``parts_many``; per-message ``parts`` is a database round trip each on
+    the PostgreSQL runtime."""
+    per_message = []
+    batches = []
+    parts = {
+        "m_user": [SimpleNamespace(type="text", text="question " * 10)],
+        "m_assistant": [
+            SimpleNamespace(type="reasoning", text="thinking " * 10),
+            SimpleNamespace(type="text", text="answer " * 10),
+        ],
+    }
+
+    async def fake_parts(message_id, session_id=None):
+        per_message.append(message_id)
+        return list(parts.get(message_id, []))
+
+    async def fake_parts_many(session_id, message_ids):
+        batches.append(list(message_ids))
+        return {message_id: list(parts.get(message_id, [])) for message_id in message_ids}
+
+    monkeypatch.setattr(context_usage.Message, "parts", fake_parts)
+    monkeypatch.setattr(context_usage.Message, "parts_many", fake_parts_many)
+    messages = [
+        SimpleNamespace(id="m_user", content=""),
+        SimpleNamespace(id="m_assistant", content="answer " * 10),
+        SimpleNamespace(id="m_no_parts", content="fallback content"),
+    ]
+
+    tokens, _compacted_ms = await context_usage._estimate_message_breakdown("ses_breakdown", messages)
+
+    assert per_message == []
+    assert batches == [["m_user", "m_assistant", "m_no_parts"]]
+    count = context_usage.SessionPrompt.count_tokens
+    assert tokens["conversation"] == count("question " * 10) + count("answer " * 10) + count("fallback content")
+    assert tokens["reasoning"] == count("thinking " * 10)

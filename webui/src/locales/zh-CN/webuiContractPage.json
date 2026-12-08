@@ -10,7 +10,8 @@
     "emptyComponent": "页面组件为空",
     "renderFailedTitle": "自定义页面运行失败",
     "renderFailed": "页面渲染失败",
-    "bundleMissingExport": "页面 bundle 未导出 default 组件"
+    "bundleMissingExport": "页面 bundle 未导出 default 组件",
+    "serverCodeUpdated": "页面服务端代码已更新"
   },
   "nav": {
     "fetchFailed": "加载自定义页面导航失败"

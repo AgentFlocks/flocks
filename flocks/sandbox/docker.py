@@ -8,14 +8,17 @@ Docker 容器管理 (CLI 方式)
 """
 
 import asyncio
+import hashlib
+import math
 import os
 import time
 from typing import Dict, List, Optional, Tuple
 
 from .config_hash import compute_sandbox_config_hash
 from .defaults import DEFAULT_SANDBOX_IMAGE, SANDBOX_AGENT_WORKSPACE_MOUNT
+from .engine import bundled_image_archive, docker_is_rootless, resolve_docker_binary
 from .registry import find_registry_entry, read_registry, update_registry
-from .shared import resolve_sandbox_scope_key, slugify_session_key
+from .shared import resolve_container_user, resolve_sandbox_scope_key, slugify_session_key
 from .types import SandboxConfig, SandboxDockerConfig, WorkspaceAccess
 
 from flocks.utils.log import Log
@@ -24,6 +27,32 @@ log = Log.create(service="sandbox.docker")
 
 # 最近使用的容器窗口期 (5 分钟内不强制重建)
 HOT_CONTAINER_WINDOW_MS = 5 * 60 * 1000
+
+# `docker exec` 起的进程 umask 跟着 Docker 守护进程走，有的守护进程是 0（静态版
+# 自带 containerd 的 dockerd 就是）：沙箱里建的文件成了 666、目录 777，落在挂进来
+# 的工作区里谁都能改。容器里每条命令自己先设回常规的 022。
+SANDBOX_UMASK = "0022"
+SANDBOX_UMASK_PREFIX = f"umask {SANDBOX_UMASK}; "
+# 不经 shell 的命令（docker exec <容器> python -c ...）前面垫这一段，效果一样。
+SANDBOX_UMASK_ARGV = ["sh", "-c", f'umask {SANDBOX_UMASK}; exec "$@"', "sh"]
+
+# build_sandbox_create_args 的 user 参数没给时的占位：按 docker.user 和服务账号决定。
+_USER_NOT_GIVEN = object()
+
+
+async def sandbox_container_user(cfg: SandboxDockerConfig) -> Optional[str]:
+    """
+    这个 Docker 上沙箱容器该以哪个用户运行。
+
+    配了 ``docker.user`` 用它。rootless 的 Docker 不传：那里容器里的 0 号用户
+    就是运行守护进程的账号，传服务账号的 uid 反而会映射到它的从属 uid 上，
+    工作区写不进去。其余情况是服务账号的 uid:gid（见 resolve_container_user）。
+    """
+    if cfg.user and cfg.user.strip():
+        return cfg.user
+    if await docker_is_rootless():
+        return None
+    return resolve_container_user(None)
 
 
 # ==================== Docker CLI 封装 ====================
@@ -50,7 +79,7 @@ async def exec_docker(
         RuntimeError: 命令失败且 allow_failure=False
     """
     proc = await asyncio.create_subprocess_exec(
-        "docker",
+        resolve_docker_binary(),
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -84,11 +113,14 @@ async def exec_docker(
 # ==================== 镜像管理 ====================
 
 
-async def docker_image_exists(image: str) -> bool:
+async def docker_image_exists(image: str, timeout_s: Optional[float] = None) -> bool:
     """检查 Docker 镜像是否存在."""
+    # Called as before when no limit is asked for.
+    limit = {} if timeout_s is None else {"timeout_s": timeout_s}
     _, stderr, code = await exec_docker(
         ["image", "inspect", image],
         allow_failure=True,
+        **limit,
     )
     if code == 0:
         return True
@@ -97,15 +129,42 @@ async def docker_image_exists(image: str) -> bool:
     raise RuntimeError(f"Failed to inspect sandbox image: {stderr.strip()}")
 
 
-async def ensure_docker_image(image: str) -> None:
-    """确保 Docker 镜像可用."""
-    exists = await docker_image_exists(image)
+async def ensure_docker_image(image: str, timeout_s: Optional[float] = None) -> None:
+    """确保 Docker 镜像可用.
+
+    本机没有时先看离线安装包带没带这个镜像（``sandbox/images``），带了就
+    ``docker load``；离线机器拉不了镜像。没带的默认镜像才去拉。给了
+    ``timeout_s`` 时它是整个准备过程的时限：查镜像、导入、拉取每一步只拿剩下的
+    时间，超时会把那一步的 docker 子进程一并结束。
+    """
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+
+    def limit() -> Dict[str, float]:
+        # Called as before when no limit is asked for.
+        if deadline is None:
+            return {}
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RuntimeError(f"Preparing sandbox image {image} timed out after {timeout_s:g}s")
+        # Whole seconds: the number ends up in what the administrator reads.
+        return {"timeout_s": float(math.ceil(left))}
+
+    exists = await docker_image_exists(image, **limit())
     if exists:
         return
+    archive = bundled_image_archive(image)
+    if archive is not None:
+        log.info("sandbox.loading_bundled_image", {"image": image, "archive": str(archive)})
+        await exec_docker(["load", "-i", str(archive)], **limit())
+        if await docker_image_exists(image, **limit()):
+            return
+        raise RuntimeError(
+            f"The bundled archive {archive.name} did not provide sandbox image {image}."
+        )
     if image == DEFAULT_SANDBOX_IMAGE:
         # 默认镜像: 直接 pull 默认镜像
         log.info("sandbox.pulling_base_image", {"image": DEFAULT_SANDBOX_IMAGE})
-        await exec_docker(["pull", DEFAULT_SANDBOX_IMAGE])
+        await exec_docker(["pull", DEFAULT_SANDBOX_IMAGE], **limit())
         return
     raise RuntimeError(
         f"Sandbox image not found: {image}. Build or pull it first."
@@ -163,11 +222,13 @@ def build_sandbox_create_args(
     cfg: SandboxDockerConfig,
     scope_key: str,
     config_hash: Optional[str] = None,
+    user: object = _USER_NOT_GIVEN,
 ) -> List[str]:
     """
     构建 `docker create` 参数。
 
-    对齐 OpenClaw buildSandboxCreateArgs。
+    对齐 OpenClaw buildSandboxCreateArgs。``user`` 是 sandbox_container_user
+    算出来的容器用户（None 表示不传 --user）；没给时按 docker.user 和服务账号定。
     """
     created_at_ms = int(time.time() * 1000)
     args = ["create", "--name", name]
@@ -189,8 +250,10 @@ def build_sandbox_create_args(
     if cfg.network:
         args.extend(["--network", cfg.network])
 
-    if cfg.user:
-        args.extend(["--user", cfg.user])
+    if user is _USER_NOT_GIVEN:
+        user = resolve_container_user(cfg.user)
+    if user:
+        args.extend(["--user", str(user)])
 
     for cap in cfg.cap_drop:
         args.extend(["--cap-drop", cap])
@@ -248,6 +311,7 @@ async def create_sandbox_container(
     agent_workspace_dir: str,
     scope_key: str,
     config_hash: Optional[str] = None,
+    user: object = _USER_NOT_GIVEN,
 ) -> None:
     """
     创建沙箱容器。
@@ -261,6 +325,7 @@ async def create_sandbox_container(
         cfg=cfg,
         scope_key=scope_key,
         config_hash=config_hash,
+        user=user,
     )
 
     # 工作目录
@@ -290,10 +355,37 @@ async def create_sandbox_container(
     # 执行 setup command
     if cfg.setup_command and cfg.setup_command.strip():
         log.info("sandbox.running_setup", {"name": name})
-        await exec_docker(["exec", "-i", name, "sh", "-lc", cfg.setup_command])
+        await exec_docker(["exec", "-i", name, "sh", "-lc", SANDBOX_UMASK_PREFIX + cfg.setup_command])
 
 
 # ==================== 确保容器就绪 ====================
+
+
+def sandbox_container_name(
+    cfg: SandboxConfig,
+    *,
+    scope_key: str,
+    workspace_dir: str,
+    agent_workspace_dir: str,
+) -> str:
+    """The container for this scope and these mounts.
+
+    The host directories a container mounts (and how) are fixed when it is
+    created, so they are part of its name: a session in another directory
+    gets its own container instead of one still mounting the first session's
+    directory (with the ``agent`` scope every session shares the scope key).
+    """
+    slug = "shared" if cfg.scope == "shared" else slugify_session_key(scope_key)
+    mounts = [os.path.realpath(os.path.expanduser(workspace_dir))]
+    if cfg.workspace_access != "none" and workspace_dir != agent_workspace_dir:
+        mounts.append(os.path.realpath(os.path.expanduser(agent_workspace_dir)))
+    mounts.extend(sorted(cfg.docker.binds or []))
+    digest = hashlib.sha256(
+        "\0".join([cfg.workspace_access, *mounts]).encode("utf-8")
+    ).hexdigest()[:12]
+    base = f"{cfg.docker.container_prefix}{slug}"
+    # Docker 容器名最大 63 字符；截的是前缀，挂载摘要保留完整
+    return f"{base[:63 - len(digest) - 1]}-{digest}"
 
 
 async def ensure_sandbox_container(
@@ -316,15 +408,20 @@ async def ensure_sandbox_container(
         容器名称
     """
     scope_key = resolve_sandbox_scope_key(cfg.scope, session_key)
-    slug = "shared" if cfg.scope == "shared" else slugify_session_key(scope_key)
-    name = f"{cfg.docker.container_prefix}{slug}"
-    container_name = name[:63]  # Docker 容器名最大 63 字符
+    container_name = sandbox_container_name(
+        cfg,
+        scope_key=scope_key,
+        workspace_dir=workspace_dir,
+        agent_workspace_dir=agent_workspace_dir,
+    )
 
+    container_user = await sandbox_container_user(cfg.docker)
     expected_hash = compute_sandbox_config_hash(
         docker=cfg.docker,
         workspace_access=cfg.workspace_access,
         workspace_dir=workspace_dir,
         agent_workspace_dir=agent_workspace_dir,
+        user=container_user,
     )
 
     now = time.time() * 1000
@@ -377,6 +474,7 @@ async def ensure_sandbox_container(
             agent_workspace_dir=agent_workspace_dir,
             scope_key=scope_key,
             config_hash=expected_hash,
+            user=container_user,
         )
     elif not running:
         await exec_docker(["start", container_name])
@@ -434,7 +532,7 @@ def build_docker_exec_args(
             "unset FLOCKS_PREPEND_PATH; "
         )
 
-    args.extend([container_name, "sh", "-lc", f"{path_export}{command}"])
+    args.extend([container_name, "sh", "-lc", f"{SANDBOX_UMASK_PREFIX}{path_export}{command}"])
     return args
 
 

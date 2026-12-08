@@ -320,6 +320,12 @@ class ModelDefinitionListResponse(BaseModel):
     total: int
 
 
+class ModelSettingListResponse(BaseModel):
+    """Saved settings of one provider's models"""
+    settings: List[ModelSetting]
+    total: int
+
+
 class UpdateModelSettingRequest(BaseModel):
     """Request to update model settings"""
     enabled: Optional[StrictBool] = Field(None, description="Enable or disable model")
@@ -409,17 +415,48 @@ async def get_model_definition(
 
 
 @router.get(
+    "/v2/settings",
+    response_model=ModelSettingListResponse,
+    summary="List a provider's model settings",
+    description=(
+        "Saved settings of every model of one provider, in one request. "
+        "Models left out have no saved settings and use the defaults (enabled)."
+    ),
+)
+async def list_model_settings(
+    provider: str = Query(..., min_length=1, description="Provider ID"),
+) -> ModelSettingListResponse:
+    """All saved model settings of one provider (the model page reads them at once)."""
+    settings = get_model_manager().list_settings(provider)
+    return ModelSettingListResponse(settings=settings, total=len(settings))
+
+
+@router.get(
     "/v2/settings/{provider_id}/{model_id:path}",
     summary="Get model settings",
 )
-async def get_model_settings(provider_id: str, model_id: str):
-    """Get user settings for a model."""
+async def get_model_settings(
+    provider_id: str,
+    model_id: str,
+    reasoning: bool = Query(
+        False,
+        description="Also describe the reasoning-effort choice (the model sheet asks; the model list does not)",
+    ),
+):
+    """Get user settings for a model, and on request the reasoning-effort choice it offers."""
     manager = get_model_manager()
-    setting = manager.get_setting(provider_id, model_id)
-    if not setting:
-        # Return defaults
-        return ModelSetting(provider_id=provider_id, model_id=model_id)
-    return setting
+    # Defaults when the model has no settings of its own.
+    setting = manager.get_setting(provider_id, model_id) or ModelSetting(
+        provider_id=provider_id, model_id=model_id,
+    )
+    if not reasoning:
+        return setting
+    from flocks.provider.options import describe_reasoning_effort
+
+    return {
+        **setting.model_dump(),
+        "reasoning_effort_options": describe_reasoning_effort(provider_id, model_id),
+    }
 
 
 @router.put(

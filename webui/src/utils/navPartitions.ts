@@ -1,18 +1,22 @@
 import registry from '@ext/registry';
 import type { WebUIContractWorkspaceListItem } from '@/api/webuiContractPages';
+import type { OpenTabRecord } from '@/utils/layoutTabs';
 
 /**
- * The top navigation separates the workbench, enabled scene suites and Agent
- * workshop. Each module owns its sidebar and remembers its last visited page.
+ * The top navigation separates the workbench, the Agent workshop, the scenes
+ * the user pinned (each with its own tab) and scene management. Each module
+ * owns its sidebar and remembers its last visited page. Scene management lists
+ * every scene: a scene that is not pinned opens there, under its entry.
  *
- * System settings has its own sidebar. Scene management (/scenes) is a
- * separate header entry and does not replace any module's remembered page.
+ * System settings has its own sidebar and is no module.
  */
 export type NavWorkspaceId = string;
 
 // Keep the legacy id for existing workbench navigation preferences.
 export const AGENT_WORKSPACE: NavWorkspaceId = 'agent';
 export const AGENT_WORKSHOP: NavWorkspaceId = 'agent-workshop';
+// The id the header has always given scene management (saved header orders keep their place).
+export const SCENE_MANAGEMENT: NavWorkspaceId = 'scene-management';
 const SCENE_WORKSPACE_PREFIX = 'scene:';
 export const SOC_WORKSPACE_ID = 'soc_ui';
 export const CODE_AUDIT_WORKSPACE_ID = 'code_audit_ui';
@@ -63,23 +67,25 @@ export function isOpenSceneWorkspace(workspace: WebUIContractWorkspaceListItem):
 
 export type NavRoute =
   | { kind: 'workspace'; workspace: NavWorkspaceId }
-  | { kind: 'settings' }
-  | { kind: 'scenes' };
+  | { kind: 'settings' };
 
 /**
  * The owner of a route. `workspaces` is the loaded workspace list; leave it
  * out (or pass null) while it is unknown: a workspace route then counts as a
  * scene, which it is unless the workspace puts its pages in the Agent menu.
  * `workshopPaths` are the pages extensions add to the workshop's menu.
+ * `tabbedScenes` are the scene workspaces with a tab of their own (the pinned
+ * ones): any other scene the list knows opens under scene management.
  */
 export function resolveNavRoute(
   path: string,
   workspaces?: readonly WebUIContractWorkspaceListItem[] | null,
   workshopPaths: readonly string[] = [],
+  tabbedScenes?: ReadonlySet<string> | null,
 ): NavRoute {
   const [pathname, search = ''] = path.split('?');
   if (isSettingsPath(pathname)) return { kind: 'settings' };
-  if (isSceneSuitesPath(pathname)) return { kind: 'scenes' };
+  if (isSceneSuitesPath(pathname)) return { kind: 'workspace', workspace: SCENE_MANAGEMENT };
   const workspaceTab = new URLSearchParams(search).get('tab');
   const under = (base: string) => pathname === base || pathname.startsWith(`${base}/`);
   if (WORKSHOP_PATHS.some(under)
@@ -92,6 +98,9 @@ export function resolveNavRoute(
     const workspace = workspaces?.find((item) => item.id === workspaceId);
     // Workbench-placed workspaces render their pages under the Agent menu.
     if (workspace?.placement === 'aiWorkbench') return { kind: 'workspace', workspace: AGENT_WORKSPACE };
+    if (workspace && tabbedScenes && !tabbedScenes.has(workspaceId)) {
+      return { kind: 'workspace', workspace: SCENE_MANAGEMENT };
+    }
     return { kind: 'workspace', workspace: sceneNavWorkspace(workspaceId) };
   }
   // Custom pages outside any workspace sit in the Agent menu.
@@ -127,6 +136,10 @@ export function readWorkspacePaths(workshopPaths: readonly string[] = []): NavWo
         // Older versions grouped audit under SOC. Move that memory to audit
         // without overwriting an existing, independent audit page preference.
         else if (sceneId === SOC_WORKSPACE_ID && pageWorkspaceId === CODE_AUDIT_WORKSPACE_ID) legacyAuditPath = value;
+      } else if (workspace === SCENE_MANAGEMENT) {
+        // The scene manager, or a scene opened from its menu: whether that scene
+        // still opens there (it may have been pinned since) is checked when selected.
+        if (route.workspace === SCENE_MANAGEMENT || sceneWorkspaceIdOf(route.workspace) !== null) result[workspace] = value;
       } else if (workspace === AGENT_WORKSPACE || workspace === AGENT_WORKSHOP) {
         // Placement of a workspace route is only known once navigation loads;
         // Layout checks stored paths against the current menu anyway.
@@ -151,11 +164,35 @@ export function saveWorkspacePaths(paths: NavWorkspacePaths): void {
   }
 }
 
+/**
+ * The code audit workspace is left on a project or a task, which is stale by
+ * the next page load: a load opens it at its own pages (the project list, the
+ * task list). Within one load, switching away and back still returns to where
+ * it was left, as every module does.
+ */
+function startsOverOnLoad(path: string): boolean {
+  return workspaceIdFromPath(path.split('?')[0]) === CODE_AUDIT_WORKSPACE_ID;
+}
+
+/** Remembered module pages as a page load starts from them (see startsOverOnLoad). */
+export function workspacePathsOnLoad(paths: NavWorkspacePaths): NavWorkspacePaths {
+  const result: NavWorkspacePaths = {};
+  for (const [workspace, path] of Object.entries(paths)) {
+    if (!startsOverOnLoad(path)) result[workspace] = path;
+  }
+  return result;
+}
+
+/** Stored open-tab records as a page load starts from them (see startsOverOnLoad). */
+export function openTabsOnLoad(records: OpenTabRecord[]): OpenTabRecord[] {
+  return records.map((record) => (startsOverOnLoad(record.href) ? { ...record, path: record.href } : record));
+}
+
 /** The workspace the sidebar showed last, kept across system views and reloads. */
 export function readCurrentWorkspace(): NavWorkspaceId {
   try {
     const value = window.localStorage.getItem(CURRENT_WORKSPACE_KEY);
-    if (value === AGENT_WORKSPACE || value === AGENT_WORKSHOP || (value && sceneWorkspaceIdOf(value))) return value;
+    if (value === AGENT_WORKSPACE || value === AGENT_WORKSHOP || value === SCENE_MANAGEMENT || (value && sceneWorkspaceIdOf(value))) return value;
   } catch {
     // Fall through to the default.
   }

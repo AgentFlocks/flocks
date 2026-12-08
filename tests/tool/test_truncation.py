@@ -21,6 +21,7 @@ def test_output_at_default_line_limit_is_not_truncated():
 
 
 def test_output_over_default_byte_limit_is_truncated(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLOCKS_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(truncation, "_ensure_output_dir", lambda: tmp_path)
     monkeypatch.setattr(truncation, "_maybe_cleanup", lambda _output_dir: None)
     text = "x" * (truncation.MAX_BYTES + 1)

@@ -14,6 +14,7 @@ import {
   Radio,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Layers,
   ShieldCheck,
   ScanSearch,
@@ -22,9 +23,9 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import type { ComponentType, CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { onboardingAPI } from '@/api/onboarding';
-import { useTokenPolicyNotice } from '@/hooks/useTokenPolicyNotice';
 
 const SIDEBAR_COLLAPSED_KEY = 'flocks_layout_sidebar_collapsed';
 
@@ -39,6 +40,23 @@ function lazyLayoutComponent<T extends LazyLayoutModule>(
   ));
 }
 
+// Tailwind's lg: from here the sidebar is beside the page, below it a drawer.
+const WIDE_SCREEN_QUERY = '(min-width: 1024px)';
+
+/** Whether the screen is wide enough for the sidebar beside the page (an environment without media queries counts as wide). */
+function useWideScreen(): boolean {
+  const [wide, setWide] = useState(() => (typeof window.matchMedia === 'function' ? window.matchMedia(WIDE_SCREEN_QUERY).matches : true));
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia(WIDE_SCREEN_QUERY);
+    const update = () => setWide(query.matches);
+    update();
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  return wide;
+}
+
 function readSidebarCollapsed(): boolean {
   try {
     return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
@@ -50,7 +68,6 @@ function readSidebarCollapsed(): boolean {
 const OnboardingModal = lazyLayoutComponent(() => import('@/components/common/OnboardingModal'));
 const UpdateModal = lazyLayoutComponent(() => import('@/components/common/UpdateModal'), ['update']);
 const NotificationModal = lazyLayoutComponent(() => import('@/components/common/NotificationModal'), ['notification']);
-const TokenPolicyNotice = lazyLayoutComponent(() => import('@/components/common/TokenPolicyNotice'), ['notification']);
 import { DEFAULT_UPDATE_CHANNEL, checkUpdate, getCurrentRelease, noteOlderBackend, type VersionInfo } from '@/api/update';
 import { enterpriseUpgradeApi, enterpriseVersionInfo } from '@/api/enterpriseUpgrade';
 import { isServiceRefusal } from '@/utils/error';
@@ -73,6 +90,8 @@ import { getLocalizedReleaseNotes } from '@/utils/releaseNotes';
 import { UPDATE_DISMISSED_KEY, buildUpdateDismissalKey, isUpdateDismissed } from '@/utils/updateDismissal';
 import { useWebUIContractPages } from '@/hooks/useWebUIContractPages';
 import { useSceneSuiteUpdates } from '@/hooks/useSceneSuiteUpdates';
+import { sceneCategories } from '@/pages/SceneSuites/model';
+import { openSceneForUse } from '@/pages/SceneSuites/useScene';
 import { useTaskDashboard } from '@/hooks/useTasks';
 import { preloadI18nNamespaces } from '@/i18nResources';
 import { resolveWebUIContractPageIcon } from '@/utils/webuiContractPageIcons';
@@ -86,15 +105,18 @@ import { useWorkspacePageOrders } from '@/hooks/useWorkspacePageOrders';
 import { useLayoutOpenTabs } from '@/hooks/useLayoutOpenTabs';
 import { useSidebarResize } from '@/hooks/useSidebarResize';
 import { findActiveTabHref, resolveOpenTabs } from '@/utils/layoutTabs';
+import { standaloneSceneHref, standaloneSceneOfTab } from '@/utils/standaloneScene';
 import {
   AGENT_WORKSPACE,
   AGENT_WORKSHOP,
   AGENT_WORKSHOP_DEFAULT_PATH,
   AGENT_WORKSPACE_DEFAULT_PATH,
   CODE_AUDIT_WORKSPACE_ID,
-  SOC_WORKSPACE_ID,
+  SCENE_MANAGEMENT,
   SCENE_SUITES_PATH,
   isOpenSceneWorkspace,
+  isSceneSuitesPath,
+  openTabsOnLoad,
   readCurrentWorkspace,
   readWorkspacePaths,
   resolveNavRoute,
@@ -103,15 +125,18 @@ import {
   sceneNavWorkspace,
   sceneWorkspaceIdOf,
   workspaceIdFromPath,
+  workspacePathsOnLoad,
   type NavWorkspaceId,
   type NavWorkspacePaths,
 } from '@/utils/navPartitions';
 import WorkspaceHeader, { type HeaderWorkspace } from './WorkspaceHeader';
-import AccountMenu, { type AccountMenuExtraItem } from './AccountMenu';
+import ScenePinMenu from './ScenePinMenu';
+import AccountMenu, { AccountMenuDialog, type AccountMenuExtraItem } from './AccountMenu';
 import { useSettingsSectionGroups } from '@/utils/settingsSections';
 import SessionHistoryPanel from './SessionHistoryPanel';
 import SidebarHistorySplit from './SidebarHistorySplit';
 import KeepAlivePanes from './KeepAlivePanes';
+import { LayoutAccountSlotContext } from './LayoutAccountSlot';
 import { contentRoutes as appContentRoutes } from '@/routes/contentRoutes';
 import LazyLoadErrorBoundary from '@/components/common/LazyLoadErrorBoundary';
 import type { WebUIContractWorkspaceListItem } from '@/api/webuiContractPages';
@@ -120,18 +145,35 @@ import { recoverLazyLoad } from '@/utils/chunkLoadRecovery';
 const UPDATE_CHECK_INTERVAL_MS = 3_600_000;
 const UPDATE_CHECK_MIN_GAP_MS = 600_000;
 const UPDATE_CHECK_INITIAL_DELAY_MS = 250;
-// Pane used for routes that are not a nav entry (settings, scene manager).
+// Pane used for routes that are not a nav entry (settings, for one).
 const TRANSIENT_PANE_HREF = '__current__';
+// A scene in the scene management menu starts where the name of its category does (after the header's arrow).
+const PLAIN_NAV_ITEM_CLASS = 'pl-8';
+// The button that opens a scene in a browser tab of its own, always shown at the end of the scene's entry,
+// which keeps the room for it. Whether a scene is pinned is not marked here: the pin menu of the top
+// navigation shows and changes that.
+const STANDALONE_ROOM_CLASS = 'pr-9';
+const STANDALONE_BUTTON_CLASS = 'absolute right-1.5 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ui-secondary transition-colors hover:bg-black/10 hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus dark:hover:bg-white/[0.12]';
 
 interface NavItem {
   name: string;
   href: string;
   icon: LucideIcon;
   pageId?: string;
-  /** Starts a new chat instead of routing to a stored path. */
-  action?: 'new-chat';
+  /** Starts a new chat, or a Rex session referencing a scene, instead of routing to a stored path. */
+  action?: 'new-chat' | 'scene-use';
+  /** For scene-use: the scene suite to reference. */
+  suiteId?: string;
   count?: number;
   accent?: boolean;
+  /** A short state next to the name (a scene's 待配置). */
+  status?: string;
+  /** A page of the scene above it in the scene management menu. */
+  indent?: boolean;
+  /** A scene in the scene management menu: its name alone under its category; its icon stands for it only in the folded sidebar. */
+  plain?: boolean;
+  /** A scene of the scene management menu that has a workspace: the address that opens it in a browser tab of its own. */
+  standaloneHref?: string;
 }
 
 interface NavSection {
@@ -139,6 +181,8 @@ interface NavSection {
   name?: string;
   items: NavItem[];
   collapsible?: boolean;
+  /** How many scenes a category of the scene management menu lists, shown at the end of its header. */
+  count?: number;
 }
 
 interface LayoutProps {
@@ -211,6 +255,15 @@ function buildUpdateNotification(
   };
 }
 
+/**
+ * The path an entry or a module reopens at. The scene manager's address names
+ * the scene its drawer shows: it is not kept, so a scene (another account's
+ * private one, say) is never reopened by name for whoever signs in next.
+ */
+function rememberedPath(pathname: string, search: string): string {
+  return isSceneSuitesPath(pathname) ? pathname : `${pathname}${search}`;
+}
+
 /** Scene workspaces the switcher offers, in the order the API returns them. */
 function sceneHeaderIcon(workspace: WebUIContractWorkspaceListItem): LucideIcon {
   const id = workspace.id.toLowerCase();
@@ -226,7 +279,9 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const confirm = useConfirm();
   const { t, i18n } = useTranslation('nav');
   const { t: tAuth } = useTranslation('auth');
-  const { productName, logoUrl } = useProductName();
+  const { productName, logoUrl, setPageTitle } = useProductName();
+  // A browser tab opened for one scene shows that scene on its own (utils/standaloneScene).
+  const [standaloneSceneId] = useState(standaloneSceneOfTab);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(readSidebarCollapsed);
@@ -256,7 +311,6 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   // while the dialog was open filled the cache and silently turned the forced
   // check off under it.
   const [updateCheckForced, setUpdateCheckForced] = useState(false);
-  const tokenPolicy = useTokenPolicyNotice(user?.id, onboardingOpen || updateState === 'visible');
   const handleUpdatePresented = useCallback(() => {
     if (document.visibilityState === 'visible') setUpdateState('visible');
   }, []);
@@ -293,10 +347,24 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     error: webuiContractNavError,
   } = useWebUIContractPages();
   const viewingScenes = location.pathname === '/scenes' || location.pathname.startsWith('/scenes/');
-  const { hasUnseenSuites } = useSceneSuiteUpdates({ viewingScenes, userId: user?.id });
+  // The scene manager shows every scene on a card, with the button that opens it in a browser tab of
+  // its own: its page folds the sidebar, which lists nothing a card shows. The fold is the page's own:
+  // the one the user chose (`collapsed`, kept by the browser) stays as it was for every other page.
+  const folded = collapsed || viewingScenes;
+  // Where the scene manager's page puts the account menu (LayoutAccountSlot).
+  const [accountSlot, setAccountSlot] = useState<HTMLElement | null>(null);
+  const wideScreen = useWideScreen();
+  // A dialog opened from the account menu stays with the layout: the menu moves between places, the dialog stays open.
+  const [accountDialog, setAccountDialog] = useState<AccountMenuExtraItem | null>(null);
+  const {
+    hasUnseenSuites,
+    suites: sceneSuites = [],
+    loading: sceneSuitesLoading,
+    error: sceneSuitesError,
+  } = useSceneSuiteUpdates({ viewingScenes, userId: user?.id });
   const workspacePageOrders = useWorkspacePageOrders();
   const { counts: taskCounts } = useTaskDashboard();
-  const [openTabRecords, setOpenTabRecords] = useLayoutOpenTabs();
+  const [openTabRecords, setOpenTabRecords] = useLayoutOpenTabs(openTabsOnLoad);
   const openTabRecordsRef = useRef(openTabRecords);
   useEffect(() => {
     openTabRecordsRef.current = openTabRecords;
@@ -598,7 +666,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const allNotifications = updateNotification
     ? [...notifications, updateNotification].sort((a, b) => a.priority - b.priority)
     : notifications;
-  const visibleNotifications = tokenPolicy.ready && !tokenPolicy.notice && backendNotificationsReady && currentReleaseReady && updateNotificationReady && !onboardingOpen && updateState === 'idle' && allNotifications.length > 0
+  const visibleNotifications = backendNotificationsReady && currentReleaseReady && updateNotificationReady && !onboardingOpen && updateState === 'idle' && allNotifications.length > 0
     ? allNotifications
     : [];
 
@@ -636,44 +704,84 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     () => sceneWorkspaces.filter(isOpenSceneWorkspace),
     [sceneWorkspaces],
   );
-  const headerWorkspaces = useMemo<HeaderWorkspace[]>(() => {
-    // Scene modules, SOC included, are shown only while their suite is installed, enabled
-    // and unlocked; SOC defaults to the position after the workbench.
-    // WorkspaceModuleNav applies the browser's custom header order.
-    const socWorkspaces = openSceneWorkspaces.filter((workspace) => workspace.id === SOC_WORKSPACE_ID);
-    const otherSceneWorkspaces = openSceneWorkspaces.filter((workspace) => workspace.id !== SOC_WORKSPACE_ID);
-    return [
-      { id: AGENT_WORKSPACE, name: t('workbench'), icon: Home },
-      ...[...socWorkspaces, ...otherSceneWorkspaces].map((workspace) => ({
-        id: sceneNavWorkspace(workspace.id),
-        name: getLocalizedWebUIContractTitle(workspace, i18n.language),
-        icon: sceneHeaderIcon(workspace),
-      })),
-      { id: AGENT_WORKSHOP, name: t('agentWorkshop'), icon: Bot, separated: true },
-    ];
-  }, [i18n.language, openSceneWorkspaces, t]);
+  // The scenes the user pinned have a tab of their own, in the order pinned, while
+  // they can open (installed, switched on, unlocked); scene management lists them all.
+  const pinnedSceneWorkspaces = useMemo(() => sceneSuites
+    .filter((suite) => typeof suite.pinOrder === 'number' && suite.workspaceId)
+    .sort((left, right) => (left.pinOrder ?? 0) - (right.pinOrder ?? 0))
+    .map((suite) => openSceneWorkspaces.find((workspace) => workspace.id === suite.workspaceId))
+    .filter((workspace, index, list): workspace is WebUIContractWorkspaceListItem => (
+      // Two suites can ship the same workspace: one tab.
+      Boolean(workspace) && list.findIndex((other) => other?.id === workspace?.id) === index
+    )),
+  [openSceneWorkspaces, sceneSuites]);
+  const tabbedSceneIds = useMemo(
+    () => new Set(pinnedSceneWorkspaces.map((workspace) => workspace.id)),
+    [pinnedSceneWorkspaces],
+  );
+  // The scenes shown with a sidebar of their own: the pinned ones, and the one this browser tab was opened for.
+  const moduleSceneIds = useMemo(
+    () => (standaloneSceneId && !tabbedSceneIds.has(standaloneSceneId)
+      ? new Set([...tabbedSceneIds, standaloneSceneId])
+      : tabbedSceneIds),
+    [standaloneSceneId, tabbedSceneIds],
+  );
+  const headerWorkspaces = useMemo<HeaderWorkspace[]>(() => [
+    // WorkspaceModuleNav adds scene management last and applies the browser's custom header order.
+    { id: AGENT_WORKSPACE, name: t('workbench'), icon: Home },
+    { id: AGENT_WORKSHOP, name: t('agentWorkshop'), icon: Bot, separated: true },
+    ...pinnedSceneWorkspaces.map((workspace, index) => ({
+      id: sceneNavWorkspace(workspace.id),
+      name: getLocalizedWebUIContractTitle(workspace, i18n.language),
+      icon: sceneHeaderIcon(workspace),
+      separated: index === 0,
+    })),
+  ], [i18n.language, pinnedSceneWorkspaces, t]);
 
-  const navStateReady = !webuiContractNavLoading
+  // Which scenes are pinned comes with the scene list: until it is read, a scene
+  // page cannot be placed (under its own tab or under scene management).
+  const navStateReady = (!webuiContractNavLoading
     || webuiContractWorkspaces.length > 0
-    || webuiContractPages.length > 0;
+    || webuiContractPages.length > 0)
+    && (!sceneSuitesLoading || sceneSuites.length > 0 || Boolean(sceneSuitesError));
 
   // Last path visited inside each workspace, so switching back lands there.
   // Extension pages listed in the workshop's menu belong to the workshop.
+  // What earlier loads stored is read once; code audit starts over (workspacePathsOnLoad).
   const workshopPaths = useMemo(() => extensionNavItems.workshop.map((item) => item.href), [extensionNavItems]);
-  const workspacePathsRef = useRef<NavWorkspacePaths>(readWorkspacePaths(workshopPaths));
+  const [workspacePathsOnMount] = useState(() => workspacePathsOnLoad(readWorkspacePaths(workshopPaths)));
+  const workspacePathsRef = useRef<NavWorkspacePaths>(workspacePathsOnMount);
   // Validate remembered paths against the workspace's current placement.
   const pathNavigation = useCallback((path: string | undefined): NavWorkspaceId | null => {
     if (!path) return null;
-    const route = resolveNavRoute(path, webuiContractWorkspaces, workshopPaths);
+    const route = resolveNavRoute(path, webuiContractWorkspaces, workshopPaths, moduleSceneIds);
     return route.kind === 'workspace' ? route.workspace : null;
-  }, [webuiContractWorkspaces, workshopPaths]);
+  }, [moduleSceneIds, webuiContractWorkspaces, workshopPaths]);
 
-  // Remember the module to return to when leaving settings or scene management.
-  const routeNav = resolveNavRoute(`${location.pathname}${location.search}`, navStateReady ? webuiContractWorkspaces : null, workshopPaths);
+  // Remember the module to return to when leaving settings.
+  const routeNav = resolveNavRoute(
+    `${location.pathname}${location.search}`,
+    navStateReady ? webuiContractWorkspaces : null,
+    workshopPaths,
+    navStateReady ? moduleSceneIds : null,
+  );
   const [rememberedWorkspace, setRememberedWorkspace] = useState<NavWorkspaceId>(readCurrentWorkspace);
   const routeWorkspace = routeNav.kind === 'workspace' ? routeNav.workspace : null;
-  const inHeader = (workspaceId: NavWorkspaceId | null) => headerWorkspaces.some((workspace) => workspace.id === workspaceId);
+  const inHeader = (workspaceId: NavWorkspaceId | null) => workspaceId === SCENE_MANAGEMENT
+    || headerWorkspaces.some((workspace) => workspace.id === workspaceId);
   const currentWorkspace = routeWorkspace ?? (inHeader(rememberedWorkspace) ? rememberedWorkspace : AGENT_WORKSPACE);
+  // On its own: the scene this browser tab was opened for is on screen. Its sidebar is all the
+  // navigation there is; the module tabs come back on any page outside the scene.
+  const standalone = standaloneSceneId !== null && routeWorkspace === sceneNavWorkspace(standaloneSceneId);
+  const standaloneWorkspace = standalone
+    ? openSceneWorkspaces.find((workspace) => workspace.id === standaloneSceneId)
+    : undefined;
+  // With the tabs gone, the browser tab's title is what names the scene.
+  const standaloneTitle = standaloneWorkspace ? getLocalizedWebUIContractTitle(standaloneWorkspace, i18n.language) : null;
+  useEffect(() => {
+    setPageTitle(standaloneTitle);
+    return () => setPageTitle(null);
+  }, [setPageTitle, standaloneTitle]);
   useEffect(() => {
     if (!routeWorkspace || !navStateReady) return;
     // Only remember scene modules that are open.
@@ -685,7 +793,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
 
   useEffect(() => {
     if (!routeWorkspace || !navStateReady) return;
-    const path = `${location.pathname}${location.search}`;
+    const path = rememberedPath(location.pathname, location.search);
     const next = { ...workspacePathsRef.current, [routeWorkspace]: path };
     workspacePathsRef.current = next;
     saveWorkspacePaths(next);
@@ -800,6 +908,84 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     return map;
   }, [i18n.language, openSceneWorkspaces, workspacePageOrders, t]);
 
+  // The scene management menu: the manager itself, then every installed,
+  // switched-on scene the user may use, filed by its business category. A
+  // scene still to configure opens its configuration; one with a WebUI opens
+  // its workspace (under its own tab when pinned; here otherwise, its pages
+  // listed under it while it is open); one without starts a Rex session that
+  // references it. The scene manager's own page lists none of it: every suite's
+  // scene has a card there. Its folded sidebar keeps the scene workspaces no
+  // suite ships, which have none.
+  const { sceneManagementSections, sceneManagerPageSections } = useMemo(() => {
+    const manager: NavSection = {
+      id: SCENE_MANAGEMENT,
+      items: [{ name: t('sceneManagement'), href: SCENE_SUITES_PATH, icon: Layers }],
+    };
+    const uncategorized = t('socUncategorized', { defaultValue: '未分类' });
+    const categories = sceneCategories(sceneSuites, uncategorized);
+    const activeWorkspaceId = workspaceIdFromPath(location.pathname);
+    // A scene with a WebUI: its entry, and while it is open (and not pinned: a
+    // pinned one keeps its own sidebar) the links of its own sidebar under it.
+    const workspaceEntries = (workspace: WebUIContractWorkspaceListItem, name: string): NavItem[] => {
+      const item: NavItem = {
+        name,
+        href: workspace.route,
+        icon: sceneHeaderIcon(workspace),
+        plain: true,
+        standaloneHref: standaloneSceneHref(workspace.route),
+      };
+      if (tabbedSceneIds.has(workspace.id) || activeWorkspaceId !== workspace.id) return [item];
+      const pages = (sceneSections.get(sceneNavWorkspace(workspace.id)) ?? [])
+        .flatMap((group) => group.items)
+        .map((page) => ({ ...page, indent: true }));
+      return [item, ...pages];
+    };
+    // Scene workspaces no suite ships (a project's own, under development) are listed with the uncategorized scenes.
+    const unclaimed = openSceneWorkspaces
+      .filter((workspace) => !sceneSuites.some((suite) => suite.workspaceId === workspace.id))
+      .map((workspace) => workspaceEntries(workspace, getLocalizedWebUIContractTitle(workspace, i18n.language)));
+    if (unclaimed.length > 0 && !categories.some((category) => category.name === uncategorized)) {
+      categories.push({ name: uncategorized, suites: [] });
+    }
+    const menu: NavSection[] = [manager, ...categories.map(({ name, suites }) => {
+      // One list per scene: its entry, and its pages while it is open; none when it cannot be opened.
+      const entries = suites.map((suite): NavItem[] => {
+        const label = (i18n.language.toLowerCase().startsWith('zh') && suite.nameCn) ? suite.nameCn : suite.name;
+        if (suite.configured === false) {
+          return [{
+            name: label,
+            href: `${SCENE_SUITES_PATH}?scene=${encodeURIComponent(suite.id)}&tab=${suite.canMaintain ? 'workbench' : 'detail'}&detail=overview`,
+            icon: Layers,
+            // Waiting for its configuration, or (nothing to fill in) its check did not pass.
+            status: suite.configState === 'failed'
+              ? t('socCheckFailed', { defaultValue: '验证未通过' })
+              : t('socNeedsConfig', { defaultValue: '待配置' }),
+            plain: true,
+          } as NavItem];
+        }
+        const workspace = suite.hasWebui ? sceneWorkspaces.find((item) => item.id === suite.workspaceId) : undefined;
+        if (suite.hasWebui) {
+          if (!workspace || !isOpenSceneWorkspace(workspace)) return [];
+          return workspaceEntries(workspace, label);
+        }
+        return [{ name: label, href: `${SCENE_SUITES_PATH}?use=${encodeURIComponent(suite.id)}`, icon: Layers, action: 'scene-use', suiteId: suite.id, plain: true } as NavItem];
+      });
+      if (name === uncategorized) entries.push(...unclaimed);
+      return {
+        id: `${SCENE_MANAGEMENT}:${name}`,
+        name,
+        collapsible: true,
+        // The scenes the category lists, not their pages.
+        count: entries.filter((items) => items.length > 0).length,
+        items: entries.flat(),
+      };
+    }).filter((section) => section.items.length > 0)];
+    const managerPage: NavSection[] = unclaimed.length > 0
+      ? [{ id: `${SCENE_MANAGEMENT}:unclaimed`, items: unclaimed.flat() }]
+      : [];
+    return { sceneManagementSections: menu, sceneManagerPageSections: managerPage };
+  }, [i18n.language, location.pathname, openSceneWorkspaces, sceneSections, sceneSuites, sceneWorkspaces, t, tabbedSceneIds]);
+
   const { groups: settingsGroups } = useSettingsSectionGroups();
   const settingsSection = useMemo<NavSection>(() => ({
     id: 'settings',
@@ -814,15 +1000,31 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     if (viewingConfiguration) return [settingsSection];
     if (currentWorkspace === AGENT_WORKSPACE) return [workbenchSection];
     if (currentWorkspace === AGENT_WORKSHOP) return workshopSections;
+    if (currentWorkspace === SCENE_MANAGEMENT) {
+      // Until the scenes are read, no workspace is known to be one no suite ships.
+      if (viewingScenes) return navStateReady ? sceneManagerPageSections : [];
+      return sceneManagementSections;
+    }
     return sceneSections.get(currentWorkspace) ?? [];
-  }, [viewingConfiguration, settingsSection, workbenchSection, workshopSections, currentWorkspace, sceneSections]);
+  }, [viewingConfiguration, settingsSection, workbenchSection, workshopSections, currentWorkspace, viewingScenes, navStateReady, sceneManagerPageSections, sceneManagementSections, sceneSections]);
+  // With nothing to list, the scene manager's page does without the sidebar on a wide screen: the
+  // account menu goes to the place the page gives it. A narrow screen keeps the sidebar's drawer.
+  const sidebarHidden = viewingScenes && visibleSections.length === 0 && accountSlot !== null;
+  // One account menu, where it is on screen: a menu left open where it no longer shows goes with its place.
+  const accountInSlot = sidebarHidden && wideScreen;
 
   // ── Keep-alive panes: every visited nav href stays mounted ────────────────
   const allNavItems = useMemo<NavItem[]>(() => {
     const items = [...workbenchSection.items, ...workshopSections.flatMap((section) => section.items)];
     for (const groups of sceneSections.values()) for (const group of groups) items.push(...group.items);
+    // A scene still to configure links into the scene manager, which is its own
+    // pane: as a pane of its own the manager would mount again whenever the
+    // address moved between the two (and lose the conversation on screen).
+    for (const section of sceneManagementSections) {
+      items.push(...section.items.filter((item) => !item.action && !item.href.startsWith(`${SCENE_SUITES_PATH}?`)));
+    }
     return items;
-  }, [workbenchSection, workshopSections, sceneSections]);
+  }, [workbenchSection, workshopSections, sceneSections, sceneManagementSections]);
   const navItemsFlat = useMemo(() => {
     const seen = new Set<string>();
     const items: NavItem[] = [];
@@ -844,7 +1046,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     () => findActiveTabHref(navItemsFlat.map((item) => item.href), location.pathname, location.search),
     [location.pathname, location.search, navItemsFlat],
   );
-  const currentLocationPath = `${location.pathname}${location.search}`;
+  const currentLocationPath = rememberedPath(location.pathname, location.search);
 
   useEffect(() => {
     if (!activeTabHref) return;
@@ -886,14 +1088,27 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
 
   // A scene whose workspace closed (uninstalled, disabled or locked by an
   // extension) cannot stay on screen: fall back to its suite manager.
-  const routeSceneId = routeWorkspace && sceneWorkspaceIdOf(routeWorkspace)
-    ? workspaceIdFromPath(location.pathname) : null;
+  // A scene that is not pinned renders under scene management, so its route is
+  // not a scene module: the path itself says which scene workspace is open.
+  const pathWorkspaceId = workspaceIdFromPath(location.pathname);
+  const routeSceneId = pathWorkspaceId && (
+    (routeWorkspace && sceneWorkspaceIdOf(routeWorkspace))
+    || sceneWorkspaces.some((workspace) => workspace.id === pathWorkspaceId)
+  ) ? pathWorkspaceId : null;
   useEffect(() => {
     if (!navStateReady || webuiContractNavError || viewingScenes || !routeSceneId) return;
     if (!openSceneWorkspaces.some((workspace) => workspace.id === routeSceneId)) {
-      navigate(SCENE_SUITES_PATH, { replace: true });
+      // A scene still waiting for its configuration check: the scene manager
+      // opens it and says why its workspace does not open yet.
+      const closed = sceneWorkspaces.find((workspace) => workspace.id === routeSceneId);
+      navigate(
+        closed?.lockReason === 'unconfigured'
+          ? `${SCENE_SUITES_PATH}?workspace=${encodeURIComponent(routeSceneId)}&reason=unconfigured`
+          : SCENE_SUITES_PATH,
+        { replace: true },
+      );
     }
-  }, [navStateReady, navigate, openSceneWorkspaces, routeSceneId, viewingScenes, webuiContractNavError]);
+  }, [navStateReady, navigate, openSceneWorkspaces, routeSceneId, sceneWorkspaces, viewingScenes, webuiContractNavError]);
 
   const selectWorkspace = useCallback((workspaceId: NavWorkspaceId) => {
     setSidebarOpen(false);
@@ -914,6 +1129,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     }
     if (workspaceId === AGENT_WORKSHOP) {
       navigate(AGENT_WORKSHOP_DEFAULT_PATH);
+      return;
+    }
+    if (workspaceId === SCENE_MANAGEMENT) {
+      navigate(SCENE_SUITES_PATH);
       return;
     }
     const sceneId = sceneWorkspaceIdOf(workspaceId);
@@ -962,7 +1181,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     ? { title: t('hasNewVersion', { version: formatUpdateVersion(latestVersion) || '' }), onClick: requestUpdate }
     : null;
 
-  const navLinkClass = (active: boolean) => `flex items-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus ${collapsed ? 'justify-center p-2.5' : 'gap-3 px-3 py-2 text-sm'} ${
+  const navLinkClass = (active: boolean) => `flex items-center rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus ${folded ? 'justify-center p-2.5' : 'gap-3 px-3 py-2 text-sm'} ${
     active
       ? 'bg-ui-selected font-medium text-ui-text'
       : 'font-normal text-ui-text hover:bg-ui-hover hover:text-ui-text'
@@ -973,55 +1192,110 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     const iconClass = `h-5 w-5 shrink-0 stroke-[1.75] ${
       item.accent ? 'text-red-500' : 'text-ui-text'
     }`;
+    // A scene in the scene management menu shows no icon in the expanded sidebar; folded, the icon is all there is.
+    const plain = Boolean(item.plain) && !folded;
+    if (item.action === 'scene-use' && item.suiteId) {
+      const suiteId = item.suiteId;
+      return (
+        <button
+          key={item.href}
+          type="button"
+          onClick={() => {
+            setSidebarOpen(false);
+            void openSceneForUse({ id: suiteId }, navigate).catch(() => navigate(`${SCENE_SUITES_PATH}?scene=${encodeURIComponent(suiteId)}&tab=detail&detail=overview`));
+          }}
+          title={folded ? item.name : undefined}
+          data-tip={folded ? item.name : undefined}
+          className={`w-full ${navLinkClass(false)} ${plain ? PLAIN_NAV_ITEM_CLASS : ''}`}
+        >
+          {!plain && <item.icon aria-hidden="true" className={iconClass} />}
+          {!folded && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
+        </button>
+      );
+    }
     if (item.action === 'new-chat') {
       return (
         <button
           key={item.href}
           type="button"
           onClick={newChat}
-          title={collapsed ? item.name : undefined}
-          data-tip={collapsed ? item.name : undefined}
+          title={folded ? item.name : undefined}
+          data-tip={folded ? item.name : undefined}
           className={`w-full ${navLinkClass(false)} ${item.accent ? 'text-red-600 dark:text-red-400' : ''}`}
         >
           <item.icon aria-hidden="true" className={iconClass} />
-          {!collapsed && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
+          {!folded && <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>}
         </button>
       );
     }
-    return (
+    // The folded sidebar has room for the scene's icon only.
+    const standaloneHref = folded ? undefined : item.standaloneHref;
+    const link = (
       <Link
         key={item.href}
         to={navItemPath(item.href)}
         onClick={() => setSidebarOpen(false)}
         aria-current={active ? 'page' : undefined}
-        title={collapsed ? item.name : undefined}
-        data-tip={collapsed ? item.name : undefined}
-        className={navLinkClass(active)}
+        title={folded ? item.name : undefined}
+        data-tip={folded ? item.name : undefined}
+        className={`${navLinkClass(active)} ${item.indent && !folded ? 'ml-6' : ''} ${plain ? PLAIN_NAV_ITEM_CLASS : ''} ${standaloneHref ? STANDALONE_ROOM_CLASS : ''}`}
       >
-        <item.icon aria-hidden="true" className={iconClass} />
-        {!collapsed && (
+        {!plain && <item.icon aria-hidden="true" className={item.indent ? 'h-4 w-4 shrink-0 stroke-[1.75] text-ui-secondary' : iconClass} />}
+        {!folded && (
           <>
             <span className="min-w-0 flex-1 truncate">{item.name}</span>
+            {item.status ? <span className="shrink-0 text-xs font-normal text-amber-600">{item.status}</span> : null}
             {item.count ? <span className="shrink-0 rounded-full bg-ui-subtle px-1.5 text-xs font-normal text-ui-secondary">{item.count}</span> : null}
           </>
         )}
       </Link>
     );
+    if (!standaloneHref) return link;
+    const standaloneLabel = t('openSceneStandalone', { name: item.name });
+    // Next to the scene's own link, not inside it: a link cannot hold another one.
+    return (
+      <div key={item.href} className="relative">
+        {link}
+        <Link
+          to={standaloneHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={standaloneLabel}
+          aria-label={standaloneLabel}
+          data-scene-standalone
+          className={STANDALONE_BUTTON_CLASS}
+        >
+          <ExternalLink aria-hidden="true" className="h-3.5 w-3.5 stroke-[1.75]" />
+        </Link>
+      </div>
+    );
   };
 
   const navigation = (
-      <nav aria-label={t('moduleNavigation')} className={`min-h-0 flex-1 overflow-y-auto overflow-x-hidden py-3 ${collapsed ? 'px-2' : 'px-3'}`}>
+      <nav aria-label={t('moduleNavigation')} className={`min-h-0 flex-1 overflow-y-auto overflow-x-hidden py-3 ${folded ? 'px-2' : 'px-3'}`}>
         {visibleSections.map((section) => {
-          const sectionCollapsed = !collapsed && Boolean(section.collapsible) && collapsedNavSectionIds.has(section.id);
+          const sectionCollapsed = !folded && Boolean(section.collapsible) && collapsedNavSectionIds.has(section.id);
           return (
             <div key={section.id} className="mb-4">
-              {!collapsed && section.name && (
+              {!folded && section.name && (
                 <h3 className="mb-1 px-3 text-xs font-medium uppercase tracking-wide text-ui-secondary">
                   {section.collapsible ? (
                     <button type="button" onClick={() => toggleNavSection(section.id)} aria-expanded={!sectionCollapsed}
                       className="flex h-6 w-full items-center justify-between rounded transition-colors hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus">
-                      <span className="min-w-0 truncate">{section.name}</span>
-                      <ChevronRight aria-hidden="true" className={`ml-2 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
+                      {section.count === undefined ? (
+                        <>
+                          <span className="min-w-0 truncate">{section.name}</span>
+                          <ChevronRight aria-hidden="true" className={`ml-2 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
+                        </>
+                      ) : (
+                        // A category of the scene management menu: the arrow first, the number of its scenes last.
+                        <>
+                          <ChevronRight aria-hidden="true" className={`mr-1.5 h-3.5 w-3.5 shrink-0 transition-transform ${sectionCollapsed ? '' : 'rotate-90'}`} />
+                          <span className="min-w-0 flex-1 truncate text-left">{section.name}</span>
+                          {' '}
+                          <span className="ml-2 shrink-0 font-normal tabular-nums">{section.count}</span>
+                        </>
+                      )}
                     </button>
                   ) : section.name}
                 </h3>
@@ -1033,28 +1307,33 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
       </nav>
   );
 
+  const accountMenu = (menuCollapsed: boolean) => (
+    <AccountMenu
+      collapsed={menuCollapsed}
+      username={user?.username || productName}
+      roleLabel={accountRoleLabel}
+      initial={accountInitial}
+      version={displayVersion}
+      update={versionUpdate}
+      extensionItems={extensionNavItems.accountMenu}
+      onCheckUpdate={openManualUpdateCheck}
+      onNavigate={() => setSidebarOpen(false)}
+      onLogout={() => void handleLogout()}
+      onOpenDialog={setAccountDialog}
+    />
+  );
+
   const sidebar = (
     <div className="flex h-full flex-col overflow-hidden">
       <SidebarHistorySplit
-        enabled={showSessionHistory && !collapsed}
+        enabled={showSessionHistory && !folded}
         navigation={navigation}
         history={showSessionHistory ? (
-          <SessionHistoryPanel collapsed={collapsed} onExpandSidebar={() => setCollapsed(false)} onNavigate={() => setSidebarOpen(false)} />
+          <SessionHistoryPanel collapsed={folded} onExpandSidebar={() => setCollapsed(false)} onNavigate={() => setSidebarOpen(false)} />
         ) : null}
       />
-      <div className={`shrink-0 border-t border-ui-border ${collapsed ? 'p-2' : 'p-3'}`}>
-        <AccountMenu
-          collapsed={collapsed}
-          username={user?.username || productName}
-          roleLabel={accountRoleLabel}
-          initial={accountInitial}
-          version={displayVersion}
-          update={versionUpdate}
-          extensionItems={extensionNavItems.accountMenu}
-          onCheckUpdate={openManualUpdateCheck}
-          onNavigate={() => setSidebarOpen(false)}
-          onLogout={() => void handleLogout()}
-        />
+      <div className={`shrink-0 border-t border-ui-border ${folded ? 'p-2' : 'p-3'}`}>
+        {accountInSlot ? null : accountMenu(folded)}
       </div>
     </div>
   );
@@ -1063,23 +1342,20 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     <div
       className="min-h-screen bg-ui-canvas text-ui-text"
       style={{
-        '--sidebar-width': `${collapsed ? 64 : sidebarResize.width}px`,
+        '--sidebar-width': `${folded ? 64 : sidebarResize.width}px`,
         '--sidebar-expanded-width': `${sidebarResize.width}px`,
       } as CSSProperties}
     >
       <LazyLoadErrorBoundary mode="overlay">
         <Suspense fallback={null}>
           {onboardingOpen && <OnboardingModal onClose={handleCloseOnboarding} />}
-          {tokenPolicy.notice && !onboardingOpen && updateState !== 'visible' && (
-            <TokenPolicyNotice onClose={tokenPolicy.close} onPresented={tokenPolicy.onPresented} />
-          )}
         </Suspense>
         {/* One boundary per modal. Sharing a single Suspense meant that whenever
             one of these chunks started loading, the fallback replaced the others
             -- so a notification arriving while the update dialog was open blanked
             the dialog out from under the reader. */}
         <Suspense fallback={null}>
-          {updateState !== 'idle' && (updateState === 'visible' || (tokenPolicy.ready && !tokenPolicy.notice && !onboardingOpen)) && (
+          {updateState !== 'idle' && (updateState === 'visible' || !onboardingOpen) && (
             <UpdateModal
               initialInfo={updateInfo}
               forceInitialCheck={updateCheckForced || updateInfo === null}
@@ -1111,10 +1387,12 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         productName={productName}
         logoUrl={logoUrl}
         workspaces={headerWorkspaces}
-        currentWorkspace={navStateReady && routeNav.kind === 'workspace' ? currentWorkspace : null}
+        // A scene page's module is known once the workspaces and pins are; any other page's at once.
+        currentWorkspace={routeNav.kind === 'workspace' && (navStateReady || !pathWorkspaceId) ? currentWorkspace : null}
         onSelectWorkspace={selectWorkspace}
         hasUnseenSuites={hasUnseenSuites}
-        onOpenSceneManager={() => setSidebarOpen(false)}
+        modulesHidden={standalone}
+        moduleActions={<ScenePinMenu suites={sceneSuites} />}
         notifications={notifications}
         onOpenNotification={(notification) => {
           setUpdateNotification(notification.id === updateNotification?.id ? notification : updateNotification);
@@ -1129,10 +1407,10 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
 
       <aside
         id="layout-sidebar"
-        className={`fixed bottom-0 left-0 top-14 z-40 w-[var(--sidebar-width)] border-r border-ui-border bg-ui-sidebar transition-transform lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'}`}
+        className={`fixed bottom-0 left-0 top-14 z-40 w-[var(--sidebar-width)] border-r border-ui-border bg-ui-sidebar transition-transform lg:translate-x-0 ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'} ${sidebarHidden ? 'lg:hidden' : ''}`}
       >
         {sidebar}
-        {!collapsed && (
+        {!folded && (
           <div
             role="separator"
             tabIndex={0}
@@ -1146,26 +1424,42 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
             {...sidebarResize.handleProps}
           />
         )}
-        <button
-          type="button"
-          onClick={toggleCollapsed}
-          // A soft, borderless handle stays flush with the sidebar edge in both states.
-          className="absolute -right-px top-1/2 z-20 hidden h-24 w-[18px] -translate-y-1/2 items-center justify-center rounded-l-xl border-0 bg-black/[0.06] text-ui-muted transition-colors hover:bg-black/10 hover:text-ui-text dark:bg-white/[0.08] dark:hover:bg-white/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus lg:flex"
-          aria-expanded={!collapsed}
-          aria-label={collapsed ? t('expandNav') : t('collapseNav')}
-          title={collapsed ? t('expandNav') : t('collapseNav')}
-        >
-          {collapsed ? <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /> : <ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
-        </button>
+        {/* The scene manager's page folds the sidebar itself: nothing there to unfold. */}
+        {!viewingScenes && (
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            // A soft, borderless handle stays flush with the sidebar edge in both states.
+            className="absolute -right-px top-1/2 z-20 hidden h-24 w-[18px] -translate-y-1/2 items-center justify-center rounded-l-xl border-0 bg-black/[0.06] text-ui-muted transition-colors hover:bg-black/10 hover:text-ui-text dark:bg-white/[0.08] dark:hover:bg-white/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus lg:flex"
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? t('expandNav') : t('collapseNav')}
+            title={collapsed ? t('expandNav') : t('collapseNav')}
+          >
+            {collapsed ? <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /> : <ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
+          </button>
+        )}
       </aside>
 
-      <div className={`flex h-screen flex-col pt-14 max-md:h-[100dvh] lg:pl-[var(--sidebar-width)] ${sidebarResize.dragging ? '' : 'transition-[padding]'}`}>
+      <div className={`flex h-screen flex-col pt-14 max-md:h-[100dvh] ${sidebarHidden ? '' : 'lg:pl-[var(--sidebar-width)]'} ${sidebarResize.dragging ? '' : 'transition-[padding]'}`}>
         {/* In the flow under the fixed header: a fixed banner would either hide under it or cover it. */}
         <BackendStatusBanner inline />
         <InstallationResultBanner />
         <main className="relative flex-1 overflow-hidden bg-ui-canvas">
-          <KeepAlivePanes panes={keepAlivePanes} activeHref={activePaneHref} location={location} routes={contentRoutes} />
+          <LayoutAccountSlotContext.Provider value={setAccountSlot}>
+            <KeepAlivePanes panes={keepAlivePanes} activeHref={activePaneHref} location={location} routes={contentRoutes} />
+          </LayoutAccountSlotContext.Provider>
         </main>
+        <AccountMenuDialog
+          item={accountDialog}
+          onClose={() => {
+            setAccountDialog(null);
+            setSidebarOpen(false);
+          }}
+        />
+        {accountInSlot && accountSlot && createPortal(
+          <div className="border-t border-ui-border py-3">{accountMenu(false)}</div>,
+          accountSlot,
+        )}
       </div>
     </div>
   );

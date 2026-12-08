@@ -80,5 +80,11 @@
       "id": "stream_alert_triage"
     }
   ],
-  "checksums": {}
+  "checksums": {},
+  "scene": {
+    "category": "安全运营",
+    "categoryEn": "Security operations",
+    "order": 10,
+    "icon": "ShieldCheck"
+  }
 }

@@ -597,6 +597,70 @@ async def test_auto_creating_user_device_instances_is_serialized(monkeypatch, tm
     assert devices[0].storage_key == "custom_demo_api_v0_1_0"
 
 
+@pytest.mark.parametrize("layout", ["root-outside-home", "root-in-home"])
+@pytest.mark.parametrize(
+    "theirs, expected",
+    [
+        # INC-D2F0A4B8: with FLOCKS_ROOT outside the home (a managed install on Windows), opening the device page
+        # after an upgrade brought up every shipped product as an enabled device.
+        (None, []),
+        ("changed", []),  # a release keeps a copy somebody changed, whole
+        ("own", ["sangfor_xdr_v2_2"]),  # a package of that name the release did not copy
+        ("hub", ["sangfor_xdr_v2_2"]),  # installed over the release's copy
+    ],
+)
+async def test_device_templates_a_release_put_at_the_user_level_get_no_instance(
+    monkeypatch, tmp_path, layout, theirs, expected,
+):
+    import shutil
+
+    from flocks.config import api_versioning
+    from flocks.hub import local
+    from flocks.storage.storage import Storage
+    from flocks.tool import registry as registry_module
+    from flocks.tool.device import intake, plugin_index
+    from flocks.tool.device.store import list_devices
+
+    home, data, _project = _reset_env(monkeypatch, tmp_path)
+    root = data / "root" if layout == "root-outside-home" else home / ".flocks"
+    monkeypatch.setenv("FLOCKS_ROOT", str(root))
+    monkeypatch.chdir(home)
+    await Storage.init()
+    shipped = Path(registry_module.__file__).resolve().parents[2] / ".flocks" / "plugins" / "tools" / "device"
+    copies = root / "plugins" / "tools" / "device"
+    shutil.copytree(shipped, copies)
+    packages = {f"tools/device/{package.name}": "a digest" for package in copies.iterdir() if package.is_dir()}
+    if theirs == "changed":
+        provider = copies / "sangfor_xdr_v2_2" / "_provider.yaml"
+        provider.write_text(provider.read_text(encoding="utf-8") + "\n# mine\n", encoding="utf-8")
+    elif theirs == "own":
+        del packages["tools/device/sangfor_xdr_v2_2"]
+    elif theirs == "hub":
+        local.save_installed_record(local.make_record(
+            plugin_type="device", plugin_id="sangfor_xdr_v2_2", version="1", source="bundled",
+            install_path=copies / "sangfor_xdr_v2_2",
+        ))
+    (root / "plugins" / ".flockspro-shipped.json").write_text(json.dumps({"version": 1, "packages": packages}), encoding="utf-8")
+    api_versioning.discover_api_service_descriptors(refresh=True)
+
+    async def fake_sync_service_tool_state(service_id: str) -> None:
+        return None
+
+    monkeypatch.setattr(plugin_index.ToolRegistry, "refresh_plugin_tools", classmethod(lambda cls: []))
+    monkeypatch.setattr(plugin_index.ToolRegistry, "init", classmethod(lambda cls: None))
+    monkeypatch.setattr(plugin_index.ToolRegistry, "list_tools", classmethod(lambda cls: []))
+    monkeypatch.setattr(intake, "sync_service_tool_state", fake_sync_service_tool_state)
+
+    created = await intake.ensure_user_device_instances(refresh_templates=True)
+
+    # Where the user level is the project level too, nothing at it is the user's alone (as before).
+    if layout == "root-in-home":
+        expected = []
+    assert [device.storage_key for device in await list_devices()] == expected
+    assert created == len(expected)
+    plugin_index.clear_device_template_cache()
+
+
 def _patch_empty_template_sources(monkeypatch, plugin_index) -> None:
     monkeypatch.setattr(plugin_index.hub_catalog, "list_catalog", lambda **kw: [])
     monkeypatch.setattr(plugin_index, "_device_tool_counts", lambda: {})

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from flocks.config.config import Config, normalize_fallback_provider_entries
+from flocks.utils.file_modes import clear_read_only
 from flocks.utils.log import Log
 
 log = Log.create(service="config.writer")
@@ -24,6 +25,7 @@ _FALLBACK_CONFIG_TEMPLATES: Dict[str, Dict[str, Any]] = {
     "flocks.json": {
         "default_models": {
             "default_parameters": {
+                "enable_thinking": True,
                 "reasoning_effort": "high",
             },
         },
@@ -62,6 +64,12 @@ def ensure_config_files() -> None:
         example_file = example_dir / example_name
 
         if target_file.exists():
+            # Earlier versions created it with copy2, which on Windows also
+            # copied the release tree's read-only attribute: nothing could
+            # write the configuration again.  .secret.json is the secret
+            # store's, which makes it 0600 whenever it opens it.
+            if target_name != ".secret.json":
+                clear_read_only(target_file)
             continue
 
         try:
@@ -77,7 +85,10 @@ def ensure_config_files() -> None:
                 if not initialize_secret_file(target_file, template):
                     continue
             elif example_file.exists():
-                shutil.copy2(example_file, target_file)
+                # The text only: the template sits in the read-only release
+                # tree, and its mode (on Windows the read-only attribute) must
+                # not come along.
+                shutil.copyfile(example_file, target_file)
             else:
                 target_file.write_text(
                     json.dumps(_FALLBACK_CONFIG_TEMPLATES[target_name], indent=2, ensure_ascii=False) + "\n",
@@ -192,6 +203,8 @@ class ConfigWriter:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
                 f.write("\n")
+            # Windows refuses to replace a read-only file (WinError 5).
+            clear_read_only(path)
             os.replace(tmp_path, str(path))
         except Exception:
             # Clean up temp file on failure
@@ -546,6 +559,18 @@ class ConfigWriter:
         """Get all model settings. Returns dict keyed by 'provider_id/model_id'."""
         data = cls._read_raw()
         return data.get("model_settings", {})
+
+    @classmethod
+    def get_global_default_parameters(cls) -> Dict[str, Any]:
+        """The parameters every model inherits (default_models.default_parameters)."""
+        data = cls._read_raw()
+        default_models = data.get("default_models")
+        parameters = (
+            default_models.get("default_parameters", {})
+            if isinstance(default_models, dict)
+            else {}
+        )
+        return dict(parameters) if isinstance(parameters, dict) else {}
 
     @classmethod
     def get_effective_model_default_parameters(

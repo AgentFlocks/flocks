@@ -376,3 +376,51 @@ class TestIsRateLimited:
         assert SessionRetry.is_rate_limited({"data": {"statusCode": 500, "message": "boom"}}) is False
         assert SessionRetry.is_rate_limited({"data": {"message": "connection reset"}}) is False
         assert SessionRetry.is_rate_limited({"data": {"message": None}}) is False
+
+
+# Out of balance, in each provider's own words (their 2026-12 error docs): a
+# stop for the user to top up, never a retry or a rate limit.
+@pytest.mark.parametrize("provider,status,code,message", [
+    ("deepseek", 402, "invalid_request_error",
+     "Error code: 402 - {'error': {'message': 'Insufficient Balance', 'type': 'unknown_error'}}"),
+    ("zhipuai", 429, "1113",
+     "Error code: 429 - {'error': {'code': '1113', 'message': '余额不足或无可用资源包,请充值。'}}"),
+    ("newapi", 403, "insufficient_user_quota",
+     "Error code: 403 - {'error': {'message': '用户额度不足, 剩余额度: ＄0.000000', 'type': 'new_api_error'}}"),
+    ("oneapi", 403, None, "Error code: 403 - {'error': {'message': '该令牌额度已用尽', 'type': 'one_api_error'}}"),
+    ("alibaba", 400, "Arrearage",
+     "Error code: 400 - {'error': {'message': 'Access denied, please make sure your account is in good standing.'}}"),
+    ("moonshot", 429, "exceeded_current_quota_error",
+     "Error code: 429 - {'error': {'message': 'Your account is suspended, please check your plan and billing details'}}"),
+    ("volcengine", 403, "AccountOverdueError",
+     "Error code: 403 - {'error': {'message': 'The request failed because your account has an overdue balance.'}}"),
+    ("siliconflow", 403, None, "Error code: 403 - {'code': 30001, 'message': 'Sorry, your account balance is insufficient'}"),
+    ("anthropic", 400, "invalid_request_error",
+     "Error code: 400 - {'error': {'message': 'Your credit balance is too low to access the Anthropic API.'}}"),
+    ("openrouter", 402, None, "Error code: 402 - {'error': {'message': 'Insufficient credits', 'code': 402}}"),
+])
+def test_an_exhausted_balance_is_quota(provider, status, code, message):
+    error = {"name": "APIError", "data": {
+        "providerID": provider, "statusCode": status, "providerCode": code,
+        "message": message, "isRetryable": True,
+    }}
+    assert SessionRetry.is_quota_exhausted(error)
+    assert SessionRetry.retryable(error) is None
+
+
+@pytest.mark.parametrize("provider,status,code,message", [
+    ("zhipuai", 429, "1302", "您当前使用该API的并发数过高，请降低并发，或联系客服增加限额。"),
+    ("zhipuai", 429, "1303", "您当前使用该API的频率过高，请降低频率，或联系客服增加限额。"),
+    ("moonshot", 429, "rate_limit_reached_error",
+     "Your account request reached max request: 3, please try again after 1 seconds"),
+    ("openai", 429, "rate_limit_exceeded", "Rate limit reached for gpt-4o on tokens per min (TPM)"),
+    ("alibaba", 429, "Throttling.RateQuota", "Requests rate limit exceeded, please try again later."),
+    ("newapi", 429, None, "当前分组上游负载已饱和，请稍后再试"),
+])
+def test_rate_limits_are_not_an_exhausted_balance(provider, status, code, message):
+    error = {"name": "APIError", "data": {
+        "providerID": provider, "statusCode": status, "providerCode": code,
+        "message": message, "isRetryable": True,
+    }}
+    assert not SessionRetry.is_quota_exhausted(error)
+    assert SessionRetry.retryable(error) is not None

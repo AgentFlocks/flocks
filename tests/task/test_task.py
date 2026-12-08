@@ -311,6 +311,88 @@ async def test_plugin_sync_does_not_overwrite_existing_scheduler_with_invalid_si
     assert unchanged.status == SchedulerStatus.ACTIVE
 
 
+def _builtin_spec(**changes) -> TaskSpec:
+    return TaskSpec(**{
+        "dedup_key": "builtin:daily", "title": "每日情报", "cron": "0 9 * * *", "timezone": "Asia/Shanghai", **changes,
+    })
+
+
+@pytest.mark.parametrize("enabled, expected", [(False, SchedulerStatus.DISABLED), (True, SchedulerStatus.ACTIVE)])
+async def test_plugin_sync_starts_a_new_task_as_its_spec_says(enabled: bool, expected: SchedulerStatus):
+    assert await upsert_task_specs([_builtin_spec(enabled=enabled)]) == 1
+
+    scheduler = await TaskStore.get_scheduler_by_dedup_key("builtin:daily")
+
+    assert scheduler.status == expected
+
+
+async def test_plugin_sync_never_has_a_task_active_that_starts_disabled(monkeypatch):
+    """A start cut short half way must not leave it on: the next one keeps the status it finds."""
+    async def stopped(*_args, **_kwargs):
+        raise OSError("the process is gone")
+
+    for name in ("update_scheduler", "update_scheduler_definition"):
+        monkeypatch.setattr(TaskStore, name, stopped)
+    await upsert_task_specs([_builtin_spec(enabled=False)])
+
+    assert (await TaskStore.get_scheduler_by_dedup_key("builtin:daily")).status == SchedulerStatus.DISABLED
+
+
+async def test_plugin_sync_keeps_a_status_set_while_it_runs(monkeypatch):
+    await upsert_task_specs([_builtin_spec()])
+    read = TaskStore.get_scheduler_by_dedup_key
+
+    async def read_then_disabled_elsewhere(dedup_key: str):
+        found = await read(dedup_key)
+        await TaskManager.disable_scheduler(found.id)
+        return found
+
+    monkeypatch.setattr(TaskStore, "get_scheduler_by_dedup_key", read_then_disabled_elsewhere)
+    await upsert_task_specs([_builtin_spec(title="每日情报（新版）", tags=["new"])])
+
+    synced = await read("builtin:daily")
+    assert (synced.title, synced.tags, synced.status) == ("每日情报（新版）", ["new"], SchedulerStatus.DISABLED)
+
+
+async def test_plugin_sync_leaves_a_task_another_start_created(monkeypatch):
+    await upsert_task_specs([_builtin_spec(enabled=False)])
+    misses = [None]
+    read = TaskStore.get_scheduler_by_dedup_key
+
+    async def missed_once(dedup_key: str):
+        return misses.pop() if misses else await read(dedup_key)
+
+    monkeypatch.setattr(TaskStore, "get_scheduler_by_dedup_key", missed_once)
+
+    assert await upsert_task_specs([_builtin_spec(enabled=True)]) == 0
+    assert (await read("builtin:daily")).status == SchedulerStatus.DISABLED
+
+
+@pytest.mark.parametrize("spec_enabled", [False, True])
+@pytest.mark.parametrize(
+    "act, expected",
+    [
+        (TaskManager.enable_scheduler, SchedulerStatus.ACTIVE),
+        (TaskManager.disable_scheduler, SchedulerStatus.DISABLED),
+        # Deleting a built-in task archives it, so that it does not come back.
+        (TaskManager.delete_scheduler, SchedulerStatus.ARCHIVED),
+    ],
+)
+async def test_plugin_sync_keeps_the_status_the_user_gave_a_builtin_task(act, expected, spec_enabled: bool):
+    """INC-D2F0A4B8: the sync of every start (a restart, an update, an upgrade) set it back to the spec's."""
+    await upsert_task_specs([_builtin_spec(enabled=spec_enabled)])
+    scheduler = await TaskStore.get_scheduler_by_dedup_key("builtin:daily")
+    await act(scheduler.id)
+
+    assert await upsert_task_specs([_builtin_spec(enabled=spec_enabled, title="每日情报（新版）", cron="0 8 * * *")]) == 0
+
+    synced = await TaskStore.get_scheduler_by_dedup_key("builtin:daily")
+    assert synced.id == scheduler.id
+    assert synced.status == expected
+    # What the task is still follows its definition.
+    assert (synced.title, synced.trigger.cron) == ("每日情报（新版）", "0 8 * * *")
+
+
 @pytest.mark.asyncio
 async def test_update_scheduler_with_trigger_run_once_preserves_existing_cron_when_omitted(
     tmp_path: Path,

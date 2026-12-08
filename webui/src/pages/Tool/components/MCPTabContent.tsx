@@ -470,9 +470,11 @@ export default function MCPTabContent({
     const inventory = await loadGroupItems();
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveGroup, reloadGroupData, t, false, 'mcp');
   };
-  const createGroup = async (key: string, group: string) => {
+  const createGroup = async (key: string | null, group: string) => {
     const inventory = await loadGroupItems();
     if (inventory.some((item) => matchesGroup(item.group, group))) throw new Error(t('pluginGroups:validation.duplicate'));
+    // Without a first item only the name is checked: the group starts empty.
+    if (key === null) return;
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveGroup, reloadGroupData, t, false, 'mcp');
   };
   const changeGroup = async (from: string, to: string | null) => {
@@ -487,7 +489,7 @@ export default function MCPTabContent({
 
   return (
     <div className="flex flex-col gap-4 md:flex-row">
-      <GroupNav itemKind="mcp" inventoryComplete={!serversLoading && serversError === null && !catalogLoading} preferenceKey="tools.mcp" {...deriveGroupNav(groupItems)} items={groupItems} selection={groupSelection} onSelect={setGroupSelection} onMove={moveGroup} onCreate={createGroup} onRename={changeGroup} onDelete={(name) => changeGroup(name, null)} {...groupDrag} />
+      <GroupNav itemKind="mcp" scope="mcp" inventoryComplete={!serversLoading && serversError === null && !catalogLoading} preferenceKey="tools.mcp" {...deriveGroupNav(groupItems)} items={groupItems} selection={groupSelection} onSelect={setGroupSelection} onMove={moveGroup} onCreate={createGroup} onRename={changeGroup} onDelete={(name) => changeGroup(name, null)} {...groupDrag} />
       <div className="min-w-0 flex-1 space-y-4">
       {serversError !== null && <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
         <span>{extractErrorMessage(serversError, t('alert.refreshFailedTitle'))}</span>

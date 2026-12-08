@@ -51,6 +51,8 @@ export interface WebUIContractWorkspaceListItem {
   locked?: boolean;
   /** The extension's own reason, handed to its `workspace.lockedNotice` component. */
   lockReason?: string | null;
+  /** top: its suite had a top-level tab before the scene manager; soc: installed since (see HubSceneSuite). */
+  navPlacement?: 'top' | 'soc' | null;
 }
 
 export interface WebUIContractPageManifest {
@@ -77,6 +79,17 @@ export interface WebUIContractPageDetail {
   manifest: WebUIContractPageManifest;
   build: WebUIContractPageBuildMeta;
   sourceFiles: string[];
+}
+
+/** Which version of a page's server code (`api/`) is in place; `codeSha256` is null without server code. */
+export interface WebUIContractPageServerCode {
+  pageId: string;
+  codeSha256: string | null;
+}
+
+/** The version recorded as met by the signed-in user; `updated` once per user, page and new version. */
+export interface WebUIContractPageServerCodeSeen extends WebUIContractPageServerCode {
+  updated: boolean;
 }
 
 export interface WebUIContractPageCreateRequest {
@@ -114,6 +127,11 @@ export const webuiContractPagesAPI = {
 
   get: (pageId: string) =>
     client.get<WebUIContractPageDetail>(`/api/contracts/webui/pages/${pageId}`),
+
+  markServerCodeSeen: (pageId: string) =>
+    client.post<WebUIContractPageServerCodeSeen>(
+      `/api/contracts/webui/pages/${encodeURIComponent(pageId)}/server-code/seen`,
+    ),
 
   save: (pageId: string, payload: WebUIContractPageSaveRequest) =>
     client.put<{ manifest: WebUIContractPageManifest; build: WebUIContractPageBuildMeta }>(
