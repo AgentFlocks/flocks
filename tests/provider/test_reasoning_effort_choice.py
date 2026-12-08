@@ -46,6 +46,7 @@ def choice(**changes):
     shown = {
         "levels": GPT_LEVELS, "configured": None, "default": "high", "effective": "high",
         "applies_when_off": False, "pinned_by_extra_body": False, "extra_body_effort": None,
+        "reasoning_off": False,
     }
     shown.update(changes)
     return shown
@@ -158,6 +159,7 @@ def test_a_model_that_sends_the_level_with_reasoning_off_says_so(write_config):
     }}}})
     assert describe("moonshot", "kimi-k3") == choice(
         levels=["low", "high", "max"], configured="low", effective="low", applies_when_off=True,
+        reasoning_off=True,
     )
     assert kimi_request()["extra_body"]["reasoning_effort"] == "low"
 
@@ -233,6 +235,84 @@ def test_a_single_level_is_no_choice(write_config, monkeypatch):
 def test_a_model_without_effort_levels_offers_no_choice(write_config):
     write_config({"default_models": {"default_parameters": {"reasoning_effort": "low"}}})
     assert describe("openai-compatible", "no-such-model") is None
+
+
+# The level picked in the chat composer for one turn (the user message's variant).
+
+
+def turn_request(provider_id: str = "openai", model_id: str = "gpt-5.4", turn=None) -> dict:
+    return provider_options.build_provider_options(
+        provider_id, model_id, turn_reasoning_effort=turn, resolve_max_tokens=False,
+    )
+
+
+@pytest.mark.parametrize(("value", "level"), [
+    ("low", "low"), (" XHigh ", "xhigh"), ("max", "max"), ("minimal", "minimal"),
+    ("turbo", None), ("concise", None), ("", None), (None, None), (3, None),
+])
+def test_only_the_reasoning_levels_name_a_turns_choice(value, level):
+    assert provider_options.normalize_reasoning_effort(value) == level
+
+
+def test_a_turns_choice_replaces_the_configured_level_for_that_turn(write_config):
+    write_config({
+        "default_models": {"default_parameters": {"reasoning_effort": "medium"}},
+        "model_settings": {"openai/gpt-5.4": {"default_parameters": {"reasoning_effort": "low"}}},
+    })
+    assert turn_request(turn="xhigh") == {"reasoningEffort": "xhigh"}
+    # Nothing is saved: a turn without a choice still uses the model's setting.
+    assert request_effort() == "low"
+    assert describe()["effective"] == "low"
+
+
+def test_a_turns_choice_the_model_lacks_lands_where_a_setting_would(write_config):
+    write_config({})
+    assert turn_request(turn="max") == {"reasoningEffort": "xhigh"}
+    assert turn_request(turn="minimal") == {"reasoningEffort": "low"}
+
+
+def test_a_name_that_is_no_level_keeps_the_configured_level(write_config):
+    write_config({"model_settings": {"openai/gpt-5.4": {"default_parameters": {"reasoning_effort": "medium"}}}})
+    for turn in ("turbo", "", None):
+        assert turn_request(turn=turn) == {"reasoningEffort": "medium"}
+
+
+def test_a_turns_choice_reaches_models_that_take_the_level_in_extra_body(write_config):
+    write_config({})
+    assert turn_request("deepseek", "deepseek-v4-pro", turn="max")["extra_body"] == {
+        "thinking": {"type": "enabled"}, "reasoning_effort": "max",
+    }
+    assert turn_request("moonshot", "kimi-k3", turn="low")["extra_body"] == {"reasoning_effort": "low"}
+
+
+def test_an_extra_body_effort_still_wins_over_a_turns_choice(write_config):
+    write_config({"model_settings": {"moonshot/kimi-k3": {"default_parameters": {
+        "extra_body": {"reasoning_effort": "max"},
+    }}}})
+    assert turn_request("moonshot", "kimi-k3", turn="low")["extra_body"]["reasoning_effort"] == "max"
+
+
+def test_with_reasoning_off_a_turns_choice_changes_only_what_the_switch_leaves(write_config):
+    write_config({"model_settings": {
+        "openai/gpt-5.4": {"default_parameters": {"enable_thinking": False}},
+        "moonshot/kimi-k3": {"default_parameters": {"enable_thinking": False}},
+    }})
+    assert describe()["reasoning_off"] is True
+    assert turn_request(turn="xhigh") == {}
+    # Kimi K3 sends the level with the switch off as well.
+    assert describe("moonshot", "kimi-k3")["reasoning_off"] is True
+    assert turn_request("moonshot", "kimi-k3", turn="max") == {"extra_body": {"reasoning_effort": "max"}}
+
+
+def test_reasoning_off_follows_the_switch_requests_use(write_config):
+    write_config({"default_models": {"default_parameters": {"enable_thinking": False}}})
+    assert describe()["reasoning_off"] is True
+    write_config({
+        "default_models": {"default_parameters": {"enable_thinking": False}},
+        "model_settings": {"openai/gpt-5.4": {"default_parameters": {"enable_thinking": True}}},
+    })
+    assert describe()["reasoning_off"] is False
+    assert turn_request(turn="low") == {"reasoningEffort": "low"}
 
 
 def _client() -> TestClient:
