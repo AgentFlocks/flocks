@@ -176,6 +176,9 @@
     "pinned": "固定",
     "pinnedTitle": "该模型的 extra_body 把 reasoning_effort 固定为{{level}}，请求都按它发，这里选不了。",
     "pinnedEmptyTitle": "该模型的 extra_body 把 reasoning_effort 设成了空值，请求都按空值发，这里选不了。",
+    "failed": "读取失败",
+    "failedTitle": "没读到当前模型的思考强度档位，消息按模型设置发送。点击重新读取。",
+    "failedSend": "没读到当前模型的思考强度档位，这条消息按模型设置发送",
     "levels": {
       "minimal": "极低",
       "low": "低",

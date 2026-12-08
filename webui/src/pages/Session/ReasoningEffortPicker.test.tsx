@@ -150,4 +150,22 @@ describe('ReasoningEffortPicker', () => {
     expect(within(menu).getByText('reasoningPicker.offStillApplies')).toBeInTheDocument();
     expect(within(menu).getAllByRole('menuitemradio')).toHaveLength(4);
   });
+
+  it('shows a failed read instead of hiding, and reads the levels again when clicked', async () => {
+    const user = userEvent.setup();
+    const onOpen = vi.fn();
+    render(<ReasoningEffortPicker options={null} status="failed" choice="high" onChoose={vi.fn()} onOpen={onOpen} />);
+    const chip = screen.getByRole('button', { name: 'reasoningPicker.failedTitle' });
+    expect(chip).toHaveTextContent('reasoningPicker.chip[reasoningPicker.failed]');
+    await user.click(chip);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+  });
+
+  it.each(['idle', 'loading', 'unsupported'] as const)('shows nothing while the read is %s', (status) => {
+    const { container } = render(
+      <ReasoningEffortPicker options={null} status={status} choice="high" onChoose={vi.fn()} />,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
 });
