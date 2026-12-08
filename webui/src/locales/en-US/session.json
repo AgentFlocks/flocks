@@ -353,16 +353,21 @@
       "selectWithImage": "Upload files or images",
       "remove": "Remove file",
       "retry": "Retry upload",
-      "dropHint": "Drop document files to upload",
+      "dropHint": "Drop to upload files, images or folders",
       "waiting": "Files are still uploading. Please wait before sending.",
-      "invalidType": "Only txt, md, json, yaml, yml, xml, csv, pdf, doc, docx, html, htm, ppt, pptx, xls, xlsx, and zip files are supported",
       "errorGeneric": "Upload failed. Please try again.",
       "imageNotSupported": "The current model does not support image analysis. Please select a vision-capable model in the model settings.",
+      "folderLimit": "Upload up to {{count}} files at a time. Please select a smaller folder.",
+      "emptyFolder": "This folder contains no files to upload.",
+      "folderReadError": "Could not read the folder. Check access permissions and try again.",
+      "readingFolder": "Reading folder…",
+      "folderNotSupported": "Folder selection is not supported in this browser. Please use Chrome, Edge or Firefox.",
       "imageNotSupportedBanner": "Image analysis is not supported by the current model"
     },
     "addMenu": {
       "title": "Add",
-      "files": "Files and images",
+      "files": "Files and folders",
+      "folder": "Folder",
       "agent": "Agent",
       "workflows": "Workflows",
       "skills": "Skills",
@@ -510,7 +515,16 @@
       "allowOnce": "Allow once",
       "replyFailed": "Failed to submit the decision, please retry."
     },
-    "sendFailed": "Send failed"
+    "sendFailed": "Send failed",
+    "control": {
+      "failed": "Command failed",
+      "unsupported": "These commands require a main session and no attachments.",
+      "forkReply": "Fork from this reply",
+      "btwFollowing": "Following the main conversation · refreshed with each question",
+      "insertPending": "Waiting for the next step",
+      "openBtw": "BTW",
+      "sideQuestion": "Side question only"
+    }
   },
   "context": {
     "title": "Context",
@@ -549,6 +563,7 @@
     "emptyFolder": "This folder is empty",
     "project": "Project",
     "folder": "Folder",
+    "folderUnavailable": "Unavailable",
     "loaded": "Loaded",
     "loading": "Loading",
     "failed": "Failed",
@@ -631,6 +646,9 @@
   "projectPathUnavailable": "Project directory unavailable",
   "projectDirectoryFallbackTitle": "Project folder unavailable",
   "projectDirectoryFallbackDescription": "The original folder is unavailable. This session will continue in {{path}}.",
+  "contextOverflowRetryTitle": "Context exceeded the model's limit; adjusted and retrying",
+  "contextOverflowRetryDescription": "The model reports a context window of {{window}} tokens. If the model settings list a larger window, change it to {{window}}.",
+  "contextOverflowRetryDescriptionUnknown": "The model said this request is longer than its context window. Compacting the history and retrying.",
   "defaultProjectName": "Default",
   "noProjectSessions": "No conversations",
   "projectDialog": {
@@ -891,5 +909,22 @@
       "inferences": "Inferences",
       "openItems": "Open items"
     }
+  },
+  "sceneCard": {
+    "secretHint": "The secret is kept in the secret store only: never in the conversation, summaries or logs.",
+    "secretReplace": "Set. Enter a new value to replace it",
+    "secretSubmit": "Submit securely",
+    "secretSaved": "Saved securely",
+    "secretFailed": "Could not save",
+    "show": "Show",
+    "hide": "Hide",
+    "checkPassed": "Configuration check passed",
+    "checkFailed": "Configuration check failed",
+    "useNow": "Use now",
+    "useFailed": "Could not open the scene",
+    "startUse": "Start using the scene",
+    "startUseGroup": "Scene",
+    "collapse": "Hide",
+    "expand": "Show"
   }
 }

@@ -354,16 +354,21 @@
       "selectWithImage": "上传文件或图片",
       "remove": "移除文件",
       "retry": "重试上传",
-      "dropHint": "松开以上传文档文件",
+      "dropHint": "松开以上传文件、图片或文件夹",
       "waiting": "文件上传中，请等待完成后发送",
-      "invalidType": "仅支持 txt、md、json、yaml、yml、xml、csv、pdf、doc、docx、html、htm、ppt、pptx、xls、xlsx、zip",
       "errorGeneric": "上传失败，请重试",
       "imageNotSupported": "当前模型不支持图片分析，请在模型配置中选择支持视觉的模型",
+      "folderLimit": "每次最多上传 {{count}} 个文件，请选择更小的文件夹",
+      "emptyFolder": "文件夹中没有可上传的文件",
+      "folderReadError": "无法读取文件夹，请检查访问权限后重试",
+      "readingFolder": "正在读取文件夹…",
+      "folderNotSupported": "当前浏览器不支持文件夹选择，请使用 Chrome、Edge 或 Firefox",
       "imageNotSupportedBanner": "当前模型不支持图片分析"
     },
     "addMenu": {
       "title": "添加",
-      "files": "文件和图片",
+      "files": "文件和文件夹",
+      "folder": "文件夹",
       "agent": "智能体",
       "workflows": "工作流",
       "skills": "技能",
@@ -511,7 +516,16 @@
       "allowOnce": "允许一次",
       "replyFailed": "提交确认失败，请重试。"
     },
-    "sendFailed": "发送失败"
+    "sendFailed": "发送失败",
+    "control": {
+      "failed": "命令执行失败",
+      "unsupported": "这些命令请在主会话中使用，且不要附加文件。",
+      "forkReply": "从此回复 Fork",
+      "btwFollowing": "跟随主会话 · 每次提问更新上下文",
+      "insertPending": "等待下一轮处理",
+      "openBtw": "BTW",
+      "sideQuestion": "仅旁路问答"
+    }
   },
   "context": {
     "title": "上下文",
@@ -550,6 +564,7 @@
     "emptyFolder": "文件夹为空",
     "project": "项目",
     "folder": "文件夹",
+    "folderUnavailable": "无法浏览",
     "loaded": "已加载",
     "loading": "加载中",
     "failed": "加载失败",
@@ -632,6 +647,9 @@
   "projectPathUnavailable": "项目目录不可用",
   "projectDirectoryFallbackTitle": "项目文件夹不可用",
   "projectDirectoryFallbackDescription": "原文件夹不可用，本次会话将改用 {{path}} 继续运行。",
+  "contextOverflowRetryTitle": "上下文超出模型上限，已自动调整后重试",
+  "contextOverflowRetryDescription": "模型返回的上下文上限是 {{window}} tokens。如果模型设置里的上下文窗口比这个数大，建议改成 {{window}}。",
+  "contextOverflowRetryDescriptionUnknown": "模型提示本次请求超出上下文上限，正在压缩历史后重试。",
   "defaultProjectName": "默认",
   "noProjectSessions": "暂无会话",
   "projectDialog": {
@@ -892,5 +910,22 @@
       "inferences": "推断",
       "openItems": "未完成项"
     }
+  },
+  "sceneCard": {
+    "secretHint": "凭据只保存在凭据库，不会出现在对话、摘要或日志里。",
+    "secretReplace": "已设置，可重新填写",
+    "secretSubmit": "安全提交",
+    "secretSaved": "已安全保存",
+    "secretFailed": "保存失败",
+    "show": "显示",
+    "hide": "隐藏",
+    "checkPassed": "配置验证通过",
+    "checkFailed": "配置验证未通过",
+    "useNow": "立即使用",
+    "useFailed": "无法打开场景",
+    "startUse": "开始使用场景",
+    "startUseGroup": "场景使用",
+    "collapse": "收起提示",
+    "expand": "展开提示"
   }
 }

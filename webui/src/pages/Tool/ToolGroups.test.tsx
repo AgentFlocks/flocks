@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInstance } from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
@@ -9,6 +9,7 @@ import zhTool from '@/locales/zh-CN/tool.json';
 import enTool from '@/locales/en-US/tool.json';
 import zhGroups from '@/locales/zh-CN/pluginGroups.json';
 import enGroups from '@/locales/en-US/pluginGroups.json';
+import { pluginGroupsFake } from '@/test/mocks/pluginGroups';
 
 const mocks = vi.hoisted(() => ({
   listPage: vi.fn(), get: vi.fn(), patch: vi.fn(), refresh: vi.fn(), listServices: vi.fn(), listMcp: vi.fn(),
@@ -24,6 +25,10 @@ vi.mock('@/api/client', () => ({ default: {
   patch: (...args: unknown[]) => mocks.patch(...args),
   post: (...args: unknown[]) => mocks.refresh(...args),
 } }));
+vi.mock('@/api/pluginGroups', async (importOriginal) => {
+  const { pluginGroupsFake } = await import('@/test/mocks/pluginGroups');
+  return { ...(await importOriginal<typeof import('@/api/pluginGroups')>()), pluginGroupAPI: pluginGroupsFake.api };
+});
 vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ user: mocks.auth }) }));
 vi.mock('@/api/provider', () => ({ providerAPI: { listApiServices: mocks.listServices, updateApiService: mocks.updateService, deleteApiService: mocks.deleteService } }));
 vi.mock('@/components/common/Toast', async (importOriginal) => ({
@@ -38,6 +43,8 @@ const nativeRow = (name: string) => (
   ?? screen.queryByTestId(`local-tool-card-${name}`)
   ?? screen.getByRole('button', { name: new RegExp(`^${name}(?: |$)`) }).closest('[draggable]')
 ) as HTMLElement;
+const toolNavNames = () => Array.from(screen.getByRole('complementary', { name: '分组' }).querySelectorAll('button[aria-pressed]'))
+  .map((button) => button.getAttribute('title')).filter((title) => title !== '全部' && title !== '未分组');
 // The list row's visible fields (name, category, source, provider, status); cards must keep each one.
 const rowFields = (row: HTMLElement) => [
   ...Array.from(row.children[1].children).map((cell) => cell.textContent ?? ''),
@@ -63,6 +70,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   window.localStorage.clear();
   __resetToolsResourceForTesting();
+  pluginGroupsFake.reset();
   mocks.auth.role = 'admin';
   vi.spyOn(window, 'confirm').mockReturnValue(true);
   inventory = Array.from({ length: 61 }, (_, index) => ({
@@ -587,6 +595,138 @@ describe('Tools native group attributes and original view preservation', () => {
     expect(mocks.listPage).toHaveBeenCalledWith(expect.objectContaining({ limit: 1, group: undefined, q: undefined }));
   });
 
+  it('keeps a group and its selection when its last tool moves out, until the group is deleted', async () => {
+    inventory.forEach((tool, index) => { if (index > 0 && tool.group === 'Alpha') tool.group = 'Beta'; });
+    await mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha 1' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Alpha 1' })).toHaveAttribute('aria-pressed', 'true'));
+    fireEvent.keyDown(nativeRow('tool_00'), { key: 'm', altKey: true });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'Beta' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledExactlyOnceWith('/api/tools/tool_00', { group: 'Beta' }));
+    await screen.findByRole('button', { name: 'Beta 60' });
+    // Before (BUG-1b1a6dc37b955db0) Alpha disappeared here and the page went back to All.
+    expect(screen.getByRole('button', { name: 'Alpha 0' })).toHaveAttribute('aria-pressed', 'true');
+    expect(pluginGroupsFake.lists.get('tool')).toEqual(['Alpha', 'Beta']);
+
+    // Deleting the empty group asks nothing, writes no tool and leaves it for All.
+    fireEvent.click(screen.getByRole('button', { name: '删除分组 Alpha' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Alpha / })).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: '全部 61' })).toHaveAttribute('aria-pressed', 'true');
+    expect(pluginGroupsFake.lists.get('tool')).toEqual(['Beta']);
+    expect(window.confirm).not.toHaveBeenCalled();
+    expect(mocks.patch).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes nothing to the page list when deleting a group is declined (Codex MF5)', async () => {
+    vi.mocked(window.confirm).mockReturnValue(false);
+    await mount();
+    fireEvent.change(screen.getByPlaceholderText(zhTool.search.placeholder), { target: { value: 'tool_45' } });
+    await screen.findByRole('button', { name: 'Beta 1' });
+    fireEvent.click(screen.getByRole('button', { name: '删除分组 Beta' }));
+    await waitFor(() => expect(window.confirm).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByRole('button', { name: '新建分组' })).toBeEnabled());
+    fireEvent.change(screen.getByPlaceholderText(zhTool.search.placeholder), { target: { value: '' } });
+    await screen.findByRole('button', { name: 'Alpha 30' });
+    expect(toolNavNames()).toEqual(['Alpha', 'Beta']);
+    expect(pluginGroupsFake.calls.filter((call) => call.op !== 'get')).toEqual([]);
+    expect(pluginGroupsFake.lists.has('tool')).toBe(false);
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+
+  it.each([[true, 'Beta 30'], [false, '全部 61']] as const)('leaves the group picked while a delete saves the tools, though the page showed a new side bar meanwhile (picked: %s, Codex recheck)', async (pick, after) => {
+    await mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha 30' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Alpha 30' })).toHaveAttribute('aria-pressed', 'true'));
+    // The tools are saved one by one: the first one waits, so a group can be picked meanwhile.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const save = mocks.patch.getMockImplementation()!;
+    mocks.patch.mockImplementationOnce(async (...args: unknown[]) => { await held; return save(...args); });
+    fireEvent.click(screen.getByRole('button', { name: '删除分组 Alpha' }));
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(1));
+    if (pick) {
+      // Beta was never loaded: the page shows its loading state, then a new side bar.
+      fireEvent.click(screen.getByRole('button', { name: 'Beta 30' }));
+      await waitFor(() => expect(mocks.listPage).toHaveBeenCalledWith(expect.objectContaining({ group: 'Beta' })));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Beta 30' })).toHaveAttribute('aria-pressed', 'true'));
+    }
+    release();
+    await waitFor(() => expect(pluginGroupsFake.lists.get('tool')).toEqual(['Beta']));
+    // Past the delete's last step (it ends right after the list answers).
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(mocks.patch).toHaveBeenCalledTimes(30);
+    await waitFor(() => expect(screen.getByRole('button', { name: after })).toHaveAttribute('aria-pressed', 'true'));
+  });
+
+  it.each(['rename', 'delete'] as const)('leaves a kept group as it is in the page list when a filter hides its tools on %s (Codex MF2)', async (operation) => {
+    pluginGroupsFake.lists.set('tool', ['Alpha', 'Beta']);
+    await mount();
+    const change = () => {
+      if (operation === 'delete') { fireEvent.click(screen.getByRole('button', { name: '删除分组 Alpha' })); return; }
+      fireEvent.click(screen.getByRole('button', { name: '重命名分组 Alpha' }));
+      fireEvent.change(screen.getByRole('textbox', { name: '分组名称' }), { target: { value: 'Gamma' } });
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '保存' }));
+    };
+    // None of Alpha's 30 tools match: it shows with 0 but is not empty, so nothing changes.
+    fireEvent.change(screen.getByPlaceholderText(zhTool.search.placeholder), { target: { value: 'tool_45' } });
+    await screen.findByRole('button', { name: 'Alpha 0' });
+    change();
+    expect(await screen.findByRole('alert')).toHaveTextContent(zhGroups.errors.hiddenByFilter.replace('{{noun}}', '工具'));
+    expect(pluginGroupsFake.lists.get('tool')).toEqual(['Alpha', 'Beta']);
+    expect(mocks.patch).not.toHaveBeenCalled();
+    if (operation === 'rename') fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '取消' }));
+
+    // Ten match: only those change, after the one confirmation; Alpha keeps its name and place.
+    fireEvent.change(screen.getByPlaceholderText(zhTool.search.placeholder), { target: { value: 'tool_0' } });
+    await screen.findByRole('button', { name: 'Alpha 10' });
+    change();
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(10));
+    await waitFor(() => expect(screen.getByRole('button', { name: '新建分组' })).toBeEnabled());
+    expect(window.confirm).toHaveBeenCalledTimes(1);
+    expect(pluginGroupsFake.lists.get('tool')).toEqual(['Alpha', 'Beta']);
+    expect(inventory[0].group).toBe(operation === 'rename' ? 'Gamma' : null);
+    expect(inventory[10].group).toBe('Alpha');
+  });
+
+  it('checks a new empty group against every tool, also those a filter hides (Codex MF4)', async () => {
+    await mount();
+    fireEvent.change(screen.getByPlaceholderText(zhTool.search.placeholder), { target: { value: 'tool_45' } });
+    await screen.findByRole('button', { name: 'Beta 1' });
+    expect(toolNavNames()).toEqual(['Beta']);
+    fireEvent.click(screen.getByRole('button', { name: '新建分组' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '分组名称' }), { target: { value: 'Alpha' } });
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(zhGroups.validation.duplicate));
+    expect(pluginGroupsFake.calls.filter((call) => call.op !== 'get')).toEqual([]);
+    expect(pluginGroupsFake.lists.has('tool')).toBe(false);
+  });
+
+  it('makes a new group before its first tool leaves the selected one, and keeps the tool when it is refused (Codex MF3)', async () => {
+    inventory.forEach((tool, index) => { if (index > 0 && tool.group === 'Alpha') tool.group = 'Beta'; });
+    await mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha 1' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Alpha 1' })).toHaveAttribute('aria-pressed', 'true'));
+    const create = (name: string) => {
+      fireEvent.click(screen.getByRole('button', { name: '新建分组' }));
+      fireEvent.change(screen.getByRole('textbox', { name: '分组名称' }), { target: { value: name } });
+      fireEvent.change(within(screen.getByRole('dialog')).getByRole('combobox'), { target: { value: 'tool_00' } });
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '保存' }));
+    };
+    // Another page has just made an empty Gamma: refused, and tool_00 stays in Alpha.
+    pluginGroupsFake.lists.set('tool', ['Gamma']);
+    create('Gamma');
+    expect(await screen.findByRole('alert')).toHaveTextContent('已有同名分组');
+    expect(mocks.patch).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '取消' }));
+
+    create('Delta');
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledExactlyOnceWith('/api/tools/tool_00', { group: 'Delta' }));
+    await screen.findByRole('button', { name: 'Delta 1' });
+    expect(screen.getByRole('button', { name: 'Alpha 0' })).toHaveAttribute('aria-pressed', 'true');
+    expect(pluginGroupsFake.lists.get('tool')).toEqual(['Gamma', 'Alpha', 'Beta', 'Delta']);
+  });
+
   it('cancels the single native delete confirmation without a preview dialog or writes', async () => {
     vi.mocked(window.confirm).mockReturnValue(false);
     await mount();
@@ -614,6 +754,7 @@ describe('Tools native group attributes and original view preservation', () => {
 
   it('permits filtering but gates native settings writes for non-admins', async () => {
     mocks.auth.role = 'member';
+    pluginGroupsFake.state.role = 'member';
     await mount();
     const dataTransfer = { setData: vi.fn() };
     expect(fireEvent.dragStart(nativeRow('tool_00'), { dataTransfer })).toBe(false);

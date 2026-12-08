@@ -280,6 +280,8 @@ class StepStartPart(BaseModel):
     messageID: str = Field(..., description="Message ID")
     type: Literal["step-start"] = "step-start"
     snapshot: Optional[str] = Field(None, description="Snapshot ID")
+    requestInput: Optional[Dict[str, Any]] = Field(None, description="Recorded provider-bound request; absent for legacy activity")
+    modelTiming: Optional[Dict[str, Any]] = Field(None, description="Observed request/first-content/last-content times")
     # Optional model-stream activity. Legacy step markers have no timing.
     time: Optional[PartTime] = None
 
@@ -2336,6 +2338,9 @@ class Message:
                     raise
 
                 log.info("message.deleted", {"id": message_id, "session_id": session_id})
+                from flocks.session import request_snapshots
+                await request_snapshots.forget_since(
+                    session_id, request_snapshots.earliest_created([removed_message]))
                 return True
             return False
 
@@ -2483,6 +2488,9 @@ class Message:
         # reload sees the just-written kept list. (Retention only deletes from
         # idle sessions, which have no pending part flush.)
         cls._drop_cached_session(session_id, discard_lock=False)
+        from flocks.session import request_snapshots
+        await request_snapshots.forget_since(session_id, request_snapshots.earliest_created(
+            item for item in stored if isinstance(item, dict) and item.get("id") in targets))
 
         if removed_uploads and sweep_uploads:
             await UploadSweep(sessions=[session_id]).run()
@@ -2586,6 +2594,8 @@ class Message:
             cls._parts_storage_format[session_id] = "per_message"
             cls._parts_fully_loaded.add(session_id)
             cls._cancel_parts_flush_task(session_id)
+            from flocks.session import request_snapshots
+            await request_snapshots.forget_since(session_id, None)
 
             log.info("messages.cleared", {
                 "session_id": session_id,
@@ -3084,6 +3094,12 @@ class Message:
                     except BaseException:
                         cls._restore_parts(session_id, message_id, before)
                         raise
+                    from flocks.session import request_snapshots
+                    index = cls._msg_id_index.get(session_id, {}).get(message_id)
+                    messages = cls._messages_cache.get(session_id, [])
+                    await request_snapshots.forget_since(session_id, (
+                        request_snapshots.earliest_created([messages[index]])
+                        if index is not None and index < len(messages) else None))
                     
                     log.info("message.part_removed", {
                         "message_id": message_id,
@@ -3366,13 +3382,14 @@ class UploadSweep:
     async def _named_on(db: Any, candidates: Dict[str, str]) -> set:
         tokens = {relative: _tokens(relative) for relative in candidates}
         fragments = sorted({f"/{session_id}/" for session_id in candidates.values()})
+        parts_where, parts_params = Storage._prefix_range(f"{Message._PARTS_PREFIX}:")
         named: set = set()
         for start in range(0, len(fragments), _FRAGMENTS_PER_QUERY):
             chunk = fragments[start:start + _FRAGMENTS_PER_QUERY]
             mentions = " OR ".join("instr(value, ?) > 0" for _ in chunk)
             async with db.execute(
-                f"SELECT value FROM storage WHERE {Storage._like_prefix_clause()} AND ({mentions})",
-                (Storage._like_prefix_pattern(f"{Message._PARTS_PREFIX}:"), *chunk),
+                f"SELECT value FROM storage WHERE {parts_where} AND ({mentions})",
+                (*parts_params, *chunk),
             ) as cursor:
                 async for (body,) in cursor:
                     for relative, forms in tokens.items():

@@ -26,6 +26,67 @@ from flocks.utils.log import Log
 log = Log.create(service="sandbox.context")
 
 
+def _project_directory(workspace_dir: Optional[str]) -> Optional[str]:
+    """The session's directory, when the sandbox may mount it or copy files from it.
+
+    A session without a directory has none: the server's working directory
+    is not the session's project. Nor is the filesystem root, the home
+    directory, a directory holding Flocks' own files (its root, config or
+    data directory), or one inside the config or data directory (other
+    sessions' attachments, the databases): mounted into the container, or
+    copied into the sandbox's workspace, those would give the sandboxed
+    session the server's settings, keys and data. Such a session works in
+    the sandbox's own workspace.
+    """
+    raw = str(workspace_dir or "").strip()
+    if not raw:
+        return None
+    path = os.path.expanduser(raw)
+    real = os.path.realpath(path)
+
+    from flocks.db_backend import config_dir, data_dir, runtime_root
+
+    def within(child: str, parent: str) -> bool:
+        return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+    holding = [os.path.expanduser("~"), str(runtime_root()), str(config_dir()), str(data_dir())]
+    inside = [str(config_dir()), str(data_dir())]
+    for directory in holding + inside:
+        protected = os.path.realpath(directory)
+        if within(protected, real) or (directory in inside and within(real, protected)):
+            log.warn(
+                "sandbox.workspace_not_mounted",
+                {"directory": raw, "reason": "holds or is inside Flocks' own files", "protected": directory},
+            )
+            return None
+    return path
+
+
+class SandboxWorkspaceUnsafe(RuntimeError):
+    """The sandbox's workspace holds what a sandboxed session must not reach; it is not used."""
+
+
+def _refuse_copied_flocks_files(workspace_dir: str) -> None:
+    """Refuse a workspace into which an older version copied Flocks' own directory.
+
+    The workspace used to be seeded with the session directory's ``.flocks``;
+    for a session in the home directory that was Flocks' own root (settings,
+    keys, data). It stays where it is for whoever looks after the server to
+    move out: the sandbox is not used until then.
+    """
+    import glob
+
+    copied = os.path.join(workspace_dir, ".flocks")
+    # Flocks' own root, whatever its config and data directories are called: the
+    # settings' secrets file, a database, the data or bundled PostgreSQL directory.
+    marks = (".secret.json", os.path.join("*", ".secret.json"), os.path.join("*", "flocks.db"), "data", "postgres")
+    if any(glob.glob(os.path.join(glob.escape(copied), mark), include_hidden=True) for mark in marks):
+        raise SandboxWorkspaceUnsafe(
+            f"the sandbox workspace holds a copy of Flocks' own files ({copied}), "
+            "made by an older version; move it out of the workspace to use the sandbox"
+        )
+
+
 async def resolve_sandbox_context(
     config_data: Optional[Dict[str, Any]] = None,
     session_key: Optional[str] = None,
@@ -75,9 +136,7 @@ async def resolve_sandbox_context(
     await maybe_prune_sandboxes(cfg)
 
     # 解析工作区路径
-    agent_workspace_dir = os.path.expanduser(
-        workspace_dir or os.getcwd()
-    )
+    project_dir = _project_directory(workspace_dir)
     workspace_root = os.path.expanduser(
         cfg.workspace_root or get_default_workspace_root()
     )
@@ -88,6 +147,8 @@ async def resolve_sandbox_context(
         if cfg.scope == "shared"
         else resolve_sandbox_workspace_dir(workspace_root, scope_key)
     )
+    # 没有可挂载的项目目录时，项目就是沙箱自己的工作区（不另挂 /agent）
+    agent_workspace_dir = project_dir or sandbox_workspace_dir
 
     # 决定实际工作目录
     effective_workspace_dir = (
@@ -100,8 +161,9 @@ async def resolve_sandbox_context(
     if effective_workspace_dir == sandbox_workspace_dir:
         await ensure_sandbox_workspace(
             workspace_dir=sandbox_workspace_dir,
-            seed_from=agent_workspace_dir,
+            seed_from=project_dir,
         )
+        _refuse_copied_flocks_files(sandbox_workspace_dir)
     else:
         os.makedirs(effective_workspace_dir, exist_ok=True)
 
@@ -163,7 +225,7 @@ async def ensure_sandbox_workspace_for_session(
 
     cfg = resolve_sandbox_config_for_agent(config_data, runtime.agent_id)
 
-    agent_workspace_dir = os.path.expanduser(workspace_dir or os.getcwd())
+    project_dir = _project_directory(workspace_dir)
     workspace_root = os.path.expanduser(
         cfg.workspace_root or get_default_workspace_root()
     )
@@ -176,7 +238,7 @@ async def ensure_sandbox_workspace_for_session(
     )
 
     effective_workspace_dir = (
-        agent_workspace_dir
+        (project_dir or sandbox_workspace_dir)
         if cfg.workspace_access == "rw"
         else sandbox_workspace_dir
     )
@@ -184,7 +246,7 @@ async def ensure_sandbox_workspace_for_session(
     if effective_workspace_dir == sandbox_workspace_dir:
         await ensure_sandbox_workspace(
             workspace_dir=sandbox_workspace_dir,
-            seed_from=agent_workspace_dir,
+            seed_from=project_dir,
         )
     else:
         os.makedirs(effective_workspace_dir, exist_ok=True)

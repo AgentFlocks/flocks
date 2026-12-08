@@ -4,7 +4,8 @@ import sys
 
 import pytest
 
-from flocks.utils.file_modes import ensure_owner_writable, remove_tree
+from flocks.utils import file_modes
+from flocks.utils.file_modes import clear_read_only, ensure_owner_writable, remove_tree
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 
@@ -100,3 +101,79 @@ def test_remove_tree_deletes_a_copy_holding_read_only_directories(tmp_path):
     remove_tree(root)
 
     assert not root.exists()
+
+
+def test_clear_read_only_gives_the_owner_write_access_back(tmp_path):
+    path = tmp_path / "flocks.json"
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o444)
+
+    assert clear_read_only(path) is True
+    assert _mode(path) == 0o644
+    assert clear_read_only(path) is False
+    assert _mode(path) == 0o644
+
+
+def test_clear_read_only_leaves_links_directories_and_missing_paths_alone(tmp_path):
+    template = tmp_path / "flocks.json.example"
+    template.write_text("{}", encoding="utf-8")
+    template.chmod(0o444)
+    link = tmp_path / "flocks.json"
+    link.symlink_to(template)
+    directory = tmp_path / "config"
+    directory.mkdir()
+    directory.chmod(0o555)
+    try:
+        assert clear_read_only(link) is False
+        assert clear_read_only(directory) is False
+        assert clear_read_only(tmp_path / "missing.json") is False
+        assert _mode(template) == 0o444
+        assert _mode(directory) == 0o555
+    finally:
+        directory.chmod(0o755)
+
+
+def test_clear_read_only_logs_a_failure_instead_of_raising(tmp_path, monkeypatch):
+    path = tmp_path / "flocks.json"
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o444)
+    warnings = []
+    monkeypatch.setattr(file_modes.log, "warn", lambda message=None, extra=None: warnings.append((message, extra)))
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(1, "Operation not permitted", os.fspath(path))
+
+    monkeypatch.setattr(os, "fchmod", refuse)
+
+    assert clear_read_only(path) is False
+    assert warnings == [(
+        "file.read_only_clear_failed",
+        {"path": os.fspath(path), "error": f"[Errno 1] Operation not permitted: '{path}'"},
+    )]
+
+
+@pytest.mark.parametrize("swap_after", ["lstat", "fstat"])
+def test_clear_read_only_leaves_a_file_swapped_in_meanwhile_as_it_is(tmp_path, monkeypatch, swap_after):
+    """Another writer replaces the file (the secret store, with a 0600 one) between the read of its bits and their change."""
+    path = tmp_path / ".secret.json"
+    path.write_text("{}", encoding="utf-8")
+    path.chmod(0o444)
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text("{}", encoding="utf-8")
+    replacement.chmod(0o600)
+    read_bits = getattr(os, swap_after)
+    swapped = []
+
+    def read_then_swap(target, *args, **kwargs):
+        result = read_bits(target, *args, **kwargs)
+        if not swapped:
+            swapped.append(target)
+            os.replace(replacement, path)
+        return result
+
+    monkeypatch.setattr(os, swap_after, read_then_swap)
+    clear_read_only(path)
+    monkeypatch.undo()
+
+    assert swapped
+    assert _mode(path) == 0o600

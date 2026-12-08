@@ -424,7 +424,7 @@ async def test_console_login_start_rejects_offsite_return_to(client: AsyncClient
     monkeypatch.setattr(auth_routes.ConsoleLoginService, "start_console_login", _must_not_run)
     resp = await client.get("/api/auth/console-login/start", params={"return_to": return_to})
     assert resp.status_code == status.HTTP_400_BAD_REQUEST
-    assert "仅允许站内路径" in resp.text
+    assert "仅支持站内路径" in resp.text
 
 
 async def test_console_login_upstream_http_error_maps_to_502(client: AsyncClient, monkeypatch: pytest.MonkeyPatch):

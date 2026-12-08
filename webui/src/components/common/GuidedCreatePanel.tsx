@@ -46,6 +46,8 @@ interface GuidedCreatePanelProps {
   groups: GuidedCreateGroup[];
   scrollTestId?: string;
   onStartPrompt: (prompt: string, label: string) => void;
+  /** What the host offers ahead of the guides (a form, for one), in the same card. */
+  children?: ReactNode;
 }
 
 export default function GuidedCreatePanel({
@@ -56,6 +58,7 @@ export default function GuidedCreatePanel({
   groups,
   scrollTestId,
   onStartPrompt,
+  children,
 }: GuidedCreatePanelProps) {
   const visibleGroups = groups
     .map((group) => ({
@@ -65,36 +68,42 @@ export default function GuidedCreatePanel({
     .filter((group) => group.actions.length > 0);
 
   return (
-    <div className="flex min-h-[420px] w-full flex-col items-center justify-center px-5 py-8">
-      {emptyTitle && (
-        <p className="mb-8 text-center text-sm font-medium text-gray-400">
-          {emptyTitle}
-        </p>
-      )}
-      <div className="flex max-h-[min(560px,calc(100vh-260px))] w-full max-w-[420px] flex-col overflow-hidden rounded-xl border border-gray-200 bg-white px-5 py-5 text-center shadow-sm">
-        <div className="flex-shrink-0">
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-red-100 bg-red-50 text-red-500">
-            {icon ?? <MessageSquare className="h-5 w-5" />}
-          </div>
-          <h3 className="mt-4 text-sm font-semibold text-gray-900">
-            {title}
-          </h3>
-          <p className="mx-auto mt-2 max-w-[300px] text-xs leading-relaxed text-gray-500">
-            {description}
+    // Centred with auto margins, not justify-center: taller than the space it has (a short window, a
+    // form among the guides), it grows downwards and scrolls, instead of losing its top out of reach.
+    <div className="flex min-h-[420px] w-full flex-col items-center px-5 py-8">
+      <div className="my-auto flex w-full flex-col items-center">
+        {emptyTitle && (
+          <p className="mb-8 text-center text-sm font-medium text-gray-400">
+            {emptyTitle}
           </p>
-        </div>
-        <div
-          data-testid={scrollTestId}
-          className="mt-4 min-h-0 space-y-4 overflow-y-auto pr-1 text-left [scrollbar-width:thin] [scrollbar-color:#e4e4e7_transparent]"
-        >
-          {visibleGroups.map((group) => (
-            <GuidedCreateSection
-              key={group.title}
-              title={group.title}
-              actions={group.actions}
-              onStartPrompt={onStartPrompt}
-            />
-          ))}
+        )}
+        {/* In a short window the card is not capped (it would leave its guides no room): the conversation scrolls it whole. */}
+        <div className="flex max-h-[min(560px,calc(100vh-260px))] w-full max-w-[420px] flex-col overflow-hidden rounded-xl border border-gray-200 bg-white px-5 py-5 text-center shadow-sm [@media(max-height:640px)]:max-h-none">
+          <div className="flex-shrink-0">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-red-100 bg-red-50 text-red-500">
+              {icon ?? <MessageSquare className="h-5 w-5" />}
+            </div>
+            <h3 className="mt-4 text-sm font-semibold text-gray-900">
+              {title}
+            </h3>
+            <p className="mx-auto mt-2 max-w-[300px] text-xs leading-relaxed text-gray-500">
+              {description}
+            </p>
+          </div>
+          <div
+            data-testid={scrollTestId}
+            className="mt-4 min-h-0 space-y-4 overflow-y-auto pr-1 text-left [scrollbar-width:thin] [scrollbar-color:#e4e4e7_transparent]"
+          >
+            {children}
+            {visibleGroups.map((group) => (
+              <GuidedCreateSection
+                key={group.title}
+                title={group.title}
+                actions={group.actions}
+                onStartPrompt={onStartPrompt}
+              />
+            ))}
+          </div>
         </div>
       </div>
     </div>

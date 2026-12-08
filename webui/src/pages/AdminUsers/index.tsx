@@ -4,8 +4,7 @@ import { authApi } from '@/api/auth';
 import CopyButton from '@/components/common/CopyButton';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/components/common/Toast';
-import { useConfirm } from '@/components/common/ConfirmDialog';
-import { extractErrorMessage } from '@/utils/error';
+import PasswordResetDialog from '@/components/common/PasswordResetDialog';
 
 function formatDateTime(value: string | null | undefined, locale: string) {
   if (!value) return '-';
@@ -23,7 +22,7 @@ export default function AdminUsersPage() {
   const { t, i18n } = useTranslation('auth');
   const { user, logout } = useAuth();
   const toast = useToast();
-  const confirm = useConfirm();
+  const [resetOpen, setResetOpen] = useState(false);
   const [credentialModal, setCredentialModal] = useState<{
     username: string;
     password: string;
@@ -41,34 +40,21 @@ export default function AdminUsersPage() {
     }
   };
 
-  const resetOwnPassword = async () => {
-    const confirmed = await confirm({
-      title: t('admin.resetConfirmTitle'),
-      description: t('admin.resetConfirmDescription'),
-      confirmText: t('admin.resetConfirmButton'),
-      variant: 'warning',
-    });
-    if (!confirmed) return;
-    try {
-      const result = await authApi.resetPassword();
-      if (result.temporary_password && user) {
-        setCredentialModal({
-          username: user.username,
-          password: result.temporary_password,
-          description: t('admin.resetDialogDescription'),
-          doneText: t('admin.resetDialogDone'),
-          warning: t('admin.resetDialogWarning'),
-          logoutAfterClose: true,
-        });
-      } else {
-        toast.success(t('admin.resetSuccessToast'));
-        await logout();
-      }
-    } catch (err: any) {
-      toast.error(
-        t('admin.resetFailedToast'),
-        extractErrorMessage(err, t('admin.resetFailedToast')),
-      );
+  const resetOwnPassword = async (currentPassword: string) => {
+    const result = await authApi.resetPassword(currentPassword);
+    setResetOpen(false);
+    if (result.temporary_password && user) {
+      setCredentialModal({
+        username: user.username,
+        password: result.temporary_password,
+        description: t('admin.resetDialogDescription'),
+        doneText: t('admin.resetDialogDone'),
+        warning: t('admin.resetDialogWarning'),
+        logoutAfterClose: true,
+      });
+    } else {
+      toast.success(t('admin.resetSuccessToast'));
+      await logout();
     }
   };
 
@@ -105,7 +91,7 @@ export default function AdminUsersPage() {
                 <td className="px-4 py-3">
                   <button
                     type="button"
-                    onClick={() => void resetOwnPassword()}
+                    onClick={() => setResetOpen(true)}
                     className="text-blue-600 hover:underline"
                   >
                     {t('admin.resetAction')}
@@ -116,6 +102,15 @@ export default function AdminUsersPage() {
           </tbody>
         </table>
       </div>
+
+      {resetOpen && (
+        <PasswordResetDialog
+          title={t('admin.resetConfirmTitle')}
+          description={t('admin.resetConfirmDescription')}
+          onCancel={() => setResetOpen(false)}
+          onConfirm={resetOwnPassword}
+        />
+      )}
 
       {credentialModal && (
         <>
@@ -130,7 +125,7 @@ export default function AdminUsersPage() {
                 <button
                   type="button"
                   onClick={closeCredentialModal}
-                  className="text-sm text-gray-400 hover:text-gray-600"
+                  className="shrink-0 whitespace-nowrap text-sm text-gray-400 hover:text-gray-600"
                 >
                   {t('admin.resetDialogClose')}
                 </button>

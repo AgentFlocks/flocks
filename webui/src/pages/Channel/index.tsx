@@ -31,6 +31,7 @@ import ChannelIcon from '@/components/common/ChannelIcon';
 import { useToast } from '@/components/common/Toast';
 import client from '@/api/client';
 import { useAgents } from '@/hooks/useAgents';
+import { useVisibleInterval } from '@/hooks/usePageVisible';
 import { getAgentDisplayName, isAgentUsableInChat } from '@/utils/agentDisplay';
 import ExtensionSlot from '@/components/extensions/ExtensionSlot';
 import { extractErrorMessage } from '@/utils/error';
@@ -3467,9 +3468,8 @@ export default function ChannelPage() {
   useEffect(() => {
     fetchAll(true);
     fetchStatuses(true);
-    const interval = setInterval(() => fetchStatuses(true), 15000);
-    return () => clearInterval(interval);
   }, []);
+  useVisibleInterval(() => fetchStatuses(true), 15000);
 
   const handleSave = async () => {
     if (!selectedId) return;

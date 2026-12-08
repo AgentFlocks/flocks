@@ -75,3 +75,22 @@ def validate_provider_base_url(value: str, *, field: str = "base_url") -> str:
         })
 
     return url
+
+
+def provider_endpoint(provider: object) -> str:
+    """The base URL a provider instance sends requests to, or "".
+
+    Configured URL first, then the instance's own, then its class default.
+    """
+    if provider is None:
+        return ""
+    config = getattr(provider, "_config", None)
+    candidates = (
+        getattr(config, "base_url", None),
+        getattr(provider, "_base_url", None),
+        getattr(provider, "DEFAULT_BASE_URL", None),
+    )
+    return next(
+        (value.strip() for value in candidates if isinstance(value, str) and value.strip()),
+        "",
+    )

@@ -1,10 +1,11 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect } from 'react';
 import i18n from '@/i18n';
 import {
   webuiContractPagesAPI,
   type WebUIContractPageListItem,
   type WebUIContractWorkspaceListItem,
 } from '@/api/webuiContractPages';
+import { AuthContext } from '@/contexts/authState';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { SCENE_SUITES_CHANGED_EVENT } from '@/utils/sceneSuites';
 import { createSharedResource, useRefreshOnResume, useSharedResource } from './useSharedResource';
@@ -39,6 +40,20 @@ const webuiContractNavResource = createSharedResource<WebUIContractNavResourceDa
   ),
 });
 
+// The account whose navigation the shared list holds: workspaces an extension
+// hides from one account (its private scenes) never show for the next one.
+let navOwner: string | null | undefined;
+const EMPTY_NAV: WebUIContractNavResourceData = { pages: [], workspaces: [] };
+
+function claimNavForAccount(owner: string | null): void {
+  if (navOwner === owner) return;
+  const first = navOwner === undefined;
+  navOwner = owner;
+  if (first) return;
+  webuiContractNavResource.clear();
+  void webuiContractNavResource.fetch({ force: true });
+}
+
 let localChangeSubscribers = 0;
 const handledNavEvents = new WeakSet<SSEEvent>();
 
@@ -48,7 +63,9 @@ function refreshAfterSuiteChange(): void {
 }
 
 function handleNavigationEvent(event: SSEEvent): void {
-  if (event.type !== 'contracts.webui.pages.nav_changed' || handledNavEvents.has(event)) return;
+  // A scene's configuration check, switch or install opens or closes its workspace too.
+  if (event.type !== 'contracts.webui.pages.nav_changed' && event.type !== 'hub.scene_suites.changed') return;
+  if (handledNavEvents.has(event)) return;
   // A shared SSE message reaches each mounted consumer as the same object.
   // Invalidate it once so every consumer joins the same current request.
   handledNavEvents.add(event);
@@ -68,16 +85,22 @@ function recoverNavigationAfterReconnect(): void {
 }
 
 export function __resetWebUIContractPagesResourceForTesting(): void {
+  navOwner = undefined;
   webuiContractNavResource.resetForTesting();
 }
 
 export function useWebUIContractPages() {
-  const {
-    data,
-    loading,
-    error,
-    refetch,
-  } = useSharedResource(webuiContractNavResource);
+  const auth = useContext(AuthContext);
+  const owner = auth?.user?.id ?? null;
+  const stale = navOwner !== undefined && navOwner !== owner;
+  useLayoutEffect(() => {
+    claimNavForAccount(owner);
+  }, [owner]);
+  const shared = useSharedResource(webuiContractNavResource);
+  const { refetch } = shared;
+  const data = stale ? EMPTY_NAV : shared.data;
+  const loading = stale ? true : shared.loading;
+  const error = stale ? null : shared.error;
 
   const refreshOnResume = useCallback(
     () => webuiContractNavResource.fetch({ silent: true }),

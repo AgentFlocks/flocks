@@ -31,6 +31,30 @@ class ModelQuotaExhaustedError(RuntimeError):
     code = MODEL_QUOTA_EXHAUSTED
 
 
+# An exhausted quota or balance in the providers' words (their error docs,
+# 2026-12): OpenAI, Moonshot (exceeded_current_quota_error), New API
+# (insufficient_user_quota), Alibaba (Arrearage), Volcengine (AccountOverdueError).
+_QUOTA_CODES = frozenset({
+    "insufficient_quota",
+    "billing_hard_limit_reached",
+    "exceeded_current_quota_error",
+    "insufficient_user_quota",
+    "arrearage",
+    "accountoverdueerror",
+})
+# DeepSeek "Insufficient Balance", SiliconFlow "account balance is insufficient",
+# Anthropic "credit balance is too low", OpenRouter "Insufficient credits",
+# Volcengine "overdue balance", Zhipu "余额不足", New API / One API "额度不足",
+# "额度已用尽". Generic "quota exceeded" / "resource exhausted" are rate limits.
+_QUOTA_MESSAGE = re.compile(
+    r"\binsufficient[ _-]quota\b|\bbilling[ _-]hard[ _-]limit[ _-]reached\b"
+    r"|\binsufficient (?:account )?balance\b|\bbalance is (?:insufficient|too low)\b"
+    r"|\binsufficient credits\b|\boverdue balance\b"
+    r"|余额不足|欠费|额度不足|额度已用(?:尽|完)",
+    re.IGNORECASE,
+)
+
+
 CONNECTION_ERROR_DISPLAY_MESSAGE = (
     "Model is unavailable. Please check the provider connection and model configuration."
 )
@@ -72,21 +96,24 @@ class SessionRetry:
 
     @staticmethod
     def is_quota_exhausted(error: Dict[str, Any]) -> bool:
-        """Recognize explicit quota errors, never generic 429/TPM exhaustion."""
+        """Recognize explicit quota errors, never generic 429/TPM exhaustion.
+
+        An exhausted quota or account balance only clears once someone tops
+        it up, so it is never retried. Providers say so in their own words:
+        their codes or the message (see _QUOTA_CODES / _QUOTA_MESSAGE). HTTP 402
+        alone does not: OpenRouter also answers it while its in-flight spending
+        budget is full for a moment, with the balance positive.
+        """
         data = error.get("data") or {}
         if data.get("error_code") == MODEL_QUOTA_EXHAUSTED:
             return True
         if SessionRetry.is_alibaba_rate_limit(error):
             return False
         code = str(data.get("providerCode") or "").lower()
-        if code in {"insufficient_quota", "billing_hard_limit_reached"}:
+        if code in _QUOTA_CODES:
             return True
         message = str(data.get("message") or error.get("message") or "")
-        return bool(re.search(
-            r"\b(?:insufficient[ _-]quota|billing[ _-]hard[ _-]limit[ _-]reached)\b",
-            message,
-            re.IGNORECASE,
-        ))
+        return bool(_QUOTA_MESSAGE.search(message))
     
     @staticmethod
     async def sleep(ms: int, abort_event: asyncio.Event) -> None:

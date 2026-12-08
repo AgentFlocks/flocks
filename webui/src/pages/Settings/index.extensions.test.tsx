@@ -26,6 +26,7 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ user: { id: 'admin', username: 'admin', role: 'admin', status: 'active', must_reset_password: false } }),
 }));
 vi.mock('@/pages/SystemLog', () => ({ default: () => <div>system logs page</div> }));
+vi.mock('./SandboxPreference', () => ({ default: () => null }));
 
 registryMock.settingsSections = [
   { id: 'security', group: 'system', labelKey: 'securityConfig', icon: Shield, adminOnly: true, order: 10, load: async () => ({ default: () => <div>security page</div> }) },

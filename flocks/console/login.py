@@ -296,7 +296,7 @@ class ConsoleLoginService:
             console_login_id = data.get("console_login_id", console_login_id)
             passport_login_url = data.get("passport_login_url")
             if not passport_login_url:
-                raise ValueError("console 未返回 passport_login_url")
+                raise ValueError("Console 未返回登录地址，请稍后重试。")
             payload.update({"console_login_id": console_login_id, "status": "pending_remote"})
         await Storage.set(f"console:login:{console_login_id}", payload, "json")
         return {"console_login_id": console_login_id, "passport_login_url": passport_login_url}
@@ -313,7 +313,7 @@ class ConsoleLoginService:
             raise ValueError("未配置 FLOCKS_CONSOLE_BASE_URL，无法完成云账号登录")
         pending = await Storage.get(f"console:login:{console_login_id}")
         if not isinstance(pending, dict):
-            raise ValueError("console_login_id 不存在或已过期")
+            raise ValueError("登录请求不存在或已过期，请重新登录。")
         # A login record is single-use: once exchanged, replaying the same
         # console_login_id/state must be refused locally instead of asking the
         # console to exchange again (which could overwrite console:session).
@@ -338,7 +338,7 @@ class ConsoleLoginService:
             data = resp.json()
             token = data.get("console_session_token")
             if not token:
-                raise ValueError("console 未返回 console_session_token")
+                raise ValueError("Console 未返回登录信息，请稍后重试。")
             console_passport_uid = data.get("passport_uid")
             user_email = data.get("user_email")
             user_display = data.get("user_display")
@@ -550,7 +550,7 @@ class ConsoleLoginService:
             return {"ok": True, "mode": "mock", "node": payload}
         token = str(session.get("console_session_token") or "").strip()
         if not token:
-            raise ValueError("console_session_token 缺失，无法发送心跳")
+            raise ValueError("云账号登录信息缺失，请重新登录。")
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(
                 target_url,

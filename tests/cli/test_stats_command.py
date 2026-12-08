@@ -7,6 +7,17 @@ from flocks.provider.usage_service import BackfillUsageResult
 from flocks.provider.types import UsageRecord
 from flocks.session.session import SessionInfo, SessionTime
 
+
+@pytest.fixture(autouse=True)
+def _no_historical_usage_backfill(monkeypatch):
+    """These tests feed usage rows directly; the command's backfill would read storage."""
+
+    async def _noop():
+        return None
+
+    monkeypatch.setattr(stats_cmd, "ensure_usage_backfilled", _noop)
+
+
 runner = CliRunner()
 
 
@@ -405,3 +416,33 @@ def test_stats_command_renders_unreported_cache(monkeypatch) -> None:
 
     assert result.exit_code == 0
     assert "not reported" in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_aggregate_stats_waits_for_the_historical_backfill(monkeypatch) -> None:
+    # Stats requests from the web UI only start the backfill; the one-shot
+    # command waits for it, so its totals include what the backfill adds.
+    order = []
+
+    async def fake_backfill():
+        order.append("backfill")
+
+    async def fake_resolve_project_sessions(project_filter):
+        return []
+
+    async def fake_get_usage_records(**kwargs):
+        order.append("records")
+        return []
+
+    async def fake_get_usage_stats(**kwargs):
+        order.append("stats")
+        return type("UsageStats", (), {"summary": type("Summary", (), {"cost_by_currency": []})()})()
+
+    monkeypatch.setattr(stats_cmd, "ensure_usage_backfilled", fake_backfill)
+    monkeypatch.setattr(stats_cmd, "_resolve_project_sessions", fake_resolve_project_sessions)
+    monkeypatch.setattr(stats_cmd, "get_usage_records", fake_get_usage_records)
+    monkeypatch.setattr(stats_cmd, "get_usage_stats", fake_get_usage_stats)
+
+    await stats_cmd._aggregate_stats(days=None, project_filter=None)
+
+    assert order == ["backfill", "records", "stats"]

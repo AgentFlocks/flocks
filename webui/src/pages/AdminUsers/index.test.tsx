@@ -1,7 +1,7 @@
 // The open product's account page: the signed-in account and a one-time
 // password reset for it (dev's markup; member management is the extension's).
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AdminUsersPage from './index';
 import { authApi } from '@/api/auth';
 import { backendError } from '@/test/helpers';
@@ -21,6 +21,10 @@ vi.mock('@/components/common/PageHeader', () => ({ default: ({ title, actions }:
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (k: string) => k, i18n: { language: 'zh-CN' } }) }));
 
 describe('AdminUsersPage', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+  });
   it('lists the signed-in account with every column', () => {
     render(<AdminUsersPage />);
     expect(screen.getByText('admin')).toBeInTheDocument();
@@ -32,6 +36,8 @@ describe('AdminUsersPage', () => {
   it('shows the one-time password after a reset and logs out once it is acknowledged', async () => {
     render(<AdminUsersPage />);
     fireEvent.click(screen.getByRole('button', { name: 'admin.resetAction' }));
+    fireEvent.change(screen.getByLabelText('fields.currentPassword'), { target: { value: 'Current-password-123!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'admin.resetConfirmButton' }));
     expect(await screen.findByText('OTP-1234-5678')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'admin.resetDialogDone' }));
     await waitFor(() => expect(logout).toHaveBeenCalledTimes(1));
@@ -44,8 +50,10 @@ describe('AdminUsersPage', () => {
     render(<AdminUsersPage />);
 
     fireEvent.click(screen.getByRole('button', { name: 'admin.resetAction' }));
+    fireEvent.change(screen.getByLabelText('fields.currentPassword'), { target: { value: 'Current-password-123!' } });
+    fireEvent.click(screen.getByRole('button', { name: 'admin.resetConfirmButton' }));
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('admin.resetFailedToast', '重置过于频繁，请 10 分钟后再试'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('重置过于频繁，请 10 分钟后再试');
     expect(logout).not.toHaveBeenCalled();
   });
 });

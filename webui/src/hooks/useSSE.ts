@@ -1,5 +1,7 @@
 import { useEffect, useRef, useCallback, useState, type MutableRefObject } from 'react';
 
+import { createTextDeltaDecoder, withTextDelta } from './sseTextDelta';
+
 export interface SSEEvent {
   type: string;
   properties: any;
@@ -161,7 +163,10 @@ function connectShared(connection: SharedSSEConnection) {
   }
   notifyStatus(connection, 'connecting');
 
-  const eventSource = new EventSource(connection.url, { withCredentials: connection.withCredentials });
+  // Streamed text arrives as appends; the decoder belongs to this EventSource
+  // because the server keeps its side per connection.
+  const decodeTextDelta = createTextDeltaDecoder();
+  const eventSource = new EventSource(withTextDelta(connection.url), { withCredentials: connection.withCredentials });
   connection.eventSource = eventSource;
 
   eventSource.onopen = () => {
@@ -190,6 +195,18 @@ function connectShared(connection: SharedSSEConnection) {
       console.error('Failed to parse SSE event:', err);
       return;
     }
+
+    const decoded = decodeTextDelta(data);
+    if (decoded === null) {
+      // An append that does not fit the text held for its part. A new
+      // connection starts again from whole texts; subscribers recover over
+      // REST as after dropped events.
+      console.warn('[SSE] Streamed text out of step, reconnecting');
+      connection.recoveryPending = true;
+      connectShared(connection);
+      return;
+    }
+    data = decoded;
 
     forEachActiveSubscriber(connection, (subscriber) => {
       subscriber.onEventRef.current(data);

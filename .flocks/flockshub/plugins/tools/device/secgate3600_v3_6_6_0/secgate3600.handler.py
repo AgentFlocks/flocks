@@ -10,6 +10,7 @@ import requests
 
 from flocks.config.config_writer import ConfigWriter
 from flocks.security import get_secret_manager
+from flocks.tool.device.tls import requests_session
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -140,7 +141,7 @@ def resolve_config() -> RuntimeConfig:
 class SecGateClient:
     def __init__(self, config: RuntimeConfig) -> None:
         self.config = config
-        self.session = requests.Session()
+        self.session = requests_session(config.verify_ssl)
         self.token = ""
 
     def _url(self, path: str) -> str:

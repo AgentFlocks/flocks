@@ -7,10 +7,12 @@ access to skill information. Mirrors original Flocks Skill namespace.
 
 import json
 import asyncio
+import errno
 import os
 import glob
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -586,6 +588,8 @@ class Skill:
         pattern: str,
         skills: Dict[str, SkillInfo],
         source: Optional[str] = None,
+        collect: Optional[List[SkillInfo]] = None,
+        strict: bool = False,
     ) -> None:
         """
         Scan a directory for SKILL.md files
@@ -594,17 +598,43 @@ class Skill:
             directory: Base directory to scan
             pattern: Glob pattern (e.g., "**/SKILL.md")
             skills: Dictionary to add found skills to
+            collect: When given, every skill found is appended to it too (shadowed ones included)
+            strict: A directory that cannot be read raises instead of being skipped (a caller
+                that must not decide on a partial list)
         """
         if not os.path.exists(directory):
             return
 
         try:
+            if strict:
+                # glob passes over what it cannot read: walk first, so an unreadable folder raises --
+                # into linked folders too, as the recursive glob below goes into them (once each).
+                # Only the folder the pattern can match in: the rest of *directory* (a workspace,
+                # logs, a database) holds nothing the glob below reads and can be very large.
+                def _raise(error: OSError) -> None:
+                    raise error
+
+                root = cls._pattern_root(directory, pattern)
+                walked: set[str] = set()
+                for dirpath, dirnames, _filenames in (
+                    os.walk(root, onerror=_raise, followlinks=True) if root is not None else ()
+                ):
+                    real = os.path.realpath(dirpath)
+                    if real in walked:
+                        dirnames[:] = []
+                        continue
+                    walked.add(real)
             search_pattern = os.path.join(directory, pattern)
             matches = glob.glob(search_pattern, recursive=True)
 
             for match in matches:
+                if strict:
+                    with open(match, "rb") as handle:  # unreadable: raises, not taken for "no skill"
+                        handle.read(1)
                 skill_info = cls._parse_skill_md(match, source=source)
                 if skill_info:
+                    if collect is not None:
+                        collect.append(skill_info)
                     if skill_info.name in skills:
                         existing = skills[skill_info.name]
                         if existing.source != skill_info.source:
@@ -633,9 +663,44 @@ class Skill:
                 "directory": directory,
                 "error": str(e)
             })
+            if strict:
+                raise
+
+    @staticmethod
+    def _pattern_root(directory: str, pattern: str) -> Optional[str]:
+        """The folder under *directory* that *pattern* can match in: its folders named before the
+        first wildcard (``skills`` of ``skills/**/SKILL.md``).  None when there is no such folder
+        (nothing matches then); one that may not be looked at raises."""
+        fixed: List[str] = []
+        for part in pattern.split("/")[:-1]:
+            if any(char in part for char in "*?["):
+                break
+            fixed.append(part)
+        root = os.path.join(directory, *fixed)
+        try:
+            mode = os.stat(root).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return None  # not there
+        except OSError as error:
+            # A link that leads nowhere (to itself, round in a ring): ELOOP, and on Windows
+            # ERROR_CANT_RESOLVE_FILENAME (1921), which arrives as EINVAL.
+            if error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921:
+                return None
+            raise  # what is below cannot be told (no permission, a failing disk): not "no skills"
+        return root if stat.S_ISDIR(mode) else None
 
     @classmethod
-    def _discover(cls) -> Dict[str, SkillInfo]:
+    def definitions(cls) -> List[SkillInfo]:
+        """Every skill definition the loader reads, shadowed ones included, in scan order; then the
+        skills the deployment manages.  For checks of which names are taken and by what (a name
+        defined twice is listed twice, each with its own location); ``all`` is what loads."""
+        found: List[SkillInfo] = []
+        # Strict: a skills directory that cannot be read stops the listing (not a partial one).
+        loaded = cls._discover(collect=found, strict=True)
+        return found + [info for info in loaded.values() if info.source == MANAGED_SKILL_SOURCE]
+
+    @classmethod
+    def _discover(cls, collect: Optional[List[SkillInfo]] = None, strict: bool = False) -> Dict[str, SkillInfo]:
         """
         Discover all skills. Last wins on name collision.
 
@@ -673,23 +738,23 @@ class Skill:
         # 1) .claude directories — lowest priority
         global_claude = os.path.join(home_dir, ".claude")
         if os.path.isdir(global_claude):
-            cls._scan_directory(global_claude, "skills/**/SKILL.md", skills, source="claude")
+            cls._scan_directory(global_claude, "skills/**/SKILL.md", skills, source="claude", collect=collect, strict=strict)
         for claude_dir in cls._find_dirs_up(".claude", current_dir, worktree):
-            cls._scan_directory(claude_dir, "skills/**/SKILL.md", skills, source="claude")
+            cls._scan_directory(claude_dir, "skills/**/SKILL.md", skills, source="claude", collect=collect, strict=strict)
 
         # 2) Global built-in skills — overrides .claude
         if os.path.isdir(global_flocks):
             for pattern in builtin_patterns:
-                cls._scan_directory(global_flocks, pattern, skills, source="flocks")
+                cls._scan_directory(global_flocks, pattern, skills, source="flocks", collect=collect, strict=strict)
 
         # 3) Source installation .flocks — available regardless of request cwd.
         #    Keep plugin skills labelled "project" for the current Skill UI's
         #    built-in/custom classification.
         if os.path.normpath(source_flocks) != os.path.normpath(global_flocks):
             for pattern in builtin_patterns:
-                cls._scan_directory(source_flocks, pattern, skills, source="flocks")
+                cls._scan_directory(source_flocks, pattern, skills, source="flocks", collect=collect, strict=strict)
             for pattern in plugin_patterns:
-                cls._scan_directory(source_flocks, pattern, skills, source="project")
+                cls._scan_directory(source_flocks, pattern, skills, source="project", collect=collect, strict=strict)
 
         # 4) Project-level .flocks — highest priority
         #    Built-in skills: source="flocks"; project-installed plugins: source="project"
@@ -700,14 +765,14 @@ class Skill:
             }:
                 continue
             for pattern in builtin_patterns:
-                cls._scan_directory(flocks_dir, pattern, skills, source="flocks")
+                cls._scan_directory(flocks_dir, pattern, skills, source="flocks", collect=collect, strict=strict)
             for pattern in plugin_patterns:
-                cls._scan_directory(flocks_dir, pattern, skills, source="project")
+                cls._scan_directory(flocks_dir, pattern, skills, source="project", collect=collect, strict=strict)
 
         # 5) User-installed plugins — explicit customizations win over project bundles
         if os.path.isdir(global_flocks):
             for pattern in plugin_patterns:
-                cls._scan_directory(global_flocks, pattern, skills, source="user")
+                cls._scan_directory(global_flocks, pattern, skills, source="user", collect=collect, strict=strict)
 
         # 6) Skills the deployment manages (flocks.content.managed) — they win
         #    over every local copy of the same name, which is not loaded at all:

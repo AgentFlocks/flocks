@@ -50,9 +50,11 @@ export default function AgentPage() {
     const inventory = await loadGroupItems();
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveGroup, reloadGroups, t, false, 'agent');
   };
-  const createGroup = async (key: string, group: string) => {
+  const createGroup = async (key: string | null, group: string) => {
     const inventory = await loadGroupItems();
     if (inventory.some((item) => matchesGroup(item.group, group))) throw new Error(t('pluginGroups:validation.duplicate'));
+    // Without a first item only the name is checked: the group starts empty.
+    if (key === null) return;
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveGroup, reloadGroups, t, false, 'agent');
   };
   const changeGroup = async (from: string, to: string | null) => {
@@ -177,7 +179,7 @@ export default function AgentPage() {
           scrollbar is absent, preventing the layout shift that occurs when filters
           toggle between many results (scrollbar visible) and few results (no bar). */}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 flex flex-col gap-4 md:flex-row max-md:px-0" style={{ scrollbarGutter: 'stable' }}>
-        <GroupNav itemKind="agent" inventoryComplete={!loading && !error} preferenceKey="agent" {...deriveGroupNav(groupItems)} items={groupItems} selection={groupSelection} onSelect={setGroupSelection} onMove={moveGroup} onCreate={createGroup} onRename={changeGroup} onDelete={(name) => changeGroup(name, null)} {...groupDrag} />
+        <GroupNav itemKind="agent" scope="agent" inventoryComplete={!loading && !error} preferenceKey="agent" {...deriveGroupNav(groupItems)} items={groupItems} selection={groupSelection} onSelect={setGroupSelection} onMove={moveGroup} onCreate={createGroup} onRename={changeGroup} onDelete={(name) => changeGroup(name, null)} {...groupDrag} />
         <div className="min-w-0 flex-1 space-y-6">
         {agents.length === 0 ? (
           <EmptyState

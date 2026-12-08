@@ -122,7 +122,8 @@
     "success": "成功",
     "failed": "失败",
     "configAdminOnly": "模型配置仅管理员可修改。",
-    "noModelsMember": "请联系管理员添加模型"
+    "noModelsMember": "请联系管理员添加模型",
+    "settingsUnavailable": "没读到模型的启用状态，这里只列出已知启用的模型，请稍后刷新页面重试。"
   },
   "status": {
     "connected": "已连接",
@@ -173,6 +174,7 @@
     "apiKeyOptional": "（可选，无鉴权网关可留空）",
     "apiKeyOptionalHint": "若 Base URL 指向无需鉴权的内网网关或自建服务，可留空，系统会自动使用占位符。",
     "apiKeyOptionalPlaceholder": "可留空（无鉴权网关）",
+    "apiKeyReplaceFull": "请输入完整的新 API Key，不能提交脱敏内容。",
     "apiKeyKeepExisting": "留空以保留现有 API Key",
     "claimFreeKey": "领取免费key",
     "hide": "隐藏",
@@ -247,7 +249,15 @@
       "caCertPlaceholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----\n或服务器上的证书路径，例如 /etc/pki/ca-trust/source/anchors/corp-ca.pem",
       "caCertHint": "粘贴 PEM 格式的 CA 证书（可以多张），或者填服务器上证书文件的绝对路径。系统自带的根证书照常信任。",
       "disabledWarning": "已关闭证书校验：不再核对网关证书，同时兼容旧版 TLS（RSA 密钥交换、TLS 1.0/1.1 等）。只建议对内网里可信的网关这样设置。"
-    }
+    },
+    "reasoningEffort": "思考强度",
+    "reasoningEffortDefault": "跟随全局默认（{{level}}）",
+    "reasoningEffortUnsupported": "{{level}}（该模型不支持，实际使用{{effective}}）",
+    "reasoningEffortHint": "档位越高思考越充分，耗时和 Token 也越多。保存后对之后发出的请求生效。",
+    "reasoningEffortOff": "推理已关闭，思考强度不生效。",
+    "reasoningEffortOffStillApplies": "推理已关闭，但该模型仍会按这里的档位请求。",
+    "reasoningEffortPinned": "该模型的 extra_body 把 reasoning_effort 固定为{{level}}，请求都按它发，这里改不了。要改请编辑 flocks.json 里该模型的 extra_body。",
+    "reasoningEffortPinnedEmpty": "该模型的 extra_body 把 reasoning_effort 设成了空值，请求都按空值发，这里改不了。要改请编辑 flocks.json 里该模型的 extra_body。"
   },
   "wizard": {
     "providerSaved": "Provider 已保存",
@@ -430,38 +440,46 @@
     "inventorySaveFailedAfterCredentials": "连接信息已保存，模型列表保存失败：{{error}}。请检查后重试。",
     "saving": "正在保存…",
     "checkKey": "检查连接",
-    "checkKeyHint": "检查连接配置是否可用。",
-    "checkModelListHint": "通过获取模型列表检查连接配置是否可用。",
+    "checkKeyHint": "通过获取模型列表检查连接；无鉴权网关可留空 API Key。",
+    "checkModelListHint": "通过获取服务端模型列表检查连接并验证 API Key。",
     "check": "检查",
     "checkingKey": "检查中…",
     "checkFailed": "连接检查失败，请检查 API 代理 URL 和网络后重试；仍失败请联系管理员。",
-    "keyUnverified": "该服务暂无法独立验证 Key。",
+    "keyUnverified": "暂未确认连接状态。可先保存配置，再测试具体模型。",
     "supports_tools": "工具调用",
     "supports_vision": "视觉",
     "supports_streaming": "流式输出",
     "supports_reasoning": "推理",
     "keyCodes": {
       "models_discovered": "已获取模型列表，请选择要新增的模型。",
-      "catalog_fallback": "该服务暂无法独立验证 Key。",
-      "discovery_unsupported": "该服务暂无法独立验证 Key。",
+      "catalog_fallback": "该服务不支持模型列表检查。可先保存供应商，再手动添加模型并测试连接。",
+      "discovery_unsupported": "该服务不支持模型列表检查。可先保存供应商，再手动添加模型并测试连接。",
       "missing_base_url": "请输入 API 代理 URL。",
       "missing_credentials": "请先填写所需凭据。",
       "invalid_base_url": "API 代理 URL 格式不正确，请输入完整地址。",
       "authentication_failed": "凭据校验失败，请检查 API Key。",
-      "permission_denied": "凭据权限不足，无法验证 Key。",
+      "permission_denied": "没有访问模型列表的权限，请检查 API Key 或网关授权。",
       "rate_limited": "服务请求过于频繁，请稍后重试。",
       "upstream_error": "模型服务返回错误，请检查服务状态后重试。",
       "connection_timeout": "连接超时，请检查地址和网络后重试。",
       "connection_error": "无法连接模型服务，请检查地址和网络。",
-      "invalid_response": "该服务暂无法独立验证 Key。",
+      "invalid_response": "服务返回的模型列表格式不兼容。可先保存供应商，再手动添加模型并测试连接。",
       "response_too_large": "服务返回内容过大，请缩小返回范围或手动添加。",
       "redirect_not_allowed": "服务返回了重定向，为保护凭据未自动跳转。请填写最终服务地址后重试。",
-      "key_valid": "Key 有效。",
-      "model_list_verified": "已成功获取模型列表，Key 验证通过。",
-      "key_check_unsupported": "该服务暂无法独立验证 Key。",
+      "key_valid": "已连接服务，API Key 验证通过。模型调用请在保存后测试。",
+      "model_list_verified": "已获取模型列表，API Key 验证通过。模型调用请在保存后测试。",
+      "key_check_unsupported": "已连接服务并获取模型列表，可保存配置。此检查不验证 API Key 或模型调用，请在保存后测试具体模型。",
       "tls_certificate_failed": "SSL 证书校验失败：网关用的是自签名或内部 CA 签发的证书。请在「SSL 证书」里填 CA 证书，或者关闭「校验 SSL 证书」。",
       "tls_handshake_failed": "TLS 握手失败：网关的 TLS 版本或加密套件较旧，或者地址的 http/https 写错了。确认地址无误后，可以关闭「校验 SSL 证书」来兼容旧版 TLS。",
       "invalid_ca_cert": "CA 证书无法加载，请检查证书内容或路径。"
     }
+  },
+  "reasoningLevels": {
+    "minimal": "极低",
+    "low": "低",
+    "medium": "中",
+    "high": "高",
+    "xhigh": "超高",
+    "max": "最高"
   }
 }

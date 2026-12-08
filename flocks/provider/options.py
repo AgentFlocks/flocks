@@ -9,8 +9,11 @@ Both ``SessionRunner`` (session/runner.py) and ``AgentExecutor``
 so that provider rules are maintained in exactly one place.
 """
 
+import json
+from contextvars import ContextVar
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from flocks.provider.claude_models import is_claude_4_7_or_later
 from flocks.provider.interleaved import (
     REASONING_TRANSPORT_ANTHROPIC_MESSAGES,
     REASONING_TRANSPORT_GENERIC_CHAT,
@@ -84,24 +87,45 @@ def _resolve_reasoning_enabled(provider_id: str, model_id: str) -> Optional[bool
         return None
 
 
-def _resolve_reasoning_effort(provider_id: str, model_id: str) -> Optional[str]:
-    """Read the effective reasoning effort from flocks.json."""
+# Set only while the model settings page probes what a level would send
+# (INC-A6754F06): requests then read it in place of the configured level, so
+# the probe takes the same branches a real request takes.
+_PROBED_REASONING_EFFORT: ContextVar[Optional[str]] = ContextVar(
+    "probed_reasoning_effort", default=None,
+)
+
+
+def _effective_default_parameters(provider_id: str, model_id: str) -> Dict[str, Any]:
+    """Read model default parameters with their inherited global values."""
     try:
         from flocks.provider.model_manager import get_model_manager
 
-        default_parameters = get_model_manager().get_effective_default_parameters(
+        return get_model_manager().get_effective_default_parameters(
             provider_id,
             model_id,
         )
-        value = default_parameters.get("reasoning_effort")
-        return value.strip().lower() if isinstance(value, str) else None
     except Exception as exc:
-        log.debug("options.reasoning_effort_setting_lookup_failed", {
+        log.debug("options.default_parameters_lookup_failed", {
             "provider_id": provider_id,
             "model_id": model_id,
             "error": str(exc),
         })
-        return None
+        return {}
+
+
+def _resolve_reasoning_effort(
+    provider_id: str,
+    model_id: str,
+    default_parameters: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Read the effective reasoning effort from flocks.json."""
+    probed = _PROBED_REASONING_EFFORT.get()
+    if probed is not None:
+        return probed
+    if default_parameters is None:
+        default_parameters = _effective_default_parameters(provider_id, model_id)
+    value = default_parameters.get("reasoning_effort")
+    return value.strip().lower() if isinstance(value, str) else None
 
 
 def _get_reasoning_effort_map(
@@ -170,6 +194,72 @@ def _get_reasoning_effort_map(
     return normalized or None
 
 
+def _clamp_reasoning_effort(
+    provider_id: str,
+    model_id: str,
+    effort_map: Mapping[str, Optional[str]],
+    reasoning_effort: Optional[str],
+    *,
+    quiet: bool = False,
+) -> Optional[str]:
+    """The semantic level a requested reasoning effort resolves to on this model.
+
+    An unsupported level moves to the nearest higher supported one, then the
+    nearest lower; an unknown one falls back to the default. ``quiet`` skips
+    the warnings (the settings page only describes the choice).
+    """
+    requested = reasoning_effort or DEFAULT_REASONING_EFFORT
+    if effort_map.get(requested) is not None:
+        return requested
+
+    supported_levels = [
+        level
+        for level, provider_level in effort_map.items()
+        if provider_level is not None
+    ]
+    if not supported_levels:
+        return None
+
+    fallback = (
+        DEFAULT_REASONING_EFFORT
+        if effort_map.get(DEFAULT_REASONING_EFFORT)
+        else supported_levels[0]
+    )
+    if requested not in _REASONING_EFFORT_LEVELS:
+        if not quiet:
+            log.warning(
+                "options.reasoning_effort.invalid",
+                {
+                    "provider_id": provider_id,
+                    "model_id": model_id,
+                    "reasoning_effort": requested,
+                    "fallback": effort_map[fallback],
+                },
+            )
+        return fallback
+
+    requested_index = _REASONING_EFFORT_LEVELS.index(requested)
+    higher_levels = _REASONING_EFFORT_LEVELS[requested_index + 1 :]
+    lower_levels = reversed(_REASONING_EFFORT_LEVELS[:requested_index])
+    for candidate in (*higher_levels, *lower_levels):
+        mapped_effort = effort_map.get(candidate)
+        if mapped_effort is not None:
+            if not quiet:
+                log.warning(
+                    "options.reasoning_effort.clamped",
+                    {
+                        "provider_id": provider_id,
+                        "model_id": model_id,
+                        "reasoning_effort": requested,
+                        "resolved_reasoning_effort": candidate,
+                        "provider_reasoning_effort": mapped_effort,
+                    },
+                )
+            return candidate
+
+    return fallback
+
+
 def _map_reasoning_effort(
     provider_id: str,
     model_id: str,
@@ -179,53 +269,150 @@ def _map_reasoning_effort(
     effort_map = _get_reasoning_effort_map(provider_id, model_id)
     if not effort_map:
         return None
+    level = _clamp_reasoning_effort(provider_id, model_id, effort_map, reasoning_effort)
+    return effort_map.get(level) if level is not None else None
 
-    requested = reasoning_effort or DEFAULT_REASONING_EFFORT
-    if effort_map.get(requested) is not None:
-        return effort_map[requested]
 
-    supported_levels = {
-        level: provider_level
-        for level, provider_level in effort_map.items()
-        if provider_level is not None
-    }
-    if not supported_levels:
+def _normalized_effort(value: Any) -> Optional[str]:
+    return value.strip().lower() or None if isinstance(value, str) else None
+
+
+def _global_reasoning_effort() -> Optional[str]:
+    """The reasoning effort every model inherits (default_models.default_parameters)."""
+    try:
+        from flocks.config.config_writer import ConfigWriter
+
+        return _normalized_effort(
+            ConfigWriter.get_global_default_parameters().get("reasoning_effort")
+        )
+    except Exception as exc:
+        log.debug("options.reasoning_effort.global_lookup_failed", {"error": str(exc)})
         return None
 
-    fallback = supported_levels.get(DEFAULT_REASONING_EFFORT) or next(
-        iter(supported_levels.values())
-    )
-    if requested not in _REASONING_EFFORT_LEVELS:
-        log.warning(
-            "options.reasoning_effort.invalid",
-            {
-                "provider_id": provider_id,
-                "model_id": model_id,
-                "reasoning_effort": requested,
-                "fallback": fallback,
-            },
+
+def _model_reasoning_parameters(provider_id: str, model_id: str) -> Dict[str, Any]:
+    """The model's own default parameters, if it has any."""
+    try:
+        from flocks.provider.model_manager import get_model_manager
+
+        setting = get_model_manager().get_setting(provider_id, model_id)
+        return dict(setting.default_parameters or {}) if setting else {}
+    except Exception as exc:
+        log.debug("options.reasoning_effort.model_lookup_failed", {
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "error": str(exc),
+        })
+        return {}
+
+
+def _probe_requests(
+    provider_id: str, model_id: str, levels: list, *, reasoning_enabled: bool,
+) -> Optional[list]:
+    """The request options each level builds as the model's configured level.
+
+    Built by the real request builder down the path a request takes (the level
+    read from configuration, not passed in), so the connection's own rules
+    apply: a generic gateway that sends only an on/off switch, a mode of its
+    own, or the model's extra_body taking precedence. None if building fails.
+    """
+    built = []
+    for level in levels:
+        token = _PROBED_REASONING_EFFORT.set(level)
+        try:
+            built.append(build_provider_options(
+                provider_id, model_id, reasoning_enabled=reasoning_enabled, resolve_max_tokens=False,
+            ))
+        except Exception as exc:
+            log.debug("options.reasoning_effort.probe_failed", {
+                "provider_id": provider_id, "model_id": model_id, "error": str(exc),
+            })
+            return None
+        finally:
+            _PROBED_REASONING_EFFORT.reset(token)
+    return built
+
+
+def _levels_differ(built: list) -> bool:
+    """Whether the levels build different requests."""
+    return len({json.dumps(options, sort_keys=True, default=str) for options in built}) > 1
+
+
+def _sent_extra_body_effort(value: Any) -> Optional[str]:
+    """An extra_body reasoning_effort as requests send it: text as is, other values as JSON."""
+    if value is None or isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def describe_reasoning_effort(provider_id: str, model_id: str) -> Optional[Dict[str, Any]]:
+    """The reasoning-effort choice the model settings page shows (INC-A6754F06).
+
+    ``levels``: the semantic levels this model maps to a provider value, in
+    order; ``configured``: the model's own setting (None: it inherits);
+    ``default``: the level a model without its own setting uses, from
+    default_models.default_parameters, clamped as requests are; ``effective``:
+    the level requests use now (None when extra_body pins it);
+    ``applies_when_off``: whether the level still changes requests with the
+    reasoning switch off; ``pinned_by_extra_body`` / ``extra_body_effort``:
+    the model's own extra_body sets a reasoning_effort that every request
+    sends whatever is chosen, and that value as sent.
+    None when there is nothing to show: no levels, a single one, levels that
+    all build the same request on this connection with no extra_body effort
+    behind it, or a configuration requests cannot be built from.
+    """
+    token = _RAW_MODEL_MEMO.set({})
+    try:
+        return _describe_reasoning_effort(provider_id, model_id)
+    finally:
+        _RAW_MODEL_MEMO.reset(token)
+
+
+def _describe_reasoning_effort(provider_id: str, model_id: str) -> Optional[Dict[str, Any]]:
+    effort_map = _get_reasoning_effort_map(provider_id, model_id)
+    if not effort_map:
+        return None
+    levels = [
+        level for level in _REASONING_EFFORT_LEVELS if effort_map.get(level) is not None
+    ]
+    if len(levels) < 2:
+        return None
+    built = _probe_requests(provider_id, model_id, levels, reasoning_enabled=True)
+    if built is None:
+        return None
+    parameters = _model_reasoning_parameters(provider_id, model_id)
+    pinned = False
+    extra_body_effort = None
+    if not _levels_differ(built):
+        configured_extra_body = parameters.get("extra_body")
+        sent_extra_body = built[0].get("extra_body")
+        pinned = (
+            isinstance(configured_extra_body, dict)
+            and "reasoning_effort" in configured_extra_body
+            and isinstance(sent_extra_body, dict)
+            and "reasoning_effort" in sent_extra_body
+            and sent_extra_body["reasoning_effort"] == configured_extra_body["reasoning_effort"]
         )
-        return fallback
-
-    requested_index = _REASONING_EFFORT_LEVELS.index(requested)
-    higher_levels = _REASONING_EFFORT_LEVELS[requested_index + 1 :]
-    lower_levels = reversed(_REASONING_EFFORT_LEVELS[:requested_index])
-    for candidate in (*higher_levels, *lower_levels):
-        mapped_effort = effort_map.get(candidate)
-        if mapped_effort is not None:
-            log.warning(
-                "options.reasoning_effort.clamped",
-                {
-                    "provider_id": provider_id,
-                    "model_id": model_id,
-                    "reasoning_effort": requested,
-                    "resolved_reasoning_effort": candidate,
-                    "provider_reasoning_effort": mapped_effort,
-                },
-            )
-            return mapped_effort
-
-    return fallback
+        if not pinned:
+            return None
+        extra_body_effort = _sent_extra_body_effort(configured_extra_body["reasoning_effort"])
+    default = _clamp_reasoning_effort(
+        provider_id, model_id, effort_map, _global_reasoning_effort(), quiet=True,
+    )
+    # What requests use: the same merged value build_provider_options reads.
+    effective = None if pinned else _clamp_reasoning_effort(
+        provider_id, model_id, effort_map, _resolve_reasoning_effort(provider_id, model_id), quiet=True,
+    )
+    built_off = None if pinned else _probe_requests(provider_id, model_id, levels, reasoning_enabled=False)
+    return {
+        "levels": levels,
+        "configured": _normalized_effort(parameters.get("reasoning_effort")),
+        "default": default,
+        "effective": effective,
+        "applies_when_off": built_off is not None and _levels_differ(built_off),
+        "pinned_by_extra_body": pinned,
+        "extra_body_effort": extra_body_effort,
+    }
 
 
 def _resolve_default_extra_body(provider_id: str, model_id: str) -> Optional[Dict[str, Any]]:
@@ -249,8 +436,27 @@ def _resolve_default_extra_body(provider_id: str, model_id: str) -> Optional[Dic
         return None
 
 
+# Set only while the model settings page describes the choice (INC-A6754F06):
+# every probe reuses one metadata lookup instead of rebuilding the provider's
+# model definitions per lookup.
+_RAW_MODEL_MEMO: ContextVar[Optional[Dict[Tuple[str, str], Any]]] = ContextVar(
+    "raw_model_metadata_memo", default=None,
+)
+
+
 def _lookup_raw_model_metadata(provider_id: str, model_id: str) -> Optional[Any]:
     """Return provider/model metadata without applying inferred defaults."""
+    memo = _RAW_MODEL_MEMO.get()
+    if memo is None:
+        return _find_raw_model_metadata(provider_id, model_id)
+    key = (provider_id, model_id)
+    if key not in memo:
+        memo[key] = _find_raw_model_metadata(provider_id, model_id)
+    return memo[key]
+
+
+def _find_raw_model_metadata(provider_id: str, model_id: str) -> Optional[Any]:
+    """Look provider/model metadata up (see _lookup_raw_model_metadata)."""
     try:
         from flocks.provider.provider import Provider
 
@@ -471,10 +677,17 @@ def build_provider_options(
         if reasoning_enabled is not None
         else _resolve_reasoning_enabled(provider_id, model_id)
     )
+    default_parameters = None
+    if reasoning_enabled is None:
+        default_parameters = _effective_default_parameters(provider_id, model_id)
+        # An inherited true follows the adapter's automatic reasoning path.
+        # Only an explicit opt-in sends enable_thinking to an unknown gateway.
+        if _coerce_optional_bool(default_parameters.get("enable_thinking")) is False:
+            reasoning_enabled = False
     reasoning_effort = (
         reasoning_effort.strip().lower()
         if isinstance(reasoning_effort, str)
-        else _resolve_reasoning_effort(provider_id, model_id)
+        else _resolve_reasoning_effort(provider_id, model_id, default_parameters)
     )
     configured_extra_body = _resolve_default_extra_body(provider_id, model_id)
     interleaved_enabled = interleaved_capability is not None
@@ -493,11 +706,18 @@ def build_provider_options(
         # real Anthropic limit (e.g. 64 000 for claude-sonnet-4-20250514).
         if reasoning_enabled is not False:
             api_limit = _get_catalog_model_max_tokens(model_id)
-            effective_budget = min(thinking_budget, api_limit // 2) if api_limit else thinking_budget
-            options["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": effective_budget,
-            }
+            if is_claude_4_7_or_later(model_id):
+                # Claude Opus 4.7 and later refuse a thinking budget with a
+                # 400; adaptive thinking is the only way to turn it on.  Their
+                # default display is "omitted" (empty thinking text), so ask
+                # for the summary that the 4.6 models return by default.
+                options["thinking"] = {"type": "adaptive", "display": "summarized"}
+            else:
+                effective_budget = min(thinking_budget, api_limit // 2) if api_limit else thinking_budget
+                options["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": effective_budget,
+                }
             options["max_tokens"] = api_limit if api_limit else (thinking_budget + DEFAULT_OUTPUT_BUFFER)
             effort = _map_reasoning_effort(
                 provider_id,

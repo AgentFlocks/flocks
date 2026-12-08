@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 
 from flocks.utils.log import Log
 from flocks.config.config import Config
+from flocks.provider.context_limits import learned_context_limit
 from flocks.provider.interleaved import apply_interleaved_capability_defaults
 
 
@@ -661,6 +662,9 @@ class Provider:
         Lookup order:
           1. provider._config_models (models loaded from flocks.json)
           2. Provider._models global registry (via Provider.get_model)
+        A window the provider itself reported in a "prompt too long" error
+        (flocks.provider.context_limits) caps the result while the model's
+        endpoint and configured limits are the ones it was learned under.
         
         Returns:
             (context_window, max_output_tokens, max_input_tokens) tuple.
@@ -668,6 +672,67 @@ class Provider:
             explicit input limit; callers should fall back to
             ``context_window - max_output_tokens``.
         """
+        context_window, max_output, max_input = cls._resolve_configured_model_info(
+            provider_id,
+            model_id,
+        )
+        learned = learned_context_limit(
+            provider_id,
+            model_id,
+            basis=cls._context_limit_basis(provider_id, context_window, max_input),
+        )
+        if learned and learned < context_window:
+            context_window = learned
+            if max_input and max_input > learned:
+                max_input = learned
+        return context_window, max_output, max_input
+
+    @classmethod
+    def context_limit_basis(
+        cls,
+        provider_id: str,
+        model_id: str,
+        *,
+        provider: Optional[Any] = None,
+    ) -> tuple:
+        """What a window learned for the model now holds for (see context_limits).
+
+        The model's endpoint and its configured window and input limit: a
+        window learned before one of them changed (another server behind the
+        same model id, a corrected setting) no longer applies.  ``provider``
+        is the instance a request goes out from (the registered one when not
+        given): an instance replaced in the registry keeps its own endpoint.
+        """
+        context_window, _max_output, max_input = cls._resolve_configured_model_info(
+            provider_id,
+            model_id,
+        )
+        return cls._context_limit_basis(
+            provider_id, context_window, max_input, provider=provider,
+        )
+
+    @classmethod
+    def _context_limit_basis(
+        cls,
+        provider_id: str,
+        context_window: int,
+        max_input: Optional[int],
+        *,
+        provider: Optional[Any] = None,
+    ) -> tuple:
+        from flocks.provider.base_url import provider_endpoint
+
+        try:
+            endpoint = provider_endpoint(
+                provider if provider is not None else cls._providers.get(provider_id)
+            )
+        except Exception:
+            endpoint = ""
+        return (endpoint, context_window, max_input)
+
+    @classmethod
+    def _resolve_configured_model_info(cls, provider_id: str, model_id: str) -> tuple:
+        """resolve_model_info without the learned cap: configured or default."""
         context_window = 0
         max_output = 0
         max_input = None
@@ -713,7 +778,7 @@ class Provider:
                 "context_window": context_window,
                 "max_output_tokens": max_output,
             })
-        
+
         return context_window, max_output, max_input
     
     @classmethod

@@ -45,6 +45,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 import yaml
 
 from flocks.config.config import Config
+from flocks.utils.file_modes import clear_read_only
 from flocks.utils.log import Log
 from flocks.config.config import get_user_plugins_root
 
@@ -420,6 +421,8 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.write("\n")
+        # Windows refuses to replace a read-only file (WinError 5).
+        clear_read_only(path)
         os.replace(tmp_path, str(path))
     except Exception:
         try:

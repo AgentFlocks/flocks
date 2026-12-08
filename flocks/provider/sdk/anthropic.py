@@ -15,6 +15,7 @@ from flocks.provider.provider import (
     ChatResponse,
     StreamChunk,
 )
+from flocks.provider.claude_models import is_claude_4_7_or_later
 from flocks.provider.sdk.openai_base import build_reasoning_metadata
 from flocks.provider.tls import has_custom_tls, httpx_verify
 from flocks.provider.token_usage import normalize_usage
@@ -371,12 +372,13 @@ class AnthropicProvider(BaseProvider):
         
         # Add thinking mode support
         # https://docs.anthropic.com/en/docs/build-with-claude/extended-thinking
-        # When thinking is enabled, temperature MUST NOT be set
+        # When thinking is enabled, temperature MUST NOT be set; Claude Opus
+        # 4.7 and later refuse it on every request.
         if kwargs.get("thinking"):
             request_params["thinking"] = kwargs["thinking"]
             if "max_tokens" in kwargs:
                 request_params["max_tokens"] = kwargs["max_tokens"]
-        else:
+        elif not is_claude_4_7_or_later(model_id):
             request_params["temperature"] = kwargs.get("temperature", 0.7)
         if kwargs.get("output_config"):
             request_params["output_config"] = kwargs["output_config"]
@@ -473,8 +475,9 @@ class AnthropicProvider(BaseProvider):
             if "max_tokens" in kwargs:
                 request_params["max_tokens"] = kwargs["max_tokens"]
             # Do NOT set temperature when thinking is enabled
-        else:
-            # Only set temperature when thinking is NOT enabled
+        elif not is_claude_4_7_or_later(model_id):
+            # Only set temperature when thinking is NOT enabled, and never
+            # for Claude Opus 4.7 and later, which refuse it with a 400
             request_params["temperature"] = kwargs.get("temperature", 0.7)
         if kwargs.get("output_config"):
             request_params["output_config"] = kwargs["output_config"]

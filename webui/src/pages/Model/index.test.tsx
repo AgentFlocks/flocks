@@ -1,5 +1,5 @@
 import React from 'react';
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { vi } from 'vitest';
 
@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   listDefinitions: vi.fn(),
   createDefinition: vi.fn(),
   getModelSettings: vi.fn(),
+  listModelSettings: vi.fn(),
   updateModelSettings: vi.fn(),
   catalogList: vi.fn(),
   createProvider: vi.fn(),
@@ -47,6 +48,7 @@ vi.mock('react-i18next', () => ({
       if (key === 'configuration.modelCount') return `${params?.enabled}/${params?.total} enabled`;
       if (key === 'wizard.saveAndAddModels') return `Save and add ${params?.count} models`;
       if (key === 'compact.inventorySaveFailedAfterCredentials') return `Connection information was saved, but the model list was not saved: ${params?.error}. Check and retry.`;
+      if (key === 'form.reasoningEffortPinned') return `form.reasoningEffortPinned:${params?.level}`;
       if (key === 'modelSelection.info') {
         return 'modelSelection.info';
       }
@@ -105,6 +107,7 @@ beforeEach(() => {
   } });
   mocks.importModels.mockResolvedValue({ data: { added: ['remote/chat-model'], skipped: [], failed: [] } });
   mocks.getModelSettings.mockResolvedValue({ data: { enabled: true, default_parameters: {} } });
+  mocks.listModelSettings.mockResolvedValue({ data: { settings: [], total: 0 } });
   mocks.updateModelSettings.mockResolvedValue({ data: {} });
 });
 
@@ -187,6 +190,7 @@ vi.mock('@/api/provider', () => ({
     createProvider: mocks.createProvider,
   },
   modelSettingsAPI: {
+    list: mocks.listModelSettings,
     get: mocks.getModelSettings,
     update: mocks.updateModelSettings,
   },
@@ -359,6 +363,36 @@ describe('ModelPage add provider dialog', () => {
     expect(await screen.findByRole('button', { name: 'OpenAI Compatible', exact: true })).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'OpenAI Compatible', exact: true }));
     expect(screen.getByPlaceholderText('e.g. SiliconFlow, LM Studio, My API')).toBeVisible();
+  });
+
+  it('reads the token usage again while older history is still being counted', async () => {
+    const usage = (running: boolean, total: number) => ({
+      data: {
+        backfill_running: running,
+        summary: {
+          total_tokens: total, total_input_tokens: total, total_output_tokens: 0, total_cost: 0,
+          total_requests: 1, currency: 'USD', cost_by_currency: [],
+        },
+        by_provider: [], by_model: [], daily: [],
+      },
+    });
+    mocks.getSummary.mockResolvedValueOnce(usage(true, 0)).mockResolvedValue(usage(false, 34));
+    renderWithRouter(<ModelPage />);
+    await waitFor(() => expect(mocks.getSummary).toHaveBeenCalledTimes(1));
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(mocks.getSummary).toHaveBeenCalledTimes(2);
+      // Counting is done: no more reads.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(mocks.getSummary).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('reloads providers after the event stream reconnects', async () => {
@@ -637,7 +671,10 @@ describe('ModelPage configure provider dialog', () => {
     renderWithRouter(<ModelPage />);
     await user.click(await screen.findByTitle('Configure'));
     expect(await screen.findByTestId('entity-sheet')).toBeInTheDocument();
-    expect(mocks.revealCredentials).toHaveBeenCalledWith('openai');
+    expect(mocks.getCredentials).toHaveBeenCalledWith('openai');
+    expect(mocks.revealCredentials).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('API Key')).toHaveAttribute('type', 'password');
+    expect(screen.queryByTitle('form.show')).not.toBeInTheDocument();
   }
 
   async function openAddModelDialog(user: ReturnType<typeof userEvent.setup>) {
@@ -658,7 +695,7 @@ describe('ModelPage configure provider dialog', () => {
   it('lets saved models be selected and unselected together and persists off without deletion', async () => {
     mocks.saveModelInventory.mockImplementation(async (_id: string, draft: { models: { enabled: boolean }[] }) => {
       const enabled = draft.models[0].enabled;
-      mocks.getModelSettings.mockResolvedValue({ data: { enabled } });
+      mocks.listModelSettings.mockResolvedValue({ data: { settings: [{ provider_id: 'openai', model_id: 'gpt-4o', enabled, default_parameters: {} }], total: 1 } });
       mocks.getModelInventory.mockResolvedValue({ data: { models: [{ id: 'gpt-4o', name: 'GPT-4o', enabled }] } });
       return { data: { added: [], skipped: [], failed: [] } };
     });
@@ -689,7 +726,10 @@ describe('ModelPage configure provider dialog', () => {
   it('shows only enabled models and removes their test results when the last model is switched off', async () => {
     const hiddenModel = { ...model, id: 'hidden-model', name: 'Hidden Model' };
     mocks.listDefinitions.mockResolvedValue({ data: { models: [model, hiddenModel], total: 2 } });
-    mocks.getModelSettings.mockImplementation(async (_provider: string, id: string) => ({ data: { enabled: id !== 'hidden-model' } }));
+    mocks.listModelSettings.mockResolvedValue({ data: {
+      settings: [{ provider_id: 'openai', model_id: 'hidden-model', enabled: false, default_parameters: {} }],
+      total: 1,
+    } });
     const user = userEvent.setup(); renderWithRouter(<ModelPage />);
     expect(await screen.findByRole('heading', { name: 'GPT-4o' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
@@ -702,6 +742,59 @@ describe('ModelPage configure provider dialog', () => {
     expect(await screen.findByText('detail.addModelHint')).toBeInTheDocument();
     expect(screen.queryByText('10ms')).not.toBeInTheDocument();
     expect(screen.queryByText(/detail\.success/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
+  });
+
+  it('reads the switches of all models with one settings request', async () => {
+    const models = Array.from({ length: 30 }, (_, index) => ({ ...model, id: `model-${index}`, name: `Model ${index}` }));
+    mocks.listDefinitions.mockResolvedValue({ data: { models, total: models.length } });
+    mocks.listModelSettings.mockResolvedValue({ data: {
+      settings: [
+        { provider_id: 'openai', model_id: 'model-3', enabled: false, default_parameters: {} },
+        { provider_id: 'openai', model_id: 'model-4', enabled: true, default_parameters: { temperature: 0.1 } },
+      ],
+      total: 2,
+    } });
+    renderWithRouter(<ModelPage />);
+
+    expect(await screen.findByRole('heading', { name: 'detail.modelList (29)' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Model 3' })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Model 4' })).toBeInTheDocument();
+    expect(mocks.listModelSettings).toHaveBeenCalledTimes(1);
+    expect(mocks.listModelSettings).toHaveBeenCalledWith('openai');
+    expect(mocks.getModelSettings).not.toHaveBeenCalled();
+  });
+
+  it('lists no model as on when the switches cannot be read', async () => {
+    const second = { ...model, id: 'gpt-4o-mini', name: 'GPT-4o mini' };
+    mocks.listDefinitions.mockResolvedValue({ data: { models: [model, second], total: 2 } });
+    mocks.listModelSettings.mockRejectedValue(new Error('network down'));
+    renderWithRouter(<ModelPage />);
+
+    expect(await screen.findByText('detail.settingsUnavailable')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'detail.modelList (0)' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'GPT-4o' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'GPT-4o mini' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the switches already read when reading them again fails', async () => {
+    const hiddenModel = { ...model, id: 'hidden-model', name: 'Hidden Model' };
+    mocks.listDefinitions.mockResolvedValue({ data: { models: [model, hiddenModel], total: 2 } });
+    mocks.listModelSettings.mockResolvedValueOnce({ data: {
+      settings: [{ provider_id: 'openai', model_id: 'hidden-model', enabled: false, default_parameters: {} }],
+      total: 1,
+    } });
+    renderWithRouter(<ModelPage />);
+    expect(await screen.findByRole('heading', { name: 'GPT-4o' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
+
+    // The page reads the switches again after the event stream reconnects; that read fails.
+    mocks.listModelSettings.mockRejectedValue(new Error('network down'));
+    act(() => mocks.sseOptions!.onReconnect!());
+
+    expect(await screen.findByText('detail.settingsUnavailable', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(mocks.listModelSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('heading', { name: 'GPT-4o' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Hidden Model' })).not.toBeInTheDocument();
   });
 
@@ -728,10 +821,10 @@ describe('ModelPage configure provider dialog', () => {
   });
 
   it('checks the gateway with unsaved SSL settings and saves only what changed', async () => {
-    mocks.revealCredentials.mockResolvedValue({
+    mocks.getCredentials.mockResolvedValue({
       data: {
         secret_id: 'openai_llm_key', // secret-guard: allow (test value)
-        api_key: 'sk-existing-secret-1234', // secret-guard: allow (test value)
+        api_key: undefined, // secret-guard: allow (test value)
         api_key_masked: 'sk-***1234', // secret-guard: allow (test value)
         base_url: 'https://gateway.internal/v1',
         has_credential: true,
@@ -747,13 +840,13 @@ describe('ModelPage configure provider dialog', () => {
     expect(screen.getByLabelText(/form\.tls\.caCert/)).toHaveValue('{env:CORP_CA}');
 
     await user.click(screen.getByRole('button', { name: 'compact.check' }));
-    expect(mocks.checkKey).toHaveBeenLastCalledWith('openai', { api_key: 'sk-existing-secret-1234', base_url: 'https://gateway.internal/v1' }); // secret-guard: allow (test value)
+    expect(mocks.checkKey).toHaveBeenLastCalledWith('openai', { api_key: undefined, base_url: 'https://gateway.internal/v1' }); // secret-guard: allow (test value)
 
     await user.click(verify);
     expect(screen.getByRole('note')).toHaveTextContent('form.tls.disabledWarning');
     await user.click(screen.getByRole('button', { name: 'compact.check' }));
     expect(mocks.checkKey).toHaveBeenLastCalledWith('openai', {
-      api_key: 'sk-existing-secret-1234', base_url: 'https://gateway.internal/v1', verify_ssl: false, // secret-guard: allow (test value)
+      api_key: undefined, base_url: 'https://gateway.internal/v1', verify_ssl: false, // secret-guard: allow (test value)
     });
 
     await user.click(screen.getByRole('button', { name: 'compact.save' }));
@@ -764,9 +857,9 @@ describe('ModelPage configure provider dialog', () => {
   });
 
   it('saves a pasted CA certificate', async () => {
-    mocks.revealCredentials.mockResolvedValue({
+    mocks.getCredentials.mockResolvedValue({
       data: {
-        secret_id: 'openai_llm_key', api_key: 'sk-existing-secret-1234', api_key_masked: 'sk-***1234', // secret-guard: allow (test value)
+        secret_id: 'openai_llm_key', api_key: undefined, api_key_masked: 'sk-***1234', // secret-guard: allow (test value)
         base_url: 'https://gateway.internal/v1', has_credential: true, verify_ssl: true, ca_cert: null, tls_configurable: true,
       },
     });
@@ -782,7 +875,8 @@ describe('ModelPage configure provider dialog', () => {
   it('saves without the key the dialog opened with, so a key rotated meanwhile is kept', async () => {
     const user = userEvent.setup(); await openConfigureDialog(user);
     await screen.findByRole('switch', { name: 'compact.enableModel gpt-4o' });
-    expect(screen.getByLabelText('API Key')).toHaveValue('sk-existing-secret-1234');
+    expect(screen.getByLabelText('API Key')).toHaveValue('');
+    expect(screen.getByLabelText('API Key')).toHaveAttribute('placeholder', 'sk-***1234');
     await user.click(screen.getByRole('button', { name: 'compact.save' }));
     await waitFor(() => expect(mocks.setCredentials).toHaveBeenCalledTimes(1));
     expect(mocks.setCredentials.mock.calls[0][1].api_key).toBeUndefined();
@@ -951,7 +1045,7 @@ describe('ModelPage member access', () => {
 
     expect(await screen.findByText('deepseek-v4-flash', { selector: 'h4' })).toBeInTheDocument();
     await waitFor(() => {
-      expect(mocks.getModelSettings).toHaveBeenCalledWith('threatbook-cn-llm', 'deepseek-v4-flash');
+      expect(mocks.listModelSettings).toHaveBeenCalledWith('threatbook-cn-llm');
     });
     expect(screen.getByText('detail.configAdminOnly')).toBeInTheDocument();
     // Nothing that changes providers, models or the default model.
@@ -1099,7 +1193,7 @@ describe('ModelPage member access', () => {
 
   it('shows the backend reason when opening the provider configuration fails', async () => {
     const user = userEvent.setup();
-    mocks.getCredentials.mockResolvedValue({ data: null });
+    mocks.getCredentials.mockRejectedValue(httpError(403, '仅管理员可执行该操作'));
     renderWithRouter(<ModelPage />);
 
     await user.click(await screen.findByTitle('Configure'));
@@ -1545,5 +1639,242 @@ describe('ModelPage auxiliary model editor', () => {
     await waitFor(() => {
       expect(editor.queryByText('fallbacks.loadFailed')).not.toBeInTheDocument();
     });
+  });
+});
+
+describe('ModelPage reasoning effort (INC-A6754F06)', () => {
+  const provider = {
+    id: 'openai',
+    name: 'OpenAI',
+    source: 'config',
+    env: [],
+    key: null,
+    options: {},
+    models: {},
+    configured: true,
+    modelCount: 1,
+    category: 'connected',
+  };
+  const model = {
+    id: 'gpt-5.4',
+    name: 'gpt-5.4',
+    provider_id: 'openai',
+    model_type: 'llm',
+    status: 'active',
+    fetch_from: 'predefined',
+    capabilities: { features: ['reasoning'], supports_streaming: true, supports_tools: true, supports_reasoning: true },
+  };
+  const levels = ['low', 'medium', 'high', 'xhigh'];
+  const settings = (defaultParameters: Record<string, unknown>, options: Record<string, unknown> | null) => ({
+    data: { enabled: true, default_parameters: defaultParameters, reasoning_effort_options: options },
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    sessionStorage.clear();
+    mocks.useProviders.mockReturnValue({
+      providers: [provider], connectedIds: [provider.id], loading: false, error: null, refetch: mocks.refetch,
+    });
+    mocks.getSummary.mockResolvedValue({ data: null });
+    mocks.getResolved.mockResolvedValue({ data: null });
+    mocks.getFallbacks.mockResolvedValue({ data: { fallback_providers: [] } });
+    mocks.setFallbacks.mockResolvedValue({ data: { fallback_providers: [] } });
+    mocks.listDefinitions.mockResolvedValue({ data: { models: [model], total: 1 } });
+    mocks.getCredentials.mockResolvedValue({ data: null });
+    mocks.createDefinition.mockResolvedValue({ data: { id: model.id } });
+    mocks.updateModelSettings.mockResolvedValue({ data: {} });
+  });
+
+  async function openSheet(user: ReturnType<typeof userEvent.setup>) {
+    renderWithRouter(<ModelPage />);
+    await user.click(await screen.findByText('gpt-5.4', { selector: 'h4' }));
+    const sheet = await screen.findByTestId('entity-sheet');
+    // The sheet (not the list) asks for the reasoning-effort description.
+    await waitFor(() => expect(mocks.getModelSettings).toHaveBeenCalledWith('openai', 'gpt-5.4', { reasoning: true }));
+    return sheet;
+  }
+  const savedParameters = () => mocks.updateModelSettings.mock.calls.at(-1)?.[2]?.default_parameters;
+
+  it('offers the levels the model maps, follows the global default until one is chosen, and saves the choice', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, temperature: 0.2 },
+      { levels, configured: null, default: 'high', effective: 'high' },
+    ));
+    const sheet = await openSheet(user);
+    const select = await within(sheet).findByLabelText('form.reasoningEffort') as HTMLSelectElement;
+    expect(select).toHaveValue('');
+    expect(select).toBeEnabled();
+    expect([...select.options].map(option => option.value)).toEqual(['', ...levels]);
+    expect(within(sheet).getByText('form.reasoningEffortHint')).toBeInTheDocument();
+
+    await user.selectOptions(select, 'low');
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(mocks.updateModelSettings).toHaveBeenCalledWith('openai', 'gpt-5.4', {
+      enabled: true,
+      default_parameters: { enable_thinking: true, temperature: 0.2, reasoning_effort: 'low' },
+    });
+  });
+
+  it('going back to the global default removes the model\'s own level and keeps its other parameters', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, reasoning_effort: 'low', temperature: 0.2 },
+      { levels, configured: 'low', default: 'high', effective: 'low' },
+    ));
+    const sheet = await openSheet(user);
+    const select = await within(sheet).findByLabelText('form.reasoningEffort') as HTMLSelectElement;
+    expect(select).toHaveValue('low');
+
+    await user.selectOptions(select, '');
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(savedParameters()).toEqual({ enable_thinking: true, temperature: 0.2 });
+  });
+
+  it('keeps a level set by hand that the model lacks, and says what requests use instead', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, reasoning_effort: 'minimal' },
+      { levels, configured: 'minimal', default: 'high', effective: 'low' },
+    ));
+    const sheet = await openSheet(user);
+    const select = await within(sheet).findByLabelText('form.reasoningEffort') as HTMLSelectElement;
+    expect(select).toHaveValue('minimal');
+    expect(within(select).getByRole('option', { name: 'form.reasoningEffortUnsupported' })).toBeInTheDocument();
+  });
+
+  it('stays choosable while reasoning is off, and says whether this model still sends the level', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: false },
+      { levels, configured: null, default: 'high', effective: 'high', applies_when_off: false },
+    ));
+    const sheet = await openSheet(user);
+    const select = await within(sheet).findByLabelText('form.reasoningEffort');
+    expect(select).toBeEnabled();
+    expect(within(sheet).getByText('form.reasoningEffortOff')).toBeInTheDocument();
+    cleanup();
+
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: false },
+      { levels, configured: null, default: 'high', effective: 'high', applies_when_off: true },
+    ));
+    const always = await openSheet(user);
+    expect(await within(always).findByText('form.reasoningEffortOffStillApplies')).toBeInTheDocument();
+    expect(within(always).queryByText('form.reasoningEffortOff')).not.toBeInTheDocument();
+  });
+
+  it('reads an on/off word in enable_thinking the way requests do', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: 'false', reasoning_effort: 'low' },
+      { levels, configured: 'low', default: 'high', effective: 'low' },
+    ));
+    const sheet = await openSheet(user);
+    await within(sheet).findByLabelText('form.reasoningEffort');
+    const toggle = within(sheet).getByRole('switch', { name: 'form.reasoning' });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(within(sheet).getByText('form.reasoningEffortOff')).toBeInTheDocument();
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(savedParameters()).toBeUndefined();
+  });
+
+  it('saves the configuration as it was when the level was not touched', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, reasoning_effort: null },
+      { levels, configured: null, default: 'high', effective: 'high' },
+    ));
+    const sheet = await openSheet(user);
+    await within(sheet).findByLabelText('form.reasoningEffort');
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    // Nothing about reasoning changed: the stored parameters (null included) are not sent back.
+    expect(savedParameters()).toBeUndefined();
+
+    // Switching reasoning sends the parameters, with the untouched level as stored.
+    cleanup();
+    mocks.updateModelSettings.mockClear();
+    const again = await openSheet(user);
+    await within(again).findByLabelText('form.reasoningEffort');
+    await user.click(within(again).getByRole('switch', { name: 'form.reasoning' }));
+    await user.click(within(again).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(savedParameters()).toEqual({ enable_thinking: false, reasoning_effort: null });
+  });
+
+  it('saving only another field does not send back parameters another window may have changed', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, reasoning_effort: 'low' },
+      { levels, configured: 'low', default: 'high', effective: 'low' },
+    ));
+    const sheet = await openSheet(user);
+    await within(sheet).findByLabelText('form.reasoningEffort');
+    const name = within(sheet).getAllByDisplayValue('gpt-5.4').find(input => !input.hasAttribute('readonly'))!;
+    await user.clear(name);
+    await user.type(name, 'GPT 5.4 renamed');
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(savedParameters()).toBeUndefined();
+    expect(mocks.createDefinition).toHaveBeenCalledWith('openai', expect.objectContaining({ name: 'GPT 5.4 renamed' }));
+
+    // Switching reasoning is a parameter change: it is sent, with the stored level kept.
+    cleanup();
+    mocks.updateModelSettings.mockClear();
+    const again = await openSheet(user);
+    await within(again).findByLabelText('form.reasoningEffort');
+    await user.click(within(again).getByRole('switch', { name: 'form.reasoning' }));
+    await user.click(within(again).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(savedParameters()).toEqual({ enable_thinking: false, reasoning_effort: 'low' });
+  });
+
+  it("shows a level the model's extra_body fixes as read-only, and saving leaves it alone", async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, reasoning_effort: 'low', extra_body: { reasoning_effort: 'max' } },
+      { levels, configured: 'low', default: 'high', effective: null, pinned_by_extra_body: true, extra_body_effort: 'max' },
+    ));
+    const sheet = await openSheet(user);
+    expect(await within(sheet).findByText('form.reasoningEffortPinned:reasoningLevels.max')).toBeInTheDocument();
+    expect(within(sheet).queryByRole('combobox', { name: 'form.reasoningEffort' })).not.toBeInTheDocument();
+    await user.click(within(sheet).getByRole('switch', { name: 'form.reasoning' }));
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(savedParameters()).toEqual({ enable_thinking: false, reasoning_effort: 'low', extra_body: { reasoning_effort: 'max' } });
+    cleanup();
+
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, extra_body: { reasoning_effort: null } },
+      { levels, configured: null, default: 'high', effective: null, pinned_by_extra_body: true, extra_body_effort: null },
+    ));
+    const empty = await openSheet(user);
+    expect(await within(empty).findByText('form.reasoningEffortPinnedEmpty')).toBeInTheDocument();
+    cleanup();
+
+    // A value written by hand is shown as requests send it, not as the level it resembles.
+    mocks.getModelSettings.mockResolvedValue(settings(
+      { enable_thinking: true, extra_body: { reasoning_effort: ' MAX ' } },
+      { levels, configured: null, default: 'high', effective: null, pinned_by_extra_body: true, extra_body_effort: ' MAX ' },
+    ));
+    const raw = await openSheet(user);
+    expect(await within(raw).findByText('form.reasoningEffortPinned: MAX')).toBeInTheDocument();
+  });
+
+  it('shows nothing for a model without a choice, and saving the switch keeps a level set by hand', async () => {
+    const user = userEvent.setup();
+    mocks.getModelSettings.mockResolvedValue(settings({ enable_thinking: true, reasoning_effort: 'max' }, null));
+    const sheet = await openSheet(user);
+    expect(within(sheet).queryByText('form.reasoningEffort')).not.toBeInTheDocument();
+    expect(within(sheet).queryByRole('combobox', { name: 'form.reasoningEffort' })).not.toBeInTheDocument();
+    await user.click(within(sheet).getByRole('switch', { name: 'form.reasoning' }));
+    await user.click(within(sheet).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(mocks.updateModelSettings).toHaveBeenCalledTimes(1));
+    expect(savedParameters()).toEqual({ enable_thinking: false, reasoning_effort: 'max' });
   });
 });

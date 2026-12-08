@@ -1943,8 +1943,12 @@ def _load_llm_provider_credentials(
 
     return ProviderCredentialResponse(
         secret_id=secret_id if api_key else None,
-        api_key=ui_api_key if reveal_api_key else None,
-        api_key_masked=SecretManager.mask(ui_api_key) if ui_api_key else None,
+        api_key=(ui_api_key if reveal_api_key and provider_id not in {"threatbook-cn-llm", "threatbook-io-llm"} else None),
+        api_key_masked=(
+            f"{ui_api_key[:4]}****{ui_api_key[-4:]}"
+            if ui_api_key and len(ui_api_key) > 8
+            else "********" if ui_api_key else None
+        ),
         base_url=base_url,
         has_credential=bool(api_key),
         verify_ssl=resolve_verify_ssl(options),
@@ -2038,7 +2042,7 @@ async def get_provider_credentials(
     "/{provider_id}/credentials/reveal",
     response_model=ProviderCredentialResponse,
     summary="Reveal provider credentials",
-    description="Reveal credential information for a registered LLM provider to an administrator.",
+    description="Reveal non-ThreatBook LLM credentials to an administrator; ThreatBook keys remain masked.",
 )
 async def reveal_provider_credentials(
     provider_id: str,
@@ -2048,6 +2052,9 @@ async def reveal_provider_credentials(
 ):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Pragma"] = "no-cache"
+
+    if provider_id in {"threatbook-cn-llm", "threatbook-io-llm"}:
+        return await get_provider_credentials(provider_id, admin)
 
     try:
         credentials = _load_llm_provider_credentials(provider_id, reveal_api_key=True)
@@ -3157,9 +3164,9 @@ async def _test_provider_credentials_impl(
                     response = {
                         "success": probe.success,
                         "message": (
-                            f"✅ 连通性测试成功（声明式探针：{spec.tool}）"
+                            f"✅ 连通性测试成功（使用工具 {spec.tool}）"
                             if probe.success
-                            else f"❌ 连通性测试失败（声明式探针：{spec.tool}）：{probe.error or 'Unknown'}"
+                            else f"❌ 连通性测试失败（使用工具 {spec.tool}）：{probe.error or 'Unknown'}"
                         ),
                         "latency_ms": latency,
                         "tool_tested": spec.tool,

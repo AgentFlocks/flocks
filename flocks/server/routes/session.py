@@ -127,6 +127,25 @@ def _materialize_data_url_part(
         return data_url
 
 
+async def _stored_attachment_mime(session_id: str, url: str, filename: Optional[str], fallback: str) -> str:
+    """The type of an attachment stored in this Session's uploads, found in its bytes.
+
+    A client's MIME type comes from the file name; it is kept only for parts
+    that are not stored here (or cannot be read).
+    """
+    from flocks.session.files import session_upload_part_path
+    from flocks.utils.content_type import detect_path
+
+    path = session_upload_part_path(session_id, SimpleNamespace(url=url))
+    if path is None:
+        return fallback
+    try:
+        found = await asyncio.to_thread(detect_path, path, filename=filename or None)
+    except OSError:
+        return fallback
+    return found.mime
+
+
 def _context_usage_cache_key(session_id: str, session: SessionModel) -> Tuple[str, int]:
     return session_id, int(getattr(session.time, "updated", 0) or 0)
 
@@ -213,6 +232,13 @@ class SessionCreateRequest(BaseModel):
     title: Optional[str] = Field(None, max_length=SESSION_TITLE_MAX_LENGTH, description="Session title")
     permission: Optional[List[PermissionRule]] = Field(None, description="Permission rules")
     category: Optional[str] = Field(None, description="Session category (e.g. 'user', 'workflow')")
+    entry: Optional[Literal["webui", "api"]] = Field(
+        None,
+        description=(
+            "How the session is driven. 'api': a program creates and runs it, with nobody "
+            "in the WebUI to answer a prompt. Omitted: 'webui'."
+        ),
+    )
     model_auto: bool = Field(
         False,
         description="Enable WebUI runtime model failover for this session",
@@ -1463,9 +1489,12 @@ async def create_session(http_request: Request, request: Optional[SessionCreateR
 
     from flocks.session.execution_profile import PROFILE_METADATA_KEY
 
+    # The entry is the caller's to state, not inferred from how it signed in:
+    # the WebUI itself uses the API token where no accounts are set up.
+    entry = request.entry or "webui"
     session_execution_profile = {
-        "entry": "webui",
-        "source": "webui.session.create",
+        "entry": entry,
+        "source": f"{entry}.session.create",
     }
 
     if request.projectID and request.projectID not in {
@@ -1716,6 +1745,49 @@ async def get_session(sessionID: str, request: Request) -> SessionDetailResponse
     return SessionDetailResponse(**response.model_dump(), webUrl=_session_web_url(session.id))
 
 
+@router.get("/{sessionID}/trajectory/{messageID}/requests/{partID}", summary="Read a recorded model request")
+async def get_trajectory_request(sessionID: str, messageID: str, partID: str, request: Request) -> Dict[str, Any]:
+    from flocks.session import request_snapshots
+    from flocks.session.message import Message
+    from flocks.session.trajectory import sealed_agent_names, withholds_requests
+
+    current_user = require_user(request)
+    session = await _get_session_by_id_unfiltered(sessionID)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _require_session_read_access(session, current_user)
+    # One message's parts only: the full read hydrates every message of the
+    # session, each with its own recorded request, into the cache.
+    message = None if withholds_requests(session) else await Message.get_with_parts_lazy(sessionID, messageID)
+    if message and getattr(message.info, "agent", None) not in await sealed_agent_names():
+        for part in message.parts:
+            if part.id == partID and part.type == "step-start" and part.requestInput is not None:
+                recorded = await request_snapshots.load(sessionID, partID, part.requestInput)
+                if recorded is not None:
+                    return recorded
+    raise HTTPException(status_code=404, detail="Recorded request not found")
+
+
+@router.get("/{sessionID}/trajectory", summary="Inspect the session execution trajectory")
+async def get_session_trajectory(
+    sessionID: str, request: Request,
+    before: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+) -> Dict[str, Any]:
+    from flocks.session.trajectory import read_trajectory, withholds_requests
+
+    current_user = require_user(request)
+    session = await _get_session_by_id_unfiltered(sessionID)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    _require_session_read_access(session, current_user)
+    try:
+        return await read_trajectory(sessionID, before=before, limit=limit,
+                                     withhold_requests=withholds_requests(session))
+    except LookupError as exc:
+        raise HTTPException(status_code=400, detail="Trajectory cursor not found") from exc
+
+
 @router.get(
     "/{sessionID}/context-usage",
     response_model=ContextUsageSnapshot,
@@ -1904,23 +1976,31 @@ async def get_session_context_file(sessionID: str, resourceID: str, request: Req
     from flocks.session.files import session_resource_metadata
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
-    return session_resource_metadata(resource)
+    return await asyncio.to_thread(session_resource_metadata, resource)
 
 
 @router.get("/{sessionID}/context/files/{resourceID}/content", summary="Read Session Context text file")
 async def read_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _max_read_bytes, _read_text_preview_sync
+    from flocks.session.files import read_upload_text_preview
     from flocks.workspace.manager import WorkspaceManager
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
-    if not WorkspaceManager.is_text_file(resource.path):
-        raise HTTPException(status_code=415, detail="File type is not supported for text preview")
     max_bytes = _max_read_bytes()
-    content, truncated = await asyncio.to_thread(
-        _read_text_preview_sync,
-        resource.path,
-        max_bytes,
-    )
+    if resource.origin == "user_upload":
+        # Uploads are text when their bytes are, in whatever encoding.
+        try:
+            content, truncated = await asyncio.to_thread(read_upload_text_preview, resource, max_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=415, detail=str(exc)) from exc
+    else:
+        if not WorkspaceManager.is_text_file(resource.path):
+            raise HTTPException(status_code=415, detail="File type is not supported for text preview")
+        content, truncated = await asyncio.to_thread(
+            _read_text_preview_sync,
+            resource.path,
+            max_bytes,
+        )
     return {
         "resourceID": resource.resource_id,
         "content": content,
@@ -1933,8 +2013,13 @@ async def read_session_context_file(sessionID: str, resourceID: str, request: Re
 @router.get("/{sessionID}/context/files/{resourceID}/preview", summary="Preview Session Context file")
 async def preview_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _inline_preview_response
+    from flocks.session.files import upload_content_type
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
+    if resource.origin == "user_upload":
+        # Served as what the bytes are: a renamed page is never sent as an image.
+        found = await asyncio.to_thread(upload_content_type, resource)
+        return _inline_preview_response(resource.path, media_type=found.mime if found else "application/octet-stream")
     return _inline_preview_response(resource.path)
 
 
@@ -1955,6 +2040,7 @@ async def add_session_context_folder(
     from flocks.server.routes.event import publish_event
     from flocks.session.files import (
         context_folder_entries_from_metadata,
+        context_outputs_root,
         validate_context_folder,
     )
     from flocks.utils.id import Identifier
@@ -1962,7 +2048,7 @@ async def add_session_context_folder(
     session, current_user = await _load_context_session(sessionID, request, write=True)
     _require_context_root_owner(session, current_user)
     try:
-        normalized_path = validate_context_folder(payload.path)
+        normalized_path = validate_context_folder(payload.path, outputs_root=context_outputs_root(session))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2750,6 +2836,8 @@ def install_remote_abort_handler() -> None:
 class ForkRequest(BaseModel):
     """Request to fork session"""
     messageID: Optional[str] = Field(None, description="Message ID to fork up to")
+    inclusive: bool = False
+    completedOnly: bool = False
 
 
 class InitRequest(BaseModel):
@@ -2840,7 +2928,16 @@ async def fork_session(sessionID: str, http_request: Request, request: Optional[
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Message {message_id} not found in session {sessionID}",
             )
-    forked = await Session.fork(session.project_id, sessionID, message_id)
+    if request and request.inclusive and message_id:
+        message = await Message.get(sessionID, message_id)
+        if message.role != "assistant" or not message.finish or message.finish == "unknown":
+            raise HTTPException(status_code=409, detail="Only completed replies can be forked")
+    forked = await Session.fork(
+        session.project_id, sessionID, message_id,
+        inclusive=bool(request and request.inclusive),
+        completed_only=bool(request and request.completedOnly),
+        independent=True,
+    )
     
     log.info("session.forked", {"from": sessionID, "to": forked.id})
     return await _session_to_response_with_goal(forked)
@@ -3931,6 +4028,46 @@ async def _undo_goal_rewind(session_id: str, rewind: _GoalRewind) -> None:
         await GoalManager.save(session_id, rewind.previous)
 
 
+async def _todos_at_replay_point(session_id: str, message_id: str) -> Optional[List[Any]]:
+    """The todo list as it stood at ``message_id``, or None to leave it alone.
+
+    The todo list is kept beside the messages, so a replay that drops the
+    replies after ``message_id`` would leave the plan they wrote behind, and
+    the replayed run read it back and carried on with the old work. The first
+    todo write among the dropped messages recorded the list it replaced
+    (``oldTodos``): the list at ``message_id``. Without such a write the
+    dropped replies did not change the list, and it stays as it is.
+
+    Messages older than the session were copied in by a fork: their writes
+    recorded the source session's list, not this one's, so they are skipped.
+    """
+    from flocks.session.features.todo import TodoInfo
+    from flocks.session.message import Message
+
+    messages = await Message.list(session_id)
+    message_ids = [message.id for message in messages]
+    if message_id not in message_ids:
+        return None
+    session = await Session.get_by_id(session_id)
+    session_created = session.time.created if session else 0
+    for later in messages[message_ids.index(message_id) + 1:]:
+        if (getattr(later, "time", None) or {}).get("created", session_created) < session_created:
+            continue
+        for part in await Message.parts(later.id, session_id):
+            if getattr(part, "tool", None) != "todo":
+                continue
+            state = getattr(part, "state", None)
+            metadata = getattr(state, "metadata", None)
+            if (
+                getattr(state, "status", None) == "completed"
+                and isinstance(metadata, dict)
+                and metadata.get("action") == "write"
+                and isinstance(metadata.get("oldTodos"), list)
+            ):
+                return [TodoInfo(**item) for item in metadata["oldTodos"]]
+    return None
+
+
 def _edited_part_metadata(part: Any, display_text: Optional[str]) -> Optional[Dict[str, Any]]:
     """Metadata for a text part whose text was edited.
 
@@ -4041,8 +4178,12 @@ async def _run_existing_user_message(
             created_ms = result_time.get("created", created_ms)
 
     if result.action == "error":
+        log.error("session.message.loop_failed", {"sessionID": session_id, "error": result.error})
         finish_reason = "error"
-        if not assistant_message_id:
+        # The loop can fail after a reply it finished (a goal step, a queued
+        # message taken after it): that reply keeps its finish, the failure
+        # gets a completion of its own.
+        if not assistant_message_id or not getattr(result.last_message, "error", None):
             assistant_message_id = Identifier.create("message")
 
     if not assistant_message_id:
@@ -4106,6 +4247,7 @@ async def resend_session_message(
     from flocks.project.bootstrap import instance_bootstrap
     from flocks.project.instance import Instance
     from flocks.server.routes.event import publish_event
+    from flocks.session.features.todo import Todo
     from flocks.session.goal import GoalManager
     from flocks.session.lifecycle.revert import SessionRevert
     from flocks.session.message import Message
@@ -4157,6 +4299,7 @@ async def resend_session_message(
     async def _handle_resend() -> None:
         runtime = await _prepare_replay_runtime(sessionID, message)
         await _stop_replay_execution(sessionID)
+        todos = await _todos_at_replay_point(sessionID, messageID)
         rewind = await _rewind_goal_for_replay(
             sessionID,
             messageID,
@@ -4168,6 +4311,8 @@ async def resend_session_message(
         try:
             updated_session = await SessionRevert.revert(sessionID, messageID)
             await Message.update_part(sessionID, messageID, text_part.id, text=stored_text, metadata=metadata)
+            if todos is not None:
+                await Todo.update_active(sessionID, todos)
         except BaseException:
             await _undo_goal_rewind(sessionID, rewind)
             raise
@@ -4218,6 +4363,7 @@ async def regenerate_session_message(
     from flocks.project.bootstrap import instance_bootstrap
     from flocks.project.instance import Instance
     from flocks.server.routes.event import publish_event
+    from flocks.session.features.todo import Todo
     from flocks.session.lifecycle.revert import SessionRevert
     from flocks.session.message import Message
     from flocks.session.session_loop import SessionLoop
@@ -4280,6 +4426,7 @@ async def regenerate_session_message(
     async def _handle_regenerate() -> None:
         runtime = await _prepare_replay_runtime(sessionID, parent_message)
         await _stop_replay_execution(sessionID)
+        todos = await _todos_at_replay_point(sessionID, parent_message_id)
         rewind = await _rewind_goal_for_replay(
             sessionID,
             parent_message_id,
@@ -4287,6 +4434,8 @@ async def regenerate_session_message(
         )
         try:
             updated_session = await SessionRevert.revert(sessionID, parent_message_id)
+            if todos is not None:
+                await Todo.update_active(sessionID, todos)
         except BaseException:
             await _undo_goal_rewind(sessionID, rewind)
             raise
@@ -4916,7 +5065,10 @@ async def _process_session_message_impl(
     # real prompt so SessionLoop, hooks, title generation, and queued prompts keep
     # seeing the same content the model receives.
     display_text = getattr(request, "display_text", None)
-    display_metadata = {"displayText": display_text} if display_text else None
+    display_metadata = {"displayText": display_text} if display_text else {}
+    if any(part.get("type") == "text" and (part.get("metadata") or {}).get("insertPending") is True for part in request.parts):
+        display_metadata["insertPending"] = True
+    display_metadata = display_metadata or None
 
     _is_no_reply = bool(request.noReply)
     user_message = await _persist_active_session_write(
@@ -5006,7 +5158,7 @@ async def _process_session_message_impl(
                 await _store_materialized_part(url)
             file_part_id = raw_part.get("id") or upload_id or Identifier.create("part")
             async def persist_file_part():
-                nonlocal url, source
+                nonlocal url, source, mime
                 from flocks.session.files import (
                     bind_staged_chat_upload,
                     move_stored_upload,
@@ -5026,6 +5178,7 @@ async def _process_session_message_impl(
                             await move_stored_upload(original, target)
                         url = target.as_uri()
                         source = {"root": "session-upload", "path": target.name}
+                    mime = await _stored_attachment_mime(sessionID, url, raw_part.get("filename"), mime)
                     file_part = FilePart(
                         id=file_part_id,
                         sessionID=sessionID,
@@ -5221,8 +5374,12 @@ async def _process_session_message_impl(
         )
     
     if result.action == "error":
+        log.error("session.message.loop_failed", {"sessionID": sessionID, "error": result.error})
         finish_reason = "error"
-        if not assistant_message_id:
+        # The loop can fail after a reply it finished (a goal step, a queued
+        # message taken after it): that reply keeps its finish, the failure
+        # gets a completion of its own.
+        if not assistant_message_id or not getattr(result.last_message, "error", None):
             assistant_message_id = Identifier.create("message")
     
     if not assistant_message_id:
@@ -5660,7 +5817,10 @@ async def _drain_prompt_queue_locked(session_id: str, working_directory: str) ->
                     "sessionID": session_id,
                     "queueID": item.id,
                 })
-                with execution_context_scope(captured, inherit=False):
+                # A queued turn is independent of the execution whose idle
+                # callback scheduled the drain; never borrow its released lease.
+                from flocks.session.ownership import outside_execution
+                with execution_context_scope(captured, inherit=False), outside_execution():
                     await Instance.provide(
                         directory=item_working_directory,
                         init=instance_bootstrap,
@@ -6443,6 +6603,52 @@ async def send_session_command(sessionID: str, request: CommandRequest, http_req
     if http_request is not None:
         current_user = require_user(http_request)
         _require_session_write_access(session, current_user)
+    if request.command in {"btw", "insert", "steer", "fork"}:
+        if http_request is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        if request.parts:
+            raise HTTPException(status_code=400, detail="Session control commands do not accept attachments")
+        text = request.arguments.strip()
+        selected_model = _coerce_model_for_prompt_request(request.model)
+        prompt_model = ModelInfo(providerID=selected_model.providerID, modelID=selected_model.modelID) if selected_model else None
+        if request.command == "fork":
+            if text:
+                raise HTTPException(status_code=400, detail="Use /fork without arguments")
+            forked = await fork_session(sessionID, http_request, ForkRequest(completedOnly=True))
+            return {"status": "created", "sessionID": forked.id, "action": "fork"}
+        if request.command == "btw":
+            from flocks.session.live_context import get_or_create_side_session
+            if request.agent:
+                session, _ = await _prepare_session_agent_before_bootstrap(session, request.agent)
+            child = await get_or_create_side_session(session)
+            if prompt_model:
+                child = await Session.update(child.project_id, child.id, provider=prompt_model.providerID,
+                                             model=prompt_model.modelID, model_pinned=True)
+            if text:
+                await send_session_message_async(child.id, PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model), http_request)
+            return {"status": "accepted", "sessionID": child.id, "action": "btw"}
+        if not text:
+            raise HTTPException(status_code=400, detail=f"/{request.command} requires a message")
+        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model)
+        if request.command == "insert":
+            prompt.parts[0]["metadata"] = {"insertPending": True}
+            # The direct message path persists now; the existing loop detects it
+            # at its next iteration. prompt_async would queue until turn end.
+            _schedule_background_coro(
+                send_session_message(sessionID, prompt, http_request),
+                session_id=sessionID, action="session.insert",
+            )
+            return {"status": "accepted", "sessionID": sessionID, "action": "insert"}
+        queued = await enqueue_prompt(sessionID, prompt, http_request)
+        try:
+            result = await run_prompt_queue_item_now(sessionID, queued["queueID"], http_request)
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail={
+                "message": "Task is queued; retry Run now on the existing queue item",
+                "queueID": queued["queueID"],
+            }) from exc
+        return {**result, "action": "steer"}
+
     lifecycle_generation = Session.lifecycle_generation(sessionID)
 
     session, _ = await _prepare_session_agent_before_bootstrap(

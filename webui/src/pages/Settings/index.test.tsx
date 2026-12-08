@@ -48,6 +48,11 @@ vi.mock('@/api/dataRetention', () => ({
   dataRetentionApi,
 }));
 
+// The sandbox switch asks the server about Docker; SandboxPreference.test.tsx covers it.
+vi.mock('./SandboxPreference', () => ({
+  default: () => <div data-testid="sandbox-preference">sandbox preference</div>,
+}));
+
 vi.mock('@/pages/Config', () => ({
   default: () => <div>account page</div>,
 }));
@@ -375,6 +380,19 @@ it('restarts polling when the admin refreshes after a timeout', async () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('offers the sandbox switch to administrators only', async () => {
+    const { unmount } = renderSettings('/settings/preferences');
+    expect(await screen.findByTestId('sandbox-preference')).toBeInTheDocument();
+    unmount();
+
+    useAuth.mockReturnValue({
+      user: { id: 'user-2', username: 'member', role: 'member', status: 'active', must_reset_password: false },
+    });
+    renderSettings('/settings/preferences');
+    expect(await screen.findByRole('switch', { name: 'toolFailureAutoDisable' })).toBeInTheDocument();
+    expect(screen.queryByTestId('sandbox-preference')).not.toBeInTheDocument();
   });
 
   it('hides the data retention policy from members', async () => {

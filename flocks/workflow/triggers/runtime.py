@@ -15,6 +15,7 @@ from flocks.hooks.execution import (
 )
 from flocks.hooks.pipeline import HookPipeline
 from flocks.utils.log import Log
+from flocks.workflow import kept_triggers
 from flocks.workflow.execution_store import (
     ExecutionStepRecorder,
     compact_outputs_for_storage,
@@ -22,7 +23,12 @@ from flocks.workflow.execution_store import (
     record_execution_result,
     resolve_execution_outcome,
 )
-from flocks.workflow.fs_store import overlay_managed_workflows, read_workflow_dir, workflow_scan_dirs
+from flocks.workflow.fs_store import (
+    overlay_managed_workflows,
+    read_workflow_dir,
+    read_workflow_from_fs,
+    workflow_scan_dirs,
+)
 from flocks.workflow._async_runtime import register_primary_loop
 from flocks.workflow.runner import run_workflow
 from flocks.workflow.store import WorkflowStore
@@ -82,6 +88,7 @@ class TriggerRuntime:
         # Of those, the consumers (syslog, kafka, schedule, custom_adapter)
         # that did not start on the current definition; only they are retried.
         self._managed_failed: Dict[str, set[str]] = {}
+        self._sync_locks: Dict[str, asyncio.Lock] = {}
 
     def _iter_workflows(self) -> List[Dict[str, Any]]:
         merged: Dict[str, Dict[str, Any]] = {}
@@ -120,6 +127,10 @@ class TriggerRuntime:
     def _trigger_signature(trigger: TriggerDefinition) -> str:
         payload = trigger.model_dump(mode="json", exclude_none=True)
         return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+    def sync_lock(self, workflow_id: str) -> asyncio.Lock:
+        """One sync of a workflow's legacy configs at a time: of a start, or of a save."""
+        return self._sync_locks.setdefault(workflow_id, asyncio.Lock())
 
     async def _sync_legacy_configs_from_workflow(
         self, workflow_id: str, workflow_json: Dict[str, Any]
@@ -264,9 +275,14 @@ class TriggerRuntime:
         from flocks.content.managed import ManagedContent
 
         ManagedContent.add_change_listener(self._on_managed_content_changed)
+        kept_triggers.adopt()
         for workflow in self._iter_workflows():
             try:
-                await self._sync_legacy_configs_from_workflow(workflow["id"], workflow.get("workflowJson") or {})
+                # As it is now: the server is up, and a page may have saved it while the ones before were synced.
+                async with self.sync_lock(workflow["id"]):
+                    current = read_workflow_from_fs(workflow["id"])
+                    if current is not None:
+                        await self._sync_legacy_configs_from_workflow(workflow["id"], current.get("workflowJson") or {})
             except Exception as exc:
                 log.warning("trigger.sync_legacy.failed", {"workflow_id": workflow.get("id"), "error": str(exc)})
 
@@ -285,6 +301,7 @@ class TriggerRuntime:
         from flocks.content.managed import ManagedContent
 
         ManagedContent.remove_change_listener(self._on_managed_content_changed)
+        kept_triggers.adopt()
         from flocks.ingest.syslog.manager import default_manager as syslog_manager
         from flocks.ingest.kafka.manager import default_manager as kafka_manager
         from flocks.workflow.poller_manager import default_manager as poller_manager
@@ -304,7 +321,8 @@ class TriggerRuntime:
         if workflow_json is None:
             workflow = next((item for item in self._iter_workflows() if item.get("id") == workflow_id), None)
             workflow_json = (workflow or {}).get("workflowJson") or {}
-        triggers = await self._sync_legacy_configs_from_workflow(workflow_id, workflow_json or {})
+        async with self.sync_lock(workflow_id):
+            triggers = await self._sync_legacy_configs_from_workflow(workflow_id, workflow_json or {})
 
         from flocks.ingest.syslog.manager import default_manager as syslog_manager
         from flocks.ingest.kafka.manager import default_manager as kafka_manager

@@ -795,11 +795,15 @@ class Session:
             return []
     
     @classmethod
-    async def list_all(cls) -> List[SessionInfo]:
+    async def list_all(cls, *, strict: bool = False) -> List[SessionInfo]:
         """
         List all sessions across all projects
         
         TypeScript compatible - doesn't require project_id
+
+        Args:
+            strict: Raise when the sessions cannot be read, instead of
+                answering with an empty list
         
         Returns:
             List of all sessions
@@ -822,6 +826,8 @@ class Session:
             cls._all_sessions_cache = cls._sort_sessions(sessions)
             return [s for s in cls._all_sessions_cache if cls._is_accessible_to_current_user(s)]
         except Exception as e:
+            if strict:
+                raise
             log.error("session.list_all.error", {"error": str(e)})
             return []
 
@@ -1259,6 +1265,7 @@ class Session:
                         f"message_parts:{session.id}:",
                         f"message_diff:{session.id}:",
                         f"system_prompts:{session.id}:",
+                        f"request_snapshot:{session.id}:",
                     )
                 ],
                 pre_transaction_hook=_recheck_delete_permission if actor is not None else None,
@@ -1764,6 +1771,10 @@ class Session:
         project_id: str,
         session_id: str,
         message_id: Optional[str] = None,
+        *,
+        inclusive: bool = False,
+        completed_only: bool = False,
+        independent: bool = False,
     ) -> SessionInfo:
         """
         Fork a session (create new session with copied messages)
@@ -1788,8 +1799,14 @@ class Session:
             messages = await Message.list(session_id, include_archived=True)
             messages_to_copy: List[MessageInfo] = []
             for msg in messages:
-                if message_id and msg.id >= message_id:
+                if message_id and (msg.id > message_id or (msg.id == message_id and not inclusive)):
                     break
+                if completed_only and msg.role == "assistant":
+                    if not msg.finish or msg.finish == "unknown":
+                        break
+                    parts = await Message.parts(msg.id, session_id)
+                    if any(p.type == "tool" and p.state.status in ("pending", "running") for p in parts):
+                        break
                 messages_to_copy.append(msg)
             id_map = {
                 msg.id: Identifier.ascending("message")
@@ -1816,19 +1833,27 @@ class Session:
                 if fork_move_metadata is not None
                 else None
             )
+            if independent:
+                metadata = {**(metadata or {}), "forkedFrom": {"sessionID": session_id, "messageID": message_id}}
             new_session = await cls.create(
                 project_id=project_id,
                 directory=original.directory,
-                parent_id=session_id,
+                parent_id=None if independent else session_id,
+                title=f"{original.title} · fork",
+                agent=original.agent, provider=original.provider, model=original.model,
+                model_pinned=original.model_pinned, model_auto=original.model_auto,
+                memory_enabled=original.memory_enabled, permission=original.permission,
                 **({"metadata": metadata} if metadata is not None else {}),
             )
 
+            from flocks.session import request_snapshots
+            from flocks.session.trajectory import withholds_requests
+
+            requests_to_copy: list[tuple[str, str, dict]] = []
             # Copy messages with all parts (include archived so fork preserves full history)
             for msg in messages_to_copy:
                 new_id = id_map[msg.id]
 
-                # Get text content for the initial message creation
-                content = await Message.get_text_content(msg)
                 parent_ref = None
                 if isinstance(msg, AssistantMessageInfo):
                     parent_ref = id_map.get(msg.parentID)
@@ -1837,21 +1862,35 @@ class Session:
                 await Message.create(
                     session_id=new_session.id,
                     role=MessageRole(msg.role),
-                    content=content,
+                    content="",
                     id=new_id,
                     parentID=parent_ref or "",
                 )
 
-                # Copy non-text parts (tool calls, files, patches, etc.)
+                # Keep completion, model and compaction metadata as well as content.
+                fields = msg.model_dump(exclude={"id", "sessionID", "parentID", "role"})
+                await Message.update(new_session.id, new_id, **fields)
+
+                # Preserve part order so final text stays after reasoning.
+                for placeholder in await Message.parts(new_id, new_session.id):
+                    await Message.remove_part(new_session.id, new_id, placeholder.id)
                 original_parts = await Message.parts(msg.id, session_id)
                 for part in original_parts:
-                    if part.type == "text":
-                        continue  # Already created by Message.create above
                     # Clone part with updated session/message IDs
                     part_data = part.model_dump()
                     part_data["id"] = Identifier.ascending("part")
                     part_data["sessionID"] = new_session.id
                     part_data["messageID"] = new_id
+                    if part.type == "step-start" and isinstance(part_data.get("requestInput"), dict):
+                        # The request itself is kept apart under the source's ids:
+                        # copied once every placeholder above is gone (removing
+                        # one drops the requests recorded since its message).
+                        # A side question's requests are not offered, nor is one
+                        # recorded inline before (its payload is in the part): neither is copied.
+                        if withholds_requests(original) or "payload" in part_data["requestInput"]:
+                            part_data["requestInput"] = None
+                        else:
+                            requests_to_copy.append((part.id, part_data["id"], part_data["requestInput"]))
                     if part.type == "file" and part_data.get("url"):
                         # The fork's own copy: trimming or deleting the
                         # original then takes nothing the fork still shows.
@@ -1860,6 +1899,8 @@ class Session:
                         part_data["url"] = await adopt_session_upload(new_session.id, part_data["url"])
                     cloned_part = Message.deserialize_part(part_data)
                     await Message.store_part(new_session.id, new_id, cloned_part)
+            for source_part, part_id, recorded in requests_to_copy:
+                await request_snapshots.copy(session_id, source_part, new_session.id, part_id, recorded)
 
             log.info("session.forked", {
                 "from": session_id,
