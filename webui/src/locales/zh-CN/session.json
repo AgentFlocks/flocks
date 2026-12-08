@@ -369,8 +369,6 @@
     "addMenu": {
       "title": "添加",
       "files": "文件和文件夹",
-      "selectFiles": "选择文件",
-      "selectFolder": "选择文件夹",
       "folder": "文件夹",
       "agent": "智能体",
       "workflows": "工作流",
