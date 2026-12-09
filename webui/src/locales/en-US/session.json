@@ -175,6 +175,9 @@
     "pinned": "Fixed",
     "pinnedTitle": "This model's extra_body fixes reasoning_effort at {{level}}, and every request sends that; it can't be chosen here.",
     "pinnedEmptyTitle": "This model's extra_body sets reasoning_effort to an empty value, and every request sends that; it can't be chosen here.",
+    "failed": "Couldn't load",
+    "failedTitle": "Couldn't load this model's reasoning levels, so messages use the model's setting. Click to try again.",
+    "failedSend": "Couldn't load this model's reasoning levels; this message uses the model's setting",
     "levels": {
       "minimal": "Minimal",
       "low": "Low",
