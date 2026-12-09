@@ -2,13 +2,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import type { i18n as I18n } from 'i18next';
 import { useTranslation } from 'react-i18next';
-import registry, { type ExtensionLoginMethod } from '@ext/registry';
+import registry, {
+  type ExtensionFormLoginMethod,
+  type ExtensionLoginMethod,
+  type ExtensionRedirectLoginMethod,
+} from '@ext/registry';
 import { useAuth } from '@/contexts/AuthContext';
 import type { LoginOptions } from '@/contexts/authState';
 import { requestConfirm } from '@/components/common/ConfirmDialog';
 import PasswordInput from '@/components/common/PasswordInput';
 import AuthLayout from '@/components/layout/AuthLayout';
 import { useProductName } from '@/contexts/ProductNameContext';
+import { safeReturnTo } from '@/utils/sessionUrl';
 
 // The local account's tab, kept apart from the extensions' ids (`ext:<id>`)
 // so no extension can stand in for it.
@@ -17,6 +22,45 @@ const LOCAL = 'local';
 export const PROBE_TIMEOUT_MS = 3000;
 
 const tabKey = (method: ExtensionLoginMethod) => `ext:${method.id}`;
+const isRedirect = (method: ExtensionLoginMethod): method is ExtensionRedirectLoginMethod => method.kind === 'redirect';
+const isForm = (method: ExtensionLoginMethod): method is ExtensionFormLoginMethod => method.kind !== 'redirect';
+
+/** The address parameters another site's sign-in comes back to the login page with. */
+const RETURN_PARAMS = ['login_method', 'login_error', 'login_pending', 'sessions_to_end'];
+
+/**
+ * How another site's sign-in ended, as the backend sent the browser back:
+ * refused (`error`, a code) or stopped at the account's session limit
+ * (`sessionsToEnd`); null when the page was not opened that way.
+ */
+interface RedirectReturn {
+  methodId: string;
+  error?: string;
+  sessionsToEnd?: number;
+}
+
+function readRedirectReturn(search: string): RedirectReturn | null {
+  const params = new URLSearchParams(search);
+  const methodId = params.get('login_method');
+  if (!methodId) return null;
+  if (params.get('login_pending') === 'session_limit') {
+    const count = Number(params.get('sessions_to_end'));
+    return { methodId, sessionsToEnd: Number.isInteger(count) && count > 1 ? count : 1 };
+  }
+  const error = params.get('login_error');
+  if (!error) return null;
+  // Only a plain code names a message: anything else gets the general one.
+  return { methodId, error: /^[a-z0-9_]{1,64}$/.test(error) ? error : '' };
+}
+
+/** What a refused sign-in says, or null when it says nothing usable. */
+function failureText(err: any): string | null {
+  const detail = err?.response?.data?.message ?? err?.response?.data?.detail;
+  return (typeof detail === 'string' && detail)
+    || (typeof detail?.message === 'string' && detail.message)
+    || (typeof err?.message === 'string' && err.message)
+    || null;
+}
 
 /**
  * How many of its oldest sessions the account would end, when a sign-in was
@@ -38,6 +82,10 @@ function registeredMethods(): ExtensionLoginMethod[] {
   for (const method of registry.loginMethods ?? []) {
     if (!method?.id || seen.has(method.id)) {
       console.warn('[login] login method ignored: missing or repeated id', method?.id);
+      continue;
+    }
+    if (isRedirect(method) ? typeof method.redirectUrl !== 'function' : typeof method.login !== 'function') {
+      console.warn('[login] login method ignored: no way to sign in', method.id);
       continue;
     }
     seen.add(method.id);
@@ -138,6 +186,8 @@ export default function LoginPage() {
   const { login, loginWith } = useAuth();
   const { productName } = useProductName();
   const { methods, settled, missed, checking, retry } = useAvailableMethods(candidates, i18n);
+  const forms = useMemo(() => methods.filter(isForm), [methods]);
+  const redirects = useMemo(() => methods.filter(isRedirect), [methods]);
   const [methodKey, setMethodKey] = useState(LOCAL);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -146,16 +196,21 @@ export default function LoginPage() {
   // Empty fields are answered under each field; the server only judges filled-in credentials.
   const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  // The other site's sign-in a button sent the browser to (its buttons wait meanwhile).
+  const [leaving, setLeaving] = useState<string | null>(null);
+  // How another site's sign-in ended, read once from the address it came back to.
+  const [returned, setReturned] = useState(() => readRedirectReturn(window.location.search));
 
-  const method = methods.find((item) => tabKey(item) === methodKey) ?? null;
-  const tabs = methods.length > 0 ? [LOCAL, ...methods.map(tabKey)] : [];
+  const method = forms.find((item) => tabKey(item) === methodKey) ?? null;
+  const tabs = forms.length > 0 ? [LOCAL, ...forms.map(tabKey)] : [];
   const label = (key: string, ns?: string) => t(key, { ns: ns ?? 'auth' });
+  const nameOf = (item: ExtensionRedirectLoginMethod) => label(item.nameKey ?? item.labelKey, item.ns);
 
   // A method found again by a retry keeps the one in use if it is still there
   // (not while a sign-in is under way: its answer belongs to the method it was sent with).
   useEffect(() => {
-    if (!submitting && methodKey !== LOCAL && !methods.some((item) => tabKey(item) === methodKey)) setMethodKey(LOCAL);
-  }, [methods, methodKey, submitting]);
+    if (!submitting && methodKey !== LOCAL && !forms.some((item) => tabKey(item) === methodKey)) setMethodKey(LOCAL);
+  }, [forms, methodKey, submitting]);
 
   // A late answer (a session limit asked about after the page went) does nothing,
   // and a question still open when the page goes is withdrawn.
@@ -169,9 +224,125 @@ export default function LoginPage() {
     };
   }, []);
 
+  // The address is cleaned at once: a reload neither says it again nor asks again.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (!RETURN_PARAMS.some((key) => params.has(key))) return;
+    for (const key of RETURN_PARAMS) params.delete(key);
+    const search = params.toString();
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`,
+    );
+  }, []);
+
+  // Back from the other site's page with this one kept as it was: its buttons work again.
+  useEffect(() => {
+    const onShow = (event: PageTransitionEvent) => {
+      if (event.persisted) setLeaving(null);
+    };
+    window.addEventListener('pageshow', onShow);
+    return () => window.removeEventListener('pageshow', onShow);
+  }, []);
+
+  const latest = useRef({ t, loginWith, redirects, candidates, nameOf });
+  latest.current = { t, loginWith, redirects, candidates, nameOf };
+
+  // Another site's sign-in came back refused, or at the account's session
+  // limit: said, or asked, once the methods are known. A question still open
+  // when the page goes is withdrawn (and asked again if the page comes back).
+  useEffect(() => {
+    if (!returned || !settled || ready === false) return undefined;
+    const { t: tr, loginWith: signInWith, redirects: offered, candidates: registered, nameOf: name } = latest.current;
+    if (!registered.some((item) => item.id === returned.methodId && isRedirect(item))) {
+      setReturned(null);
+      return undefined;
+    }
+    // Offered now: its own words (its namespace is loaded); else the general ones.
+    const found = offered.find((item) => item.id === returned.methodId) ?? null;
+    const refusal = (code: string) => {
+      if (!found) return tr('login.redirectFailedPlain');
+      const general = tr('login.redirectFailed', { method: name(found) });
+      if (!code || !found.errorKeyPrefix) return general;
+      return tr(`${found.errorKeyPrefix}${code}`, { ns: found.ns ?? 'auth', method: name(found), defaultValue: general });
+    };
+    if (returned.error !== undefined || !found?.resume) {
+      setError(refusal(returned.error ?? ''));
+      setReturned(null);
+      return undefined;
+    }
+    const resume = found.resume;
+    const controller = new AbortController();
+    let live = true;
+    setSubmitting(true);
+    void (async () => {
+      let sessionsToEnd = returned.sessionsToEnd ?? 1;
+      try {
+        for (;;) {
+          const replace = await requestConfirm({
+            title: tr('login.sessionLimitTitle'),
+            description: tr(sessionsToEnd > 1 ? 'login.sessionLimitRedirectMany' : 'login.sessionLimitRedirect', {
+              method: name(found),
+              count: sessionsToEnd,
+            }),
+            confirmText: tr(sessionsToEnd > 1 ? 'login.sessionLimitConfirmMany' : 'login.sessionLimitConfirm', { count: sessionsToEnd }),
+            cancelText: tr('login.sessionLimitCancel'),
+            variant: 'warning',
+          }, controller.signal);
+          if (!live) return;
+          if (!replace) {
+            setError(tr('login.sessionLimitCancelled'));
+            return;
+          }
+          try {
+            await signInWith(() => resume({ replaceOldestSession: true, sessionsToEnd }));
+            return;
+          } catch (err) {
+            if (!live) return;
+            // More would have to end now: asked again with that number.
+            const more = atSessionLimit(err);
+            if (!more) {
+              setError(failureText(err) || refusal(''));
+              return;
+            }
+            sessionsToEnd = more;
+          }
+        }
+      } finally {
+        if (live) {
+          setSubmitting(false);
+          setReturned(null);
+        }
+      }
+    })();
+    return () => {
+      live = false;
+      controller.abort();
+    };
+  }, [returned, settled, ready]);
+
+  const signInElsewhere = (item: ExtensionRedirectLoginMethod) => {
+    if (submitting || checking || leaving) return;
+    let address = '';
+    try {
+      address = item.redirectUrl(safeReturnTo(new URLSearchParams(window.location.search).get('returnTo')));
+    } catch (err) {
+      console.warn('[login] sign-in address not made', item.id, err);
+    }
+    if (!address) {
+      setError(t('login.redirectFailed', { method: nameOf(item) }));
+      return;
+    }
+    setError(null);
+    setLeaving(item.id);
+    window.location.assign(address);
+  };
+
   const selectMethod = (key: string) => {
-    // Not while a sign-in is under way: its answer belongs to the method it was sent with.
-    if (submitting || key === methodKey) return;
+    // Not while a sign-in is under way (here, or on the other site the page is
+    // leaving for): its answer belongs to the method it was sent with.
+    if (submitting || leaving !== null || key === methodKey) return;
     setMethodKey(key);
     setPassword('');
     setError(null);
@@ -181,7 +352,7 @@ export default function LoginPage() {
   const onTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault();
-    if (submitting) return;
+    if (submitting || leaving !== null) return;
     const index = tabs.indexOf(methodKey);
     const next = tabs[(index + (event.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
     selectMethod(next);
@@ -191,7 +362,7 @@ export default function LoginPage() {
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     // Not while the sign-in options are being checked again: the form could change under the request.
-    if (submitting || checking) return;
+    if (submitting || checking || leaving) return;
     const missing = {
       username: username.trim() ? undefined : t('login.usernameRequired'),
       password: password ? undefined : t('login.passwordRequired'),
@@ -244,13 +415,7 @@ export default function LoginPage() {
       }
     } catch (err: any) {
       if (!mounted.current) return;
-      const detail = err?.response?.data?.message ?? err?.response?.data?.detail;
-      setError(
-        (typeof detail === 'string' && detail)
-          || (typeof detail?.message === 'string' && detail.message)
-          || err?.message
-          || t('login.failed'),
-      );
+      setError(failureText(err) || t('login.failed'));
     } finally {
       if (mounted.current) setSubmitting(false);
     }
@@ -283,7 +448,9 @@ export default function LoginPage() {
         <div>
           <h1 className="text-xl font-semibold text-gray-900 dark:text-[#d7dee8]">{t('login.title', { productName })}</h1>
           <p className="text-sm text-gray-500 mt-1 dark:text-[#b8c2cc]">
-            {tabs.length > 0 ? t('login.descriptionMethods', { productName }) : t('login.description', { productName })}
+            {tabs.length > 0 || redirects.length > 0
+              ? t('login.descriptionMethods', { productName })
+              : t('login.description', { productName })}
           </p>
         </div>
         {tabs.length > 0 && (
@@ -302,7 +469,7 @@ export default function LoginPage() {
                   id={`login-tab-${key}`}
                   aria-selected={selected}
                   aria-controls="login-method-panel"
-                  aria-disabled={submitting && !selected ? true : undefined}
+                  aria-disabled={(submitting || leaving !== null) && !selected ? true : undefined}
                   tabIndex={selected ? 0 : -1}
                   onClick={() => selectMethod(key)}
                   onKeyDown={onTabKeyDown}
@@ -310,7 +477,7 @@ export default function LoginPage() {
                     selected
                       ? 'border-slate-900 text-gray-900 dark:border-[#d7dee8] dark:text-[#d7dee8]'
                       : 'border-transparent text-gray-500 hover:text-gray-700 dark:text-[#9aa7b4] dark:hover:text-[#d7dee8]'
-                  } ${submitting && !selected ? 'cursor-not-allowed opacity-60' : ''}`}
+                  } ${(submitting || leaving !== null) && !selected ? 'cursor-not-allowed opacity-60' : ''}`}
                 >
                   {item ? label(item.labelKey, item.ns) : t('login.methodLocal')}
                 </button>
@@ -368,12 +535,44 @@ export default function LoginPage() {
           {/* Not while the sign-in options are being checked again: the form could change under the request. */}
           <button
             type="submit"
-            disabled={submitting || checking}
+            disabled={submitting || checking || leaving !== null}
             className="w-full bg-slate-900 text-white rounded-lg py-2.5 font-medium hover:bg-slate-800 disabled:opacity-60 dark:bg-[#46515e] dark:hover:bg-[#5a6573]"
           >
             {submitting ? t('actions.loggingIn') : t('actions.login')}
           </button>
         </div>
+        {redirects.length > 0 && (
+          <div className="space-y-3">
+            <div className="flex items-center gap-3 text-xs text-gray-400 dark:text-[#9aa7b4]" aria-hidden="true">
+              <span className="h-px flex-1 bg-gray-200 dark:bg-[#4a5563]" />
+              {t('login.or')}
+              <span className="h-px flex-1 bg-gray-200 dark:bg-[#4a5563]" />
+            </div>
+            <div className="space-y-2">
+              {redirects.map((item) => {
+                const Icon = item.icon;
+                const going = leaving === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => signInElsewhere(item)}
+                    disabled={submitting || checking || leaving !== null}
+                    aria-busy={going ? true : undefined}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-[#4a5563] dark:bg-[#252c35] dark:text-[#d7dee8] dark:hover:bg-[#3a4450]"
+                  >
+                    {going ? (
+                      <Loader2 aria-hidden="true" className="h-4 w-4 shrink-0 animate-spin" />
+                    ) : (
+                      Icon && <Icon aria-hidden="true" className="h-4 w-4 shrink-0" />
+                    )}
+                    <span className="truncate">{going ? t('login.redirecting') : label(item.labelKey, item.ns)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         {method ? (
           method.hintKey && (
             <div className="text-xs text-center text-gray-500 border-t border-gray-100 pt-3 dark:border-[#4a5563] dark:text-[#b8c2cc]">
@@ -401,7 +600,7 @@ export default function LoginPage() {
             <button
               type="button"
               onClick={retry}
-              disabled={checking || submitting}
+              disabled={checking || submitting || leaving !== null}
               className="text-blue-600 hover:underline disabled:opacity-60 dark:text-[#539bf5]"
             >
               {checking ? t('login.methodsChecking') : t('login.methodsRetry')}
