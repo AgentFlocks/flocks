@@ -19,6 +19,7 @@ import EntitySheet from '@/components/common/EntitySheet';
 import { useAuth } from '@/contexts/AuthContext';
 import { useProviders, type EnrichedProvider } from '@/hooks/useProviders';
 import { useSSE } from '@/hooks/useSSE';
+import { useVisibleInterval } from '@/hooks/usePageVisible';
 import { MODEL_CHANGED_EVENT } from '@/hooks/useDefaultModelVision';
 import {
   providerAPI, modelV2API, usageAPI,
@@ -51,6 +52,9 @@ import type {
 } from '@/types';
 
 // ==================== Provider Auth Helpers ====================
+
+/** How often the token usage is read again while older history is still counted. */
+const USAGE_BACKFILL_POLL_MS = 5000;
 
 /**
  * Providers whose API Key field can be left empty.
@@ -167,6 +171,8 @@ export default function ModelPage() {
 
   // Model enabled/disabled states (maps "provider/model" -> enabled)
   const [modelEnabledMap, setModelEnabledMap] = useState<Record<string, boolean>>({});
+  /** Providers whose model settings could not be read the last time. */
+  const [settingsUnavailable, setSettingsUnavailable] = useState<Record<string, boolean>>({});
   // Pending provider to auto-select after providers list refreshes (e.g. after adding a new provider)
   const [pendingSelectId, setPendingSelectId] = useState<string | null>(null);
 
@@ -245,6 +251,10 @@ export default function ModelPage() {
     void loadUsage();
     return () => { usageLoadSeqRef.current += 1; };
   }, [loadUsage]);
+
+  // Right after an upgrade the totals come back while older history is still
+  // being counted: read them again until that is done.
+  useVisibleInterval(() => void loadUsage(), usageStats?.backfill_running ? USAGE_BACKFILL_POLL_MS : null);
 
   // Fetch dashboard data on mount and validate default model
   useEffect(() => {
@@ -348,28 +358,32 @@ export default function ModelPage() {
       const models = modelsRes.data.models || [];
       setProviderModels(models);
 
-      const enabledMap: Record<string, boolean> = {};
-      const [credentialsResult] = await Promise.allSettled([
+      const [credentialsResult, settingsResult] = await Promise.allSettled([
         // Credentials are only used by the admin configure dialog; members would just get a 403.
         isAdminRef.current
           ? providerAPI.getCredentials(provider.id).then(res => res.data)
           : Promise.resolve(null),
-        Promise.allSettled(
-          models.map(async (m) => {
-            try {
-              const res = await modelSettingsAPI.get(provider.id, m.id);
-              enabledMap[`${provider.id}/${m.id}`] = res.data.enabled !== false;
-            } catch {
-              enabledMap[`${provider.id}/${m.id}`] = true;
-            }
-          })
-        ),
+        // One request for the whole provider: asking per model sent hundreds for big providers.
+        modelSettingsAPI.list(provider.id).then(res => res.data.settings ?? []),
       ]);
 
       if (providerLoadSeqRef.current !== requestSeq) return;
 
       setCredentials(credentialsResult.status === 'fulfilled' ? credentialsResult.value : null);
-      setModelEnabledMap(prev => ({ ...prev, ...enabledMap }));
+      // Settings that cannot be read say nothing about the switches: the ones
+      // already read stay, and the rest are not taken to be on.
+      setSettingsUnavailable(prev => ({ ...prev, [provider.id]: settingsResult.status === 'rejected' }));
+      if (settingsResult.status === 'fulfilled') {
+        // Models without saved settings stay enabled.
+        const disabledIds = new Set(
+          settingsResult.value.filter(setting => setting.enabled === false).map(setting => setting.model_id),
+        );
+        const enabledMap: Record<string, boolean> = {};
+        models.forEach((m) => {
+          enabledMap[`${provider.id}/${m.id}`] = !disabledIds.has(m.id);
+        });
+        setModelEnabledMap(prev => ({ ...prev, ...enabledMap }));
+      }
     } catch {
       if (providerLoadSeqRef.current !== requestSeq) return;
       setProviderModels([]);
@@ -668,6 +682,7 @@ export default function ModelPage() {
               models={providerModels}
               loadingModels={loadingModels}
               modelEnabledMap={modelEnabledMap}
+              settingsUnavailable={!!settingsUnavailable[selectedProvider.id]}
               connStatus={connectionStatus[selectedProvider.id] || 'unknown'}
               canEdit={isAdmin}
               onToggleModel={isAdmin ? handleToggleModel : undefined}
@@ -1000,13 +1015,15 @@ type ModelTestStatus = {
 
 function ProviderDetail({
   provider, models, loadingModels,
-  modelEnabledMap, connStatus, canEdit, onToggleModel, onDeleteModel,
+  modelEnabledMap, settingsUnavailable = false, connStatus, canEdit, onToggleModel, onDeleteModel,
   onOpenModelDetail, onConnectionStatusChange,
 }: {
   provider: EnrichedProvider;
   models: ModelDefinitionV2[];
   loadingModels: boolean;
   modelEnabledMap: Record<string, boolean>;
+  /** The model settings could not be read: a switch not read before is unknown. */
+  settingsUnavailable?: boolean;
   connStatus: 'unknown' | 'connected' | 'failed';
   /** Members test models but change nothing; the page says so. */
   canEdit: boolean;
@@ -1022,8 +1039,12 @@ function ProviderDetail({
 
   const batchResultsRef = useRef<Record<string, ModelTestStatus>>({});
   const enabledModels = useMemo(
-    () => models.filter(model => modelEnabledMap[`${provider.id}/${model.id}`] !== false),
-    [models, modelEnabledMap, provider.id],
+    () => models.filter((model) => {
+      const enabled = modelEnabledMap[`${provider.id}/${model.id}`];
+      // An unknown switch is not taken to be on.
+      return enabled === undefined ? !settingsUnavailable : enabled;
+    }),
+    [models, modelEnabledMap, provider.id, settingsUnavailable],
   );
 
   const handleTestSingleModel = async (modelId: string): Promise<ModelTestStatus> => {
@@ -1120,11 +1141,15 @@ function ProviderDetail({
           </div>
         </div>
 
+        {!loadingModels && settingsUnavailable && (
+          <p role="alert" className="mb-2 text-xs text-amber-700">{t('detail.settingsUnavailable')}</p>
+        )}
+
         {loadingModels ? (
           <div className="flex items-center justify-center py-8">
             <LoadingSpinner />
           </div>
-        ) : enabledModels.length === 0 ? (
+        ) : enabledModels.length === 0 && settingsUnavailable ? null : enabledModels.length === 0 ? (
           <EmptyState
             icon={<Brain className="w-10 h-10" />}
             title={t('detail.noModels')}

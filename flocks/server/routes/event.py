@@ -14,7 +14,7 @@ Flocks expects GlobalEvent format:
 import asyncio
 import json
 import os
-from collections import deque
+from collections import OrderedDict, deque
 from typing import AsyncGenerator, Optional, TYPE_CHECKING, cast
 from datetime import datetime
 
@@ -53,6 +53,10 @@ EVENT_QUEUE_COALESCE_AT = max(1, min(
     EVENT_QUEUE_MAXSIZE,
     int(os.getenv("FLOCKS_EVENT_QUEUE_COALESCE_AT", str(min(EVENT_QUEUE_MAXSIZE, 64)))),
 ))
+# ``/api/event?text_delta=1``: streamed text goes out as appends (TextDeltaEncoder).
+TEXT_DELTA_QUERY_PARAM = "text_delta"
+# Streaming parts one connection tracks; the client must track at least as many.
+TEXT_DELTA_MAX_PARTS = 256
 
 
 # Current directory context for SSE events
@@ -237,6 +241,71 @@ class EventQueue(asyncio.Queue[dict]):
         # without sacrificing those control events.
         self._flush_drop_marker()
         return event
+
+
+def _utf16_length(text: str) -> int:
+    """Length as a browser counts it (``String.length``)."""
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+class TextDeltaEncoder:
+    """Send streamed text as appends to what this connection already received.
+
+    A streaming text/reasoning ``message.part.updated`` carries the whole text
+    so far, every 50 ms: a 30,000-character reply cost each subscriber about
+    31 MB.  When the new text extends the one last sent for that part, the
+    event goes out without ``part.text`` and without the producer's ``delta``,
+    with ``textAppend`` (the new characters) and ``textBase`` (the length, in
+    UTF-16 units, of the text the client must hold).  The first event of a
+    part, text that is not a plain extension and the final event (``time.end``)
+    go out whole.
+
+    The queue keeps full snapshots, so coalescing and dropping work as before;
+    the append is taken against what this connection actually sent.  One
+    encoder per connection: a reconnect starts again from whole texts.  The
+    client tracks the same parts, touched and removed by the same events, and
+    keeps at least ``max_parts`` of them; this side forgetting a part only
+    means its next event is sent whole.
+    """
+
+    def __init__(self, max_parts: int = TEXT_DELTA_MAX_PARTS) -> None:
+        self._sent: OrderedDict[tuple[str, str, str], tuple[str, int]] = OrderedDict()
+        self._max_parts = max(1, max_parts)
+
+    def encode(self, event: dict) -> dict:
+        key = _snapshot_key(event)
+        if key is None:
+            return event
+        properties = event["properties"]
+        part = properties["part"]
+        text = part.get("text")
+        if not isinstance(text, str):
+            return event
+
+        previous = self._sent.pop(key, None)
+        time_info = part.get("time")
+        if isinstance(time_info, dict) and time_info.get("end"):
+            return event
+
+        if previous is None or not text.startswith(previous[0]):
+            self._remember(key, text, _utf16_length(text))
+            return event
+
+        previous_text, previous_length = previous
+        appended = text[len(previous_text):]
+        self._remember(key, text, previous_length + _utf16_length(appended))
+        slim_properties = {
+            name: value for name, value in properties.items() if name != "delta"
+        }
+        slim_properties["part"] = {name: value for name, value in part.items() if name != "text"}
+        slim_properties["textAppend"] = appended
+        slim_properties["textBase"] = previous_length
+        return {**event, "properties": slim_properties}
+
+    def _remember(self, key: tuple[str, str, str], text: str, length: int) -> None:
+        self._sent[key] = (text, length)
+        while len(self._sent) > self._max_parts:
+            self._sent.popitem(last=False)
 
 
 def set_event_directory(directory: str):
@@ -608,6 +677,8 @@ async def sse_generator(
     queue: EventQueue,
     request: Request,
     directory: str = None,
+    *,
+    text_delta: bool = False,
 ) -> AsyncGenerator[str, None]:
     """
     Generate SSE events in direct Event format.
@@ -617,7 +688,11 @@ async def sse_generator(
         "type": string,
         "properties": object
     }
+
+    ``text_delta`` sends streamed text as appends (see ``TextDeltaEncoder``);
+    only clients that ask for it get that shape.
     """
+    encoder = TextDeltaEncoder() if text_delta else None
     try:
         # Send initial connection event in direct Event format
         init_event = create_event("server.connected", {})
@@ -632,7 +707,8 @@ async def sse_generator(
                 # Wait for event with timeout
                 # Events from publish_event are already in direct Event format
                 event = await asyncio.wait_for(queue.get(), timeout=30.0)
-                yield f"data: {json.dumps(event)}\n\n"
+                payload = encoder.encode(event) if encoder is not None else event
+                yield f"data: {json.dumps(payload)}\n\n"
                 if event.get("type") == "server.shutting_down":
                     break
             except asyncio.TimeoutError:
@@ -658,14 +734,16 @@ async def subscribe_events(request: Request):
         StreamingResponse with SSE events
     """
     user = require_user(request)
+    text_delta = request.query_params.get(TEXT_DELTA_QUERY_PARAM) in {"1", "true"}
     queue = await EventBroadcaster.get().subscribe(user)
     
     log.info("event.subscribe", {
         "clients": EventBroadcaster.get().client_count,
+        "text_delta": text_delta,
     })
     
     return StreamingResponse(
-        sse_generator(queue, request),
+        sse_generator(queue, request, text_delta=text_delta),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -681,6 +759,7 @@ __all__ = [
     "publish_event", 
     "publish_runtime_event",
     "EventBroadcaster",
+    "TextDeltaEncoder",
     "create_event",
     "create_runtime_event",
     "wrap_global_event",

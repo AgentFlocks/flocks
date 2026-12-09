@@ -7,6 +7,7 @@ import EmptyState from '@/components/common/EmptyState';
 import CopyButton from '@/components/common/CopyButton';
 import WorkflowStatusBadge from '@/components/common/WorkflowStatusBadge';
 import i18n from '@/i18n';
+import { useVisibleInterval } from '@/hooks/usePageVisible';
 
 function ServiceCard({
   service,
@@ -156,9 +157,8 @@ export default function ServicesSection() {
 
   useEffect(() => {
     fetchServices();
-    const timer = setInterval(fetchServices, 10000);
-    return () => clearInterval(timer);
   }, [fetchServices]);
+  useVisibleInterval(fetchServices, 10000);
 
   const handleRestart = async (service: WorkflowService) => {
     setRestartingIds(prev => new Set(prev).add(service.workflowId));

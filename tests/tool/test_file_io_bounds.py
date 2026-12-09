@@ -92,7 +92,7 @@ async def test_search_prunes_ignored_directories_and_stops_at_limit(tmp_path, mo
 @pytest.mark.asyncio
 async def test_image_attachment_size_limit(tmp_path, monkeypatch):
     path = tmp_path / "oversized.png"
-    path.write_bytes(b"x" * 1001)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 993)
     monkeypatch.setattr(read, "MAX_ATTACHMENT_BYTES", 1000)
     ctx = ToolContext(session_id="attachment", message_id="attachment", agent="test")
     result = await read.read_tool(ctx, str(path))

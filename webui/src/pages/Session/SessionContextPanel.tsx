@@ -65,6 +65,8 @@ function toWorkspaceNode(file: SessionContextFile): WorkspaceNode {
     size: file.size ?? undefined,
     modified_at: file.modifiedAt ? file.modifiedAt / 1000 : undefined,
     is_text_file: file.isTextFile,
+    // Uploads are typed by their content; agent outputs by their names, as before.
+    mime_type: file.origin === 'user_upload' ? file.mimeType : undefined,
   };
 }
 

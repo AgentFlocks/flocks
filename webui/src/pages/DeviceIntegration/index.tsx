@@ -2076,9 +2076,11 @@ export default function DeviceIntegrationPage() {
     const inventory = await loadBusinessItems();
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveBusinessGroup, reloadBusinessDevices, t, false, 'device');
   };
-  const createBusinessGroup = async (key: string, group: string) => {
+  const createBusinessGroup = async (key: string | null, group: string) => {
     const inventory = await loadBusinessItems();
     if (inventory.some((item) => matchesGroup(item.group, group))) throw new Error(t('pluginGroups:validation.duplicate'));
+    // Without a first item only the name is checked: the group starts empty.
+    if (key === null) return;
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveBusinessGroup, reloadBusinessDevices, t, false, 'device');
   };
   const changeBusinessGroup = async (from: string, to: string | null) => {
@@ -2087,7 +2089,7 @@ export default function DeviceIntegrationPage() {
     await saveGroupItems(inventory.filter((item) => matchesGroup(item.group, from)), to, saveBusinessGroup, reloadBusinessDevices, t, true, 'device');
   };
   const businessNav: GroupNavProps = {
-    preferenceKey: 'device', itemKind: 'device', inventoryComplete: !loading && !refreshing, ...deriveGroupNav(businessItems), items: businessItems,
+    preferenceKey: 'device', itemKind: 'device', scope: 'device', inventoryComplete: !loading && !refreshing, ...deriveGroupNav(businessItems), items: businessItems,
     selection: businessGroup, onSelect: setBusinessGroup, onMove: moveBusinessGroup, onCreate: createBusinessGroup,
     onRename: changeBusinessGroup, onDelete: (name) => changeBusinessGroup(name, null), ...businessDrag,
   };

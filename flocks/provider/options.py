@@ -13,6 +13,7 @@ import json
 from contextvars import ContextVar
 from typing import Any, Dict, Mapping, Optional, Tuple
 
+from flocks.provider.claude_models import is_claude_4_7_or_later
 from flocks.provider.interleaved import (
     REASONING_TRANSPORT_ANTHROPIC_MESSAGES,
     REASONING_TRANSPORT_GENERIC_CHAT,
@@ -276,6 +277,17 @@ def _normalized_effort(value: Any) -> Optional[str]:
     return value.strip().lower() or None if isinstance(value, str) else None
 
 
+def normalize_reasoning_effort(value: Any) -> Optional[str]:
+    """The reasoning-effort level ``value`` names, or None when it names none.
+
+    Only the semantic levels count (case and surrounding spaces ignored): a
+    chat turn's choice (the message's ``variant``) either is one of them or
+    leaves the model's configured level in force.
+    """
+    level = _normalized_effort(value)
+    return level if level in _REASONING_EFFORT_LEVELS else None
+
+
 def _global_reasoning_effort() -> Optional[str]:
     """The reasoning effort every model inherits (default_models.default_parameters)."""
     try:
@@ -287,6 +299,19 @@ def _global_reasoning_effort() -> Optional[str]:
     except Exception as exc:
         log.debug("options.reasoning_effort.global_lookup_failed", {"error": str(exc)})
         return None
+
+
+def _reasoning_switched_off(provider_id: str, model_id: str) -> bool:
+    """Whether requests run with reasoning off, read as build_provider_options reads it.
+
+    The model's own enable_thinking decides; without one, an inherited false
+    (default_models.default_parameters) does.
+    """
+    own = _resolve_reasoning_enabled(provider_id, model_id)
+    if own is not None:
+        return own is False
+    inherited = _effective_default_parameters(provider_id, model_id).get("enable_thinking")
+    return _coerce_optional_bool(inherited) is False
 
 
 def _model_reasoning_parameters(provider_id: str, model_id: str) -> Dict[str, Any]:
@@ -355,7 +380,9 @@ def describe_reasoning_effort(provider_id: str, model_id: str) -> Optional[Dict[
     ``applies_when_off``: whether the level still changes requests with the
     reasoning switch off; ``pinned_by_extra_body`` / ``extra_body_effort``:
     the model's own extra_body sets a reasoning_effort that every request
-    sends whatever is chosen, and that value as sent.
+    sends whatever is chosen, and that value as sent; ``reasoning_off``: the
+    model's reasoning switch is off (its own enable_thinking or the inherited
+    one), so a level changes requests only where ``applies_when_off`` says so.
     None when there is nothing to show: no levels, a single one, levels that
     all build the same request on this connection with no extra_body effort
     behind it, or a configuration requests cannot be built from.
@@ -411,6 +438,7 @@ def _describe_reasoning_effort(provider_id: str, model_id: str) -> Optional[Dict
         "applies_when_off": built_off is not None and _levels_differ(built_off),
         "pinned_by_extra_body": pinned,
         "extra_body_effort": extra_body_effort,
+        "reasoning_off": _reasoning_switched_off(provider_id, model_id),
     }
 
 
@@ -642,6 +670,7 @@ def build_provider_options(
     *,
     reasoning_enabled: Optional[bool] = None,
     reasoning_effort: Optional[str] = None,
+    turn_reasoning_effort: Optional[str] = None,
     thinking_budget: int = DEFAULT_THINKING_BUDGET,
     resolve_max_tokens: bool = True,
 ) -> Dict[str, Any]:
@@ -658,6 +687,12 @@ def build_provider_options(
     reasoning_effort:
         Provider-agnostic reasoning effort. Unsupported levels are clamped to
         the nearest model-supported level, preferring higher levels.
+    turn_reasoning_effort:
+        The level the user chose for this chat turn (the user message's
+        ``variant``). It stands in for the model's configured level and takes
+        the same path, so what the settings page describes holds for it too
+        (a model whose extra_body pins the level keeps sending that). None, or
+        a name that is no level, leaves the configured level in force.
     resolve_max_tokens:
         If *True*, fall back to the model's configured ``max_tokens`` when
         no provider-specific logic has already set it.
@@ -686,7 +721,8 @@ def build_provider_options(
     reasoning_effort = (
         reasoning_effort.strip().lower()
         if isinstance(reasoning_effort, str)
-        else _resolve_reasoning_effort(provider_id, model_id, default_parameters)
+        else normalize_reasoning_effort(turn_reasoning_effort)
+        or _resolve_reasoning_effort(provider_id, model_id, default_parameters)
     )
     configured_extra_body = _resolve_default_extra_body(provider_id, model_id)
     interleaved_enabled = interleaved_capability is not None
@@ -705,11 +741,18 @@ def build_provider_options(
         # real Anthropic limit (e.g. 64 000 for claude-sonnet-4-20250514).
         if reasoning_enabled is not False:
             api_limit = _get_catalog_model_max_tokens(model_id)
-            effective_budget = min(thinking_budget, api_limit // 2) if api_limit else thinking_budget
-            options["thinking"] = {
-                "type": "enabled",
-                "budget_tokens": effective_budget,
-            }
+            if is_claude_4_7_or_later(model_id):
+                # Claude Opus 4.7 and later refuse a thinking budget with a
+                # 400; adaptive thinking is the only way to turn it on.  Their
+                # default display is "omitted" (empty thinking text), so ask
+                # for the summary that the 4.6 models return by default.
+                options["thinking"] = {"type": "adaptive", "display": "summarized"}
+            else:
+                effective_budget = min(thinking_budget, api_limit // 2) if api_limit else thinking_budget
+                options["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": effective_budget,
+                }
             options["max_tokens"] = api_limit if api_limit else (thinking_budget + DEFAULT_OUTPUT_BUFFER)
             effort = _map_reasoning_effort(
                 provider_id,

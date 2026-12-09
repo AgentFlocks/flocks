@@ -412,7 +412,18 @@ async def _import_session(
         from flocks.session.message import Message
 
         Message.invalidate_cache(session_id)
-        
+
+        # Usage is recorded as replies finish, and the one-time backfill of
+        # older history does not run again once done: count this history now.
+        try:
+            from flocks.provider.usage_service import backfill_usage_records
+            from flocks.session.session import Session
+
+            Session.invalidate_cache()  # a list read earlier would not have it
+            await backfill_usage_records(session_ids=[session_id])
+        except Exception as e:
+            console.print(f"[yellow]Imported, but its token usage was not counted: {e}[/yellow]")
+
         console.print(f"[green]Imported session: {session_info['id']}[/green]")
         if new_id and session_info["id"] != original_id:
             console.print(f"  Original ID: {original_id}")

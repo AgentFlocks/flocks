@@ -162,6 +162,40 @@
     "contextUnknown": "上下文窗口：未知",
     "addModel": "添加模型"
   },
+  "reasoningPicker": {
+    "title": "思考强度",
+    "hint": "只对当前会话生效",
+    "offStillApplies": "推理已关闭，但该模型仍会按这里的档位请求",
+    "chip": "思考：{{level}}",
+    "chipTitle": "思考强度：{{level}}（当前会话的选择）",
+    "chipTitleFollow": "思考强度：{{level}}（跟随模型设置）",
+    "follow": "跟随模型设置",
+    "followDescription": "现为{{level}}，在模型清单里改",
+    "off": "关",
+    "offTitle": "该模型的推理已关闭，思考强度不生效。在模型清单里打开推理后可以选择。",
+    "pinned": "固定",
+    "pinnedTitle": "该模型的 extra_body 把 reasoning_effort 固定为{{level}}，请求都按它发，这里选不了。",
+    "pinnedEmptyTitle": "该模型的 extra_body 把 reasoning_effort 设成了空值，请求都按空值发，这里选不了。",
+    "failed": "读取失败",
+    "failedTitle": "没读到当前模型的思考强度档位，消息按模型设置发送。点击重新读取。",
+    "failedSend": "没读到当前模型的思考强度档位，这条消息按模型设置发送",
+    "levels": {
+      "minimal": "极低",
+      "low": "低",
+      "medium": "中",
+      "high": "高",
+      "xhigh": "超高",
+      "max": "最高"
+    },
+    "descriptions": {
+      "minimal": "几乎不思考，回复最快",
+      "low": "思考较少，回复更快",
+      "medium": "速度和效果兼顾",
+      "high": "思考充分，适合复杂任务",
+      "xhigh": "思考更久，更耗 Token",
+      "max": "思考最久，最耗 Token"
+    }
+  },
   "welcome": {
     "title": "开始新的对话",
     "description": "AI 原生的安全运营助手，帮您进行威胁分析、应急响应、安全编排等任务",
@@ -356,7 +390,6 @@
       "retry": "重试上传",
       "dropHint": "松开以上传文件、图片或文件夹",
       "waiting": "文件上传中，请等待完成后发送",
-      "invalidType": "仅支持 txt、md、json、yaml、yml、xml、csv、pdf、doc、docx、html、htm、ppt、pptx、xls、xlsx、zip",
       "errorGeneric": "上传失败，请重试",
       "imageNotSupported": "当前模型不支持图片分析，请在模型配置中选择支持视觉的模型",
       "folderLimit": "每次最多上传 {{count}} 个文件，请选择更小的文件夹",
@@ -368,7 +401,7 @@
     },
     "addMenu": {
       "title": "添加",
-      "files": "文件和图片",
+      "files": "文件和文件夹",
       "folder": "文件夹",
       "agent": "智能体",
       "workflows": "工作流",

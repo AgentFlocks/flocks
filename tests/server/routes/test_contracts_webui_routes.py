@@ -118,12 +118,12 @@ async def test_list_webui_workspaces_returns_grouped_pages(client: AsyncClient, 
 
     from flocks.hub.scenes import service as scene_service
 
-    async def installed_suites():
+    async def installed_suite(suite_id):
         # The suite is installed in full: the scene manager opens its workspace.
-        return [SimpleNamespace(id="scene-suite", installed=True, state="installed", workspaceId=None)]
+        return SimpleNamespace(installed=True, state="installed", workspaceId=None) if suite_id == "scene-suite" else None
 
     with patch.object(webui_routes, "scene_suite_workspace_owners", return_value={"scene_workspace": "scene-suite"}), \
-            patch.object(scene_service, "_all_suites", installed_suites):
+            patch.object(scene_service, "_gate_entry", installed_suite):
         resp = await client.get("/api/contracts/webui/workspaces", params={"enabledOnly": True})
 
     assert resp.status_code == 200

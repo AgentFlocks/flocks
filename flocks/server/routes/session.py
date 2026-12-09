@@ -127,6 +127,25 @@ def _materialize_data_url_part(
         return data_url
 
 
+async def _stored_attachment_mime(session_id: str, url: str, filename: Optional[str], fallback: str) -> str:
+    """The type of an attachment stored in this Session's uploads, found in its bytes.
+
+    A client's MIME type comes from the file name; it is kept only for parts
+    that are not stored here (or cannot be read).
+    """
+    from flocks.session.files import session_upload_part_path
+    from flocks.utils.content_type import detect_path
+
+    path = session_upload_part_path(session_id, SimpleNamespace(url=url))
+    if path is None:
+        return fallback
+    try:
+        found = await asyncio.to_thread(detect_path, path, filename=filename or None)
+    except OSError:
+        return fallback
+    return found.mime
+
+
 def _context_usage_cache_key(session_id: str, session: SessionModel) -> Tuple[str, int]:
     return session_id, int(getattr(session.time, "updated", 0) or 0)
 
@@ -1957,23 +1976,31 @@ async def get_session_context_file(sessionID: str, resourceID: str, request: Req
     from flocks.session.files import session_resource_metadata
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
-    return session_resource_metadata(resource)
+    return await asyncio.to_thread(session_resource_metadata, resource)
 
 
 @router.get("/{sessionID}/context/files/{resourceID}/content", summary="Read Session Context text file")
 async def read_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _max_read_bytes, _read_text_preview_sync
+    from flocks.session.files import read_upload_text_preview
     from flocks.workspace.manager import WorkspaceManager
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
-    if not WorkspaceManager.is_text_file(resource.path):
-        raise HTTPException(status_code=415, detail="File type is not supported for text preview")
     max_bytes = _max_read_bytes()
-    content, truncated = await asyncio.to_thread(
-        _read_text_preview_sync,
-        resource.path,
-        max_bytes,
-    )
+    if resource.origin == "user_upload":
+        # Uploads are text when their bytes are, in whatever encoding.
+        try:
+            content, truncated = await asyncio.to_thread(read_upload_text_preview, resource, max_bytes)
+        except ValueError as exc:
+            raise HTTPException(status_code=415, detail=str(exc)) from exc
+    else:
+        if not WorkspaceManager.is_text_file(resource.path):
+            raise HTTPException(status_code=415, detail="File type is not supported for text preview")
+        content, truncated = await asyncio.to_thread(
+            _read_text_preview_sync,
+            resource.path,
+            max_bytes,
+        )
     return {
         "resourceID": resource.resource_id,
         "content": content,
@@ -1986,8 +2013,13 @@ async def read_session_context_file(sessionID: str, resourceID: str, request: Re
 @router.get("/{sessionID}/context/files/{resourceID}/preview", summary="Preview Session Context file")
 async def preview_session_context_file(sessionID: str, resourceID: str, request: Request):
     from flocks.server.routes.workspace import _inline_preview_response
+    from flocks.session.files import upload_content_type
 
     resource = await _resolve_context_file(sessionID, resourceID, request)
+    if resource.origin == "user_upload":
+        # Served as what the bytes are: a renamed page is never sent as an image.
+        found = await asyncio.to_thread(upload_content_type, resource)
+        return _inline_preview_response(resource.path, media_type=found.mime if found else "application/octet-stream")
     return _inline_preview_response(resource.path)
 
 
@@ -3161,7 +3193,13 @@ class PromptRequest(BaseModel):
     mockReply: Optional[str] = Field(None, description="Inject a mock assistant message after noReply user message")
     tools: Optional[Dict[str, bool]] = Field(None, description="Tool settings (deprecated)")
     system: Optional[str] = Field(None, description="System prompt override")
-    variant: Optional[str] = Field(None, description="Model variant")
+    variant: Optional[str] = Field(
+        None,
+        description=(
+            "Reasoning effort for this turn (minimal, low, medium, high, xhigh, max); "
+            "any other value keeps the model's configured level"
+        ),
+    )
     execution_mode: SessionExecutionMode = Field(
         SessionExecutionMode.BUILD,
         alias="executionMode",
@@ -3996,6 +4034,46 @@ async def _undo_goal_rewind(session_id: str, rewind: _GoalRewind) -> None:
         await GoalManager.save(session_id, rewind.previous)
 
 
+async def _todos_at_replay_point(session_id: str, message_id: str) -> Optional[List[Any]]:
+    """The todo list as it stood at ``message_id``, or None to leave it alone.
+
+    The todo list is kept beside the messages, so a replay that drops the
+    replies after ``message_id`` would leave the plan they wrote behind, and
+    the replayed run read it back and carried on with the old work. The first
+    todo write among the dropped messages recorded the list it replaced
+    (``oldTodos``): the list at ``message_id``. Without such a write the
+    dropped replies did not change the list, and it stays as it is.
+
+    Messages older than the session were copied in by a fork: their writes
+    recorded the source session's list, not this one's, so they are skipped.
+    """
+    from flocks.session.features.todo import TodoInfo
+    from flocks.session.message import Message
+
+    messages = await Message.list(session_id)
+    message_ids = [message.id for message in messages]
+    if message_id not in message_ids:
+        return None
+    session = await Session.get_by_id(session_id)
+    session_created = session.time.created if session else 0
+    for later in messages[message_ids.index(message_id) + 1:]:
+        if (getattr(later, "time", None) or {}).get("created", session_created) < session_created:
+            continue
+        for part in await Message.parts(later.id, session_id):
+            if getattr(part, "tool", None) != "todo":
+                continue
+            state = getattr(part, "state", None)
+            metadata = getattr(state, "metadata", None)
+            if (
+                getattr(state, "status", None) == "completed"
+                and isinstance(metadata, dict)
+                and metadata.get("action") == "write"
+                and isinstance(metadata.get("oldTodos"), list)
+            ):
+                return [TodoInfo(**item) for item in metadata["oldTodos"]]
+    return None
+
+
 def _edited_part_metadata(part: Any, display_text: Optional[str]) -> Optional[Dict[str, Any]]:
     """Metadata for a text part whose text was edited.
 
@@ -4175,6 +4253,7 @@ async def resend_session_message(
     from flocks.project.bootstrap import instance_bootstrap
     from flocks.project.instance import Instance
     from flocks.server.routes.event import publish_event
+    from flocks.session.features.todo import Todo
     from flocks.session.goal import GoalManager
     from flocks.session.lifecycle.revert import SessionRevert
     from flocks.session.message import Message
@@ -4226,6 +4305,7 @@ async def resend_session_message(
     async def _handle_resend() -> None:
         runtime = await _prepare_replay_runtime(sessionID, message)
         await _stop_replay_execution(sessionID)
+        todos = await _todos_at_replay_point(sessionID, messageID)
         rewind = await _rewind_goal_for_replay(
             sessionID,
             messageID,
@@ -4237,6 +4317,8 @@ async def resend_session_message(
         try:
             updated_session = await SessionRevert.revert(sessionID, messageID)
             await Message.update_part(sessionID, messageID, text_part.id, text=stored_text, metadata=metadata)
+            if todos is not None:
+                await Todo.update_active(sessionID, todos)
         except BaseException:
             await _undo_goal_rewind(sessionID, rewind)
             raise
@@ -4287,6 +4369,7 @@ async def regenerate_session_message(
     from flocks.project.bootstrap import instance_bootstrap
     from flocks.project.instance import Instance
     from flocks.server.routes.event import publish_event
+    from flocks.session.features.todo import Todo
     from flocks.session.lifecycle.revert import SessionRevert
     from flocks.session.message import Message
     from flocks.session.session_loop import SessionLoop
@@ -4349,6 +4432,7 @@ async def regenerate_session_message(
     async def _handle_regenerate() -> None:
         runtime = await _prepare_replay_runtime(sessionID, parent_message)
         await _stop_replay_execution(sessionID)
+        todos = await _todos_at_replay_point(sessionID, parent_message_id)
         rewind = await _rewind_goal_for_replay(
             sessionID,
             parent_message_id,
@@ -4356,6 +4440,8 @@ async def regenerate_session_message(
         )
         try:
             updated_session = await SessionRevert.revert(sessionID, parent_message_id)
+            if todos is not None:
+                await Todo.update_active(sessionID, todos)
         except BaseException:
             await _undo_goal_rewind(sessionID, rewind)
             raise
@@ -4991,6 +5077,11 @@ async def _process_session_message_impl(
     display_metadata = display_metadata or None
 
     _is_no_reply = bool(request.noReply)
+    # The reasoning effort picked for this turn; the runner reads it back from
+    # the message (a name that is no level is not kept).
+    from flocks.provider.options import normalize_reasoning_effort
+
+    turn_reasoning_effort = normalize_reasoning_effort(getattr(request, "variant", None))
     user_message = await _persist_active_session_write(
         sessionID,
         lambda: Message.create(
@@ -5001,6 +5092,7 @@ async def _process_session_message_impl(
             time={"created": now_ms},
             agent=agent_name,
             model={"providerID": provider_id, "modelID": model_id},
+            variant=turn_reasoning_effort,
             executionMode=request.execution_mode,
             system=request.system,
             part_id=user_part_id,
@@ -5078,7 +5170,7 @@ async def _process_session_message_impl(
                 await _store_materialized_part(url)
             file_part_id = raw_part.get("id") or upload_id or Identifier.create("part")
             async def persist_file_part():
-                nonlocal url, source
+                nonlocal url, source, mime
                 from flocks.session.files import (
                     bind_staged_chat_upload,
                     move_stored_upload,
@@ -5098,6 +5190,7 @@ async def _process_session_message_impl(
                             await move_stored_upload(original, target)
                         url = target.as_uri()
                         source = {"root": "session-upload", "path": target.name}
+                    mime = await _stored_attachment_mime(sessionID, url, raw_part.get("filename"), mime)
                     file_part = FilePart(
                         id=file_part_id,
                         sessionID=sessionID,
@@ -5891,6 +5984,7 @@ async def _dispatch_sse_input(sessionID: str, session, event, working_directory:
         agent_override: Optional[str] = None,
         ignored: Optional[bool] = None,
     ) -> str:
+        from flocks.provider.options import normalize_reasoning_effort
         from flocks.session import turn_receipt
 
         now_ms = int(_time.time() * 1000)
@@ -5909,6 +6003,7 @@ async def _dispatch_sse_input(sessionID: str, session, event, working_directory:
                 agent=message_agent,
                 executionMode=event.execution_mode,
                 **({"model": model_info} if model_info else {}),
+                variant=normalize_reasoning_effort(event.variant),
                 ignored=ignored,
                 part_id=user_part_id,
             ),
@@ -6471,7 +6566,10 @@ class CommandRequest(BaseModel):
     messageID: Optional[str] = Field(None, description="Message ID")
     agent: Optional[str] = Field(None, description="Agent name")
     model: Optional[str] = Field(None, description="Model string (provider/model)")
-    variant: Optional[str] = Field(None, description="Model variant")
+    variant: Optional[str] = Field(
+        None,
+        description="Reasoning effort for the turn the command starts (see PromptRequest.variant)",
+    )
     parts: Optional[List[Dict[str, Any]]] = Field(None, description="Additional parts")
     turn_id: Optional[str] = Field(
         None,
@@ -6548,7 +6646,7 @@ async def send_session_command(sessionID: str, request: CommandRequest, http_req
             return {"status": "accepted", "sessionID": child.id, "action": "btw"}
         if not text:
             raise HTTPException(status_code=400, detail=f"/{request.command} requires a message")
-        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model)
+        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model, variant=request.variant)
         if request.command == "insert":
             prompt.parts[0]["metadata"] = {"insertPending": True}
             # The direct message path persists now; the existing loop detects it

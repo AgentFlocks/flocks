@@ -640,6 +640,11 @@ class TestEstimateFullContextTokens:
             return []
 
         monkeypatch.setattr(message_mod.Message, "parts", staticmethod(_fake_parts))
+
+        async def _fake_parts_many(session_id, message_ids):  # noqa: ARG001
+            return {message_id: [] for message_id in message_ids}
+
+        monkeypatch.setattr(message_mod.Message, "parts_many", staticmethod(_fake_parts_many))
         yield
 
     @pytest.mark.asyncio
@@ -791,3 +796,62 @@ async def test_streamed_answer_is_counted_once():
     result = await SessionPrompt.estimate_full_context_tokens("ses_estimate_answer_once", messages)
 
     assert result == SessionPrompt.count_tokens(answer)
+
+
+@pytest.mark.asyncio
+async def test_estimate_reads_history_parts_in_one_batch(monkeypatch: pytest.MonkeyPatch):
+    """One ``parts_many`` per estimate, never one ``parts`` per message: on the
+    PostgreSQL runtime every ``Message.parts`` call is a database round trip,
+    and the estimate runs several times per agent step."""
+    from flocks.session import message as message_mod
+
+    SessionPrompt.invalidate_message_cache()
+    per_message: list[str] = []
+    batches: list[list[str]] = []
+
+    async def _parts(message_id, session_id):  # noqa: ARG001
+        per_message.append(message_id)
+        return []
+
+    async def _parts_many(session_id, message_ids):  # noqa: ARG001
+        batches.append(list(message_ids))
+        return {message_id: [] for message_id in message_ids}
+
+    monkeypatch.setattr(message_mod.Message, "parts", staticmethod(_parts))
+    monkeypatch.setattr(message_mod.Message, "parts_many", staticmethod(_parts_many))
+    finished = [SimpleNamespace(id=f"m_done_{i}", content="x" * 40, finish="stop") for i in range(30)]
+    user = [SimpleNamespace(id=f"m_user_{i}", content="y" * 40, finish=None) for i in range(20)]
+
+    first = await SessionPrompt.estimate_full_context_tokens("ses_batch", finished + user)
+    second = await SessionPrompt.estimate_full_context_tokens("ses_batch", finished + user)
+
+    assert per_message == []
+    # First pass reads everything; the second only what the token cache cannot answer.
+    assert [len(batch) for batch in batches] == [50, 20]
+    assert set(batches[1]) == {msg.id for msg in user}
+    assert first == second == 50 * SessionPrompt.count_tokens("x" * 40)
+    SessionPrompt.invalidate_message_cache()
+
+
+@pytest.mark.asyncio
+async def test_estimate_falls_back_per_message_when_batch_read_fails(monkeypatch: pytest.MonkeyPatch):
+    from flocks.session import message as message_mod
+
+    SessionPrompt.invalidate_message_cache()
+    per_message: list[str] = []
+
+    async def _parts(message_id, session_id):  # noqa: ARG001
+        per_message.append(message_id)
+        return [SimpleNamespace(type="text", text="z" * 80)]
+
+    async def _parts_many(session_id, message_ids):  # noqa: ARG001
+        raise RuntimeError("cache invalidated")
+
+    monkeypatch.setattr(message_mod.Message, "parts", staticmethod(_parts))
+    monkeypatch.setattr(message_mod.Message, "parts_many", staticmethod(_parts_many))
+    messages = [SimpleNamespace(id=f"m_fb_{i}", content="", finish=None) for i in range(3)]
+
+    result = await SessionPrompt.estimate_full_context_tokens("ses_fallback", messages)
+
+    assert per_message == ["m_fb_0", "m_fb_1", "m_fb_2"]
+    assert result == 3 * SessionPrompt.count_tokens("z" * 80)

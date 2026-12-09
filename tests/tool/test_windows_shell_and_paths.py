@@ -143,6 +143,7 @@ async def test_execute_host_windows_uses_explicit_powershell(monkeypatch):
         (
             ("pwsh", "-NoProfile", "-NonInteractive", "-Command", "Write-Output 'hi'"),
             {
+                "stdin": bash_module.asyncio.subprocess.DEVNULL,
                 "stdout": bash_module.asyncio.subprocess.PIPE,
                 "stderr": bash_module.asyncio.subprocess.PIPE,
                 "cwd": "/tmp",
@@ -193,6 +194,7 @@ async def test_execute_host_unix_still_uses_subprocess_shell(monkeypatch):
         (
             ("echo hi",),
             {
+                "stdin": bash_module.asyncio.subprocess.DEVNULL,
                 "stdout": bash_module.asyncio.subprocess.PIPE,
                 "stderr": bash_module.asyncio.subprocess.PIPE,
                 "cwd": "/tmp",

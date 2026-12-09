@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,8 @@ def _fallback(url: str, filename: str | None = "sample.bin", mime: str = "applic
     blocks: list[dict] = []
     texts: list[str] = []
     SessionRunner._append_file_content_block(runner, blocks, texts, mime=mime, filename=filename, url=url)
-    assert blocks == []
+    # The reference also rides in the blocks, so a message with an image keeps it.
+    assert blocks == [{"type": "text", "text": text} for text in texts]
     return texts
 
 
@@ -37,24 +39,25 @@ def test_a_binary_upload_keeps_its_whole_local_path(deep_upload):
     url = deep_upload.as_uri()
     assert len(url) > 200
     (text,) = _fallback(url, filename="rea_demo")
-    assert text == f"[File: rea_demo]({url})"
+    assert text == f"[File: rea_demo — Mach-O executable, 8 B]({url})"
 
 
 def test_only_an_overlong_display_name_is_shortened(deep_upload):
     url = deep_upload.as_uri()
     (text,) = _fallback(url, filename="样本" * 100)
     assert text.endswith(f"]({url})")
-    assert text.startswith("[File: " + "样本" * 60 + "…]")
+    assert text.startswith("[File: " + "样本" * 60 + "… — Mach-O executable, 8 B]")
 
 
 def test_remote_urls_keep_the_hard_cap_and_data_urls_never_leak():
     (remote,) = _fallback("https://example.invalid/" + "a" * 500)
     assert len(remote) == 201 and remote.endswith("…")
-    (inline,) = _fallback("data:application/octet-stream;base64," + "QUFB" * 200)
-    assert inline == "[File: sample.bin]"
+    binary = base64.b64encode(b"\x7fELF\x02\x01\x01\x00" + bytes(range(256)) * 4).decode()
+    (inline,) = _fallback("data:application/octet-stream;base64," + binary)
+    assert inline == "[File: sample.bin — ELF executable, 1.0 KB]"
 
 
 def test_an_attachment_without_a_filename_still_gets_its_path(deep_upload):
     url = deep_upload.as_uri()
     (text,) = _fallback(url, filename=None)
-    assert text == f"[File: file]({url})"
+    assert text == f"[File: file — Mach-O executable, 8 B]({url})"

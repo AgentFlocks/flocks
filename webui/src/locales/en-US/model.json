@@ -122,7 +122,8 @@
     "success": "succeeded",
     "failed": "failed",
     "configAdminOnly": "Only administrators can change model settings",
-    "noModelsMember": "Ask an administrator to add models"
+    "noModelsMember": "Ask an administrator to add models",
+    "settingsUnavailable": "Couldn't load which models are enabled. Only models known to be enabled are listed; refresh the page to try again."
   },
   "status": {
     "connected": "Connected",

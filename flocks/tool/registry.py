@@ -109,6 +109,47 @@ class ToolSchema(BaseModel):
         return schema
 
 
+def _allow_keys_in_free_form_objects(schema: Any) -> Any:
+    """Spell out ``additionalProperties: true`` on objects that declare no properties.
+
+    JSON Schema already allows any key there, but grammar-constrained tool-call
+    decoding (llama.cpp, xgrammar's default strict mode as used by vLLM and
+    SGLang) reads a missing ``additionalProperties`` as false, so the only
+    object the model can emit is ``{}`` (device_manage update looped on
+    ``fields={}``).  Objects with declared properties or an explicit key rule
+    (additionalProperties, patternProperties, unevaluatedProperties) are left
+    alone.  Returns a new dict where something changed; never mutates
+    ``schema``.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    patch: Dict[str, Any] = {}
+    for key, value in schema.items():
+        if key in ("properties", "patternProperties", "$defs", "definitions") and isinstance(value, dict):
+            opened = {name: _allow_keys_in_free_form_objects(sub) for name, sub in value.items()}
+            if any(opened[name] is not value[name] for name in value):
+                patch[key] = opened
+        elif key in ("anyOf", "oneOf", "allOf", "prefixItems", "items") and isinstance(value, list):
+            opened_list = [_allow_keys_in_free_form_objects(sub) for sub in value]
+            if any(new is not old for new, old in zip(opened_list, value)):
+                patch[key] = opened_list
+        elif key in ("items", "additionalProperties", "not") and isinstance(value, dict):
+            opened_node = _allow_keys_in_free_form_objects(value)
+            if opened_node is not value:
+                patch[key] = opened_node
+    schema_type = schema.get("type")
+    if (
+        (schema_type == "object" or (isinstance(schema_type, list) and "object" in schema_type))
+        and not schema.get("properties")
+        and "additionalProperties" not in schema
+        and "patternProperties" not in schema
+        # additionalProperties: true would mark every key evaluated and void this rule.
+        and "unevaluatedProperties" not in schema
+    ):
+        patch["additionalProperties"] = True
+    return {**schema, **patch} if patch else schema
+
+
 def normalize_tool_group(value: Optional[str]) -> Optional[str]:
     """Validate native tool grouping metadata (not a runtime parameter)."""
     if value is None:
@@ -235,7 +276,7 @@ class ToolInfo(BaseModel):
                 if param.enum:
                     prop["enum"] = param.enum
 
-            properties[param.name] = prop
+            properties[param.name] = _allow_keys_in_free_form_objects(prop)
 
             if param.required:
                 required.append(param.name)

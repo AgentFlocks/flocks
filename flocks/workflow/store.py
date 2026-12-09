@@ -1048,9 +1048,10 @@ class WorkflowStore:
     @classmethod
     async def kv_list_keys(cls, prefix: str) -> List[str]:
         db = await cls._db()
+        where, params = Storage._prefix_range(prefix)
         async with db.execute(
-            "SELECT key FROM workflow_kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key",
-            (Storage._like_prefix_pattern(prefix),),
+            f"SELECT key FROM workflow_kv WHERE {where} ORDER BY key",
+            params,
         ) as cur:
             rows = await cur.fetchall()
         return [str(row["key"]) for row in rows]
@@ -1062,9 +1063,10 @@ class WorkflowStore:
     @classmethod
     async def kv_entries(cls, prefix: str) -> List[Tuple[str, Any]]:
         db = await cls._db()
+        where, params = Storage._prefix_range(prefix)
         async with db.execute(
-            "SELECT key, value FROM workflow_kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key",
-            (Storage._like_prefix_pattern(prefix),),
+            f"SELECT key, value FROM workflow_kv WHERE {where} ORDER BY key",
+            params,
         ) as cur:
             rows = await cur.fetchall()
         entries: List[Tuple[str, Any]] = []
@@ -1076,10 +1078,8 @@ class WorkflowStore:
     @_write_operation
     async def kv_clear(cls, prefix: str) -> int:
         db = await cls._completion_db()
-        cur = await db.execute(
-            "DELETE FROM workflow_kv WHERE key LIKE ? ESCAPE '\\'",
-            (Storage._like_prefix_pattern(prefix),),
-        )
+        where, params = Storage._prefix_range(prefix)
+        cur = await db.execute(f"DELETE FROM workflow_kv WHERE {where}", params)
         return cur.rowcount
 
 

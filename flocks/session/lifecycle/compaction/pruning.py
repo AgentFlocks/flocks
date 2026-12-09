@@ -111,11 +111,14 @@ async def prune(
     pruned = 0
     to_prune = []
     user_turns_seen = 0
+    # One read for the whole history (a per-message read is a database round
+    # trip each on the PostgreSQL runtime).
+    parts_by_message = await Message.parts_many(session_id, [msg.id for msg in messages])
 
     for msg in reversed(messages):
         role = msg.role.value if hasattr(msg.role, 'value') else msg.role
 
-        msg_parts = await Message.parts(msg.id, session_id)
+        msg_parts = parts_by_message.get(msg.id, [])
         if role == "user" and starts_user_turn(msg_parts):
             user_turns_seen += 1
 
@@ -434,6 +437,8 @@ async def truncate_oversized_tool_outputs(
     _truncate = truncate_tool_result_text_safe
 
     messages = await Message.list(session_id)
+    # One read for the whole history (see prune()).
+    parts_by_message = await Message.parts_many(session_id, [msg.id for msg in messages])
     truncated_count = 0
     affected_msg_ids: set[str] = set()
     preserved = False
@@ -454,7 +459,7 @@ async def truncate_oversized_tool_outputs(
         if role != "assistant":
             continue
 
-        parts = await Message.parts(msg.id, session_id)
+        parts = parts_by_message.get(msg.id, [])
         for part in parts:
             if part.type != "tool":
                 continue
