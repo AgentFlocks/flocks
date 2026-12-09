@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from flocks.plugin_access.models import EDITABLE_BY_OTHERS, LEVEL_RANK, AccessState, GrantSubject, PluginRule, plugin_key
-from flocks.plugin_access.users import Principal
+from flocks.plugin_access.users import UNATTENDED_ID, Principal
 
 
 @dataclass(frozen=True)
@@ -98,9 +98,15 @@ def shared_by_owner(rule: Optional[PluginRule]) -> bool:
 
 
 def match(rule: Optional[PluginRule], user_id: str, groups: set[str], is_admin: bool = False) -> tuple[bool, str]:
-    """(denied, best positive level) of the grants matching the user."""
+    """(denied, best positive level) of the grants matching the user.
+
+    A scheduled task's run nobody is recorded for (UNATTENDED_ID) is no
+    account: of the positive grants only 全员's reach it, while one hiding the
+    plugin from members (a 「不可见」 for the member role) hides it from the run too.
+    """
     if rule is None:
         return False, "none"
+    nobody = user_id == UNATTENDED_ID
     denied = False
     best = "none"
     for grant in rule.grants:
@@ -108,6 +114,8 @@ def match(rule: Optional[PluginRule], user_id: str, groups: set[str], is_admin: 
             continue
         if grant.level == "deny":
             denied = True
+        elif nobody and grant.subject.kind != "all":
+            continue
         elif LEVEL_RANK[grant.level] > LEVEL_RANK[best]:
             best = grant.level
     return denied, best

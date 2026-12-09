@@ -174,6 +174,7 @@ class TaskExecutor:
     async def _create_task_session(
         cls, execution: TaskExecution, scheduler: TaskScheduler
     ) -> str:
+        from flocks.plugin_access.hook import unattended_task_metadata
         from flocks.session.session import Session
         from flocks.session.message import Message, MessageRole
 
@@ -184,6 +185,8 @@ class TaskExecutor:
             title=execution.title,
             agent=execution.agent_name,
             category="task",
+            # A run no person is behind is held to no one's grants (plugin rules).
+            metadata=unattended_task_metadata(),
         )
         await Message.create(
             session_id=session.id,
@@ -196,8 +199,11 @@ class TaskExecutor:
     @classmethod
     async def _resume_task_session(cls, execution: TaskExecution) -> str:
         """Continue a held run in its own session, told what to check first."""
+        from flocks.plugin_access.hook import mark_unattended_session
         from flocks.session.message import Message, MessageRole
 
+        # A session made before task sessions were marked (plugin rules).
+        await mark_unattended_session(execution.session_id)
         effects = ", ".join(execution.retry.unverified_effects[:20]) or "unknown"
         await Message.create(
             session_id=execution.session_id,
@@ -289,6 +295,12 @@ class TaskExecutor:
             workflow_data = read_workflow_from_fs(execution.workflow_id)
             if workflow_data is None:
                 raise FileNotFoundError(f"Workflow not found: {execution.workflow_id}")
+            from flocks.plugin_access.hook import task_workflow_refusal
+
+            # Plugin rules: whether the run's person (no one, with nobody recorded) may run it, every run.
+            refusal = await task_workflow_refusal(execution.workflow_id)
+            if refusal:
+                raise PermissionError(refusal)
             snapshot = execution.execution_input_snapshot or {}
             inputs = snapshot.get("context") or scheduler.context or {}
             context_kwargs: dict[str, Any] = {}
