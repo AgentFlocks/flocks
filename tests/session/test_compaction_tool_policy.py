@@ -220,12 +220,16 @@ async def test_prune_v2_per_tool_window(make_session):
     async def fake_parts(message_id, session_id):  # noqa: ARG001
         return parts_by_id.get(message_id, [])
 
+    async def fake_parts_many(session_id, message_ids):  # noqa: ARG001
+        return {message_id: parts_by_id.get(message_id, []) for message_id in message_ids}
+
     async def fake_persist(session_id, message_id=None):  # noqa: ARG001
         return None
 
     with patch("flocks.session.message.Message") as MockMessage:
         MockMessage.list = AsyncMock(side_effect=fake_list)
         MockMessage.parts = AsyncMock(side_effect=fake_parts)
+        MockMessage.parts_many = AsyncMock(side_effect=fake_parts_many)
         MockMessage._persist_parts = AsyncMock(side_effect=fake_persist)
 
         # Configure a v2 policy with overhead enabled; prune() reads
@@ -272,12 +276,16 @@ async def test_prune_keeps_full_history_for_never_prune_tools(make_session):
     async def fake_parts(message_id, session_id):  # noqa: ARG001
         return parts_by_id.get(message_id, [])
 
+    async def fake_parts_many(session_id, message_ids):  # noqa: ARG001
+        return {message_id: parts_by_id.get(message_id, []) for message_id in message_ids}
+
     async def fake_persist(session_id, message_id=None):  # noqa: ARG001
         return None
 
     with patch("flocks.session.message.Message") as MockMessage:
         MockMessage.list = AsyncMock(side_effect=fake_list)
         MockMessage.parts = AsyncMock(side_effect=fake_parts)
+        MockMessage.parts_many = AsyncMock(side_effect=fake_parts_many)
         MockMessage._persist_parts = AsyncMock(side_effect=fake_persist)
 
         from flocks.session.lifecycle.compaction import CompactionPolicy
@@ -309,6 +317,7 @@ async def test_output_preserver_runs_once_before_destructive_cleanup(monkeypatch
     parts = [SimpleNamespace(type="tool", state=SimpleNamespace(status="completed", output=out)) for out in outputs]
     monkeypatch.setattr(Message, "list", AsyncMock(return_value=[SimpleNamespace(id="m", role="assistant")]))
     monkeypatch.setattr(Message, "parts", AsyncMock(return_value=parts))
+    monkeypatch.setattr(Message, "parts_many", AsyncMock(return_value={"m": parts}))
     monkeypatch.setattr(Message, "_persist_parts", AsyncMock())
     monkeypatch.setattr(truncation, "calculate_max_tool_result_chars", lambda _: 5000)
     monkeypatch.setattr(pruning, "_tool_output_preservers", {})
@@ -334,6 +343,7 @@ async def test_failed_preservation_leaves_original_output_intact(monkeypatch):
     part = SimpleNamespace(type="tool", state=SimpleNamespace(status="completed", output=original))
     monkeypatch.setattr(Message, "list", AsyncMock(return_value=[SimpleNamespace(id="m", role="assistant")]))
     monkeypatch.setattr(Message, "parts", AsyncMock(return_value=[part]))
+    monkeypatch.setattr(Message, "parts_many", AsyncMock(return_value={"m": [part]}))
     persist = AsyncMock()
     monkeypatch.setattr(Message, "_persist_parts", persist)
     monkeypatch.setattr(truncation, "calculate_max_tool_result_chars", lambda _: 100)

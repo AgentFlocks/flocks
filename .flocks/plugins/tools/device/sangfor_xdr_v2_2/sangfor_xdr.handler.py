@@ -29,6 +29,7 @@ from urllib.parse import urlparse, urlencode, quote
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 SERVICE_ID = "sangfor_xdr"
@@ -393,8 +394,7 @@ async def _run_request(
 ) -> ToolResult:
     try:
         cfg = _resolve_runtime_config()
-        ssl_ctx = False if not cfg.verify_ssl else None
-        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+        connector = aiohttp.TCPConnector(ssl=aiohttp_ssl(cfg.verify_ssl))
         timeout_obj = aiohttp.ClientTimeout(total=cfg.timeout)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout_obj) as session:
             result = await _request(cfg, session, method, path, data=data, params=params)

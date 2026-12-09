@@ -795,11 +795,15 @@ class Session:
             return []
     
     @classmethod
-    async def list_all(cls) -> List[SessionInfo]:
+    async def list_all(cls, *, strict: bool = False) -> List[SessionInfo]:
         """
         List all sessions across all projects
         
         TypeScript compatible - doesn't require project_id
+
+        Args:
+            strict: Raise when the sessions cannot be read, instead of
+                answering with an empty list
         
         Returns:
             List of all sessions
@@ -822,6 +826,8 @@ class Session:
             cls._all_sessions_cache = cls._sort_sessions(sessions)
             return [s for s in cls._all_sessions_cache if cls._is_accessible_to_current_user(s)]
         except Exception as e:
+            if strict:
+                raise
             log.error("session.list_all.error", {"error": str(e)})
             return []
 

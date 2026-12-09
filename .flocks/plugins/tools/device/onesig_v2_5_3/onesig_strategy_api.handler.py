@@ -10,6 +10,7 @@ from typing import Any
 import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 SERVICE_ID = "onesig_api"
@@ -150,7 +151,7 @@ async def _request(
                 params=query,
                 json=payload if method != "GET" else None,
                 headers=headers,
-                ssl=verify_ssl,
+                ssl=aiohttp_ssl(verify_ssl),
             )
             async with request as resp:
                 text = await resp.text()

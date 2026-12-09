@@ -312,14 +312,16 @@ def _build_handler(raw_handler: dict, yaml_path: Path) -> ToolHandler:
     handler_type = raw_handler.get("type", "http")
 
     if handler_type == "http":
-        return _build_http_handler(raw_handler)
+        # A device integration's tool: its YAML sits under tools/device/ (source ``device``).
+        device = _infer_tool_type(yaml_path) == TOOL_TYPE_DEVICE
+        return _build_http_handler(raw_handler, device=device)
     elif handler_type == "script":
         return _build_script_handler(raw_handler, yaml_path)
     else:
         raise ValueError(f"Unknown handler type: {handler_type}")
 
 
-def _build_tcp_connector(verify_ssl: bool) -> "Any":
+def _build_tcp_connector(verify_ssl: bool, *, device: bool = False) -> "Any":
     """Create a per-request aiohttp TCPConnector that tears down sockets promptly.
 
     Declarative HTTP tools (skyeye / tdp / onesec / qingteng / threatbook 等) build a
@@ -340,14 +342,22 @@ def _build_tcp_connector(verify_ssl: bool) -> "Any":
     """
     import aiohttp
 
-    kwargs: Dict[str, Any] = {"ssl": verify_ssl, "force_close": True}
+    from flocks.tool.device.tls import aiohttp_ssl
+
+    # A device's tool with the device's checks off takes the older handshakes
+    # such appliances speak too; any other tool keeps the defaults.
+    ssl_arg: Any = aiohttp_ssl(verify_ssl) if device else verify_ssl
+    kwargs: Dict[str, Any] = {"ssl": ssl_arg, "force_close": True}
     if sys.version_info < (3, 12, 7):
         kwargs["enable_cleanup_closed"] = True
     return aiohttp.TCPConnector(**kwargs)
 
 
-def _build_http_handler(cfg: dict) -> ToolHandler:
-    """Build an async HTTP request handler from declarative config."""
+def _build_http_handler(cfg: dict, *, device: bool = False) -> ToolHandler:
+    """Build an async HTTP request handler from declarative config.
+
+    *device*: the tool belongs to a device integration (source ``device``).
+    """
     method = cfg.get("method", "GET").upper()
     url_template = cfg.get("url", "")
     headers_template = cfg.get("headers", {})
@@ -401,7 +411,7 @@ def _build_http_handler(cfg: dict) -> ToolHandler:
 
         try:
             client_timeout = aiohttp.ClientTimeout(total=timeout)
-            connector = _build_tcp_connector(verify_ssl)
+            connector = _build_tcp_connector(verify_ssl, device=device)
             async with aiohttp.ClientSession(timeout=client_timeout, connector=connector) as session:
                 req_kwargs: Dict[str, Any] = {"headers": headers}
                 if query_params:

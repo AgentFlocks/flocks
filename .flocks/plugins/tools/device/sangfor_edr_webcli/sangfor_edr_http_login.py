@@ -17,6 +17,7 @@ import requests
 import urllib3
 
 from flocks.config.config_writer import ConfigWriter
+from flocks.tool.device.tls import requests_session
 
 SERVICE_ID = "sangfor_edr_v1_0_0"
 LEGACY_SERVICE_ID = "sangfor_edr"
@@ -53,6 +54,7 @@ class RuntimeConfig:
         timeout: int,
         auto_ocr_code: bool,
         max_captcha_retry: int,
+        verify_ssl: bool = False,
     ) -> None:
         self.base_url = base_url
         self.auth_state_path = auth_state_path
@@ -62,6 +64,8 @@ class RuntimeConfig:
         self.timeout = timeout
         self.auto_ocr_code = auto_ocr_code
         self.max_captcha_retry = max_captcha_retry
+        # The device's 「校验 SSL 证书」.
+        self.verify_ssl = verify_ssl
 
 
 def _get_secret_manager():
@@ -198,6 +202,7 @@ def resolve_runtime_config(params: dict[str, Any]) -> RuntimeConfig:
         timeout=max(5, _coerce_int(raw.get("timeout"), DEFAULT_TIMEOUT)),
         auto_ocr_code=_coerce_bool(raw.get("auto_ocr_code"), default=True),
         max_captcha_retry=max(1, min(10, _coerce_int(raw.get("max_captcha_retry"), 5))),
+        verify_ssl=_coerce_bool(raw.get("verify_ssl"), default=False),
     )
 
 
@@ -237,8 +242,7 @@ def _http_headers(cfg: RuntimeConfig, *, image: bool = False) -> dict[str, str]:
 
 
 def http_session(cfg: RuntimeConfig) -> requests.Session:
-    session = requests.Session()
-    session.verify = False
+    session = requests_session(cfg.verify_ssl)
     session.headers.update({"Accept-Language": "zh-CN,zh;q=0.9"})
     session.cookies.set("hadSetUkey", "0", domain=urlparse(cfg.base_url).hostname, path="/")
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -321,8 +325,7 @@ def load_verified_auth_pair(cfg: RuntimeConfig) -> tuple[dict[str, Any], str]:
 
 
 def dashboard_session(cfg: RuntimeConfig, state: dict[str, Any]) -> requests.Session:
-    session = requests.Session()
-    session.verify = False
+    session = requests_session(cfg.verify_ssl)
     host = urlparse(cfg.base_url).hostname or ""
     for cookie in state.get("cookies", []):
         if isinstance(cookie, dict) and cookie.get("name"):

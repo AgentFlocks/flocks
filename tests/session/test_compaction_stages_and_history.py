@@ -282,6 +282,15 @@ class TestOrchestratorPostPrune:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+def _parts_many_from(parts_fn):
+    """``Message.parts_many`` stand-in answering through a per-message fake."""
+
+    async def _parts_many(session_id, message_ids):
+        return {mid: await parts_fn(mid, session_id) for mid in message_ids}
+
+    return _parts_many
+
+
 class TestMessageTokenCache:
     def setup_method(self) -> None:
         from flocks.session.prompt import SessionPrompt
@@ -300,6 +309,7 @@ class TestMessageTokenCache:
             return []
 
         monkeypatch.setattr(message_mod.Message, "parts", staticmethod(_parts))
+        monkeypatch.setattr(message_mod.Message, "parts_many", staticmethod(_parts_many_from(_parts)))
 
         msg = MagicMock()
         msg.id = "m_cached"
@@ -330,6 +340,7 @@ class TestMessageTokenCache:
             return []
 
         monkeypatch.setattr(message_mod.Message, "parts", staticmethod(_parts))
+        monkeypatch.setattr(message_mod.Message, "parts_many", staticmethod(_parts_many_from(_parts)))
 
         msg = MagicMock()
         msg.id = "m_streaming"
@@ -353,6 +364,7 @@ class TestMessageTokenCache:
             return []
 
         monkeypatch.setattr(message_mod.Message, "parts", staticmethod(_parts))
+        monkeypatch.setattr(message_mod.Message, "parts_many", staticmethod(_parts_many_from(_parts)))
 
         msg = MagicMock()
         msg.id = "m_x"
@@ -390,6 +402,7 @@ class TestMessageTokenCache:
             return []
 
         monkeypatch.setattr(message_mod.Message, "parts", staticmethod(_parts))
+        monkeypatch.setattr(message_mod.Message, "parts_many", staticmethod(_parts_many_from(_parts)))
 
         for i in range(5):
             m = MagicMock()

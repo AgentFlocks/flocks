@@ -38,6 +38,7 @@ import { exportSessionJson } from '@/utils/sessionExport';
 import ProjectFolderDialog, { pathBasename, type ProjectFolderSummary } from './ProjectFolderDialog';
 import { announceProjectsChanged, onProjectsChanged } from '@/utils/projectEvents';
 import { requestClock } from '@/utils/sharedRequest';
+import { copyText } from '@/utils/clipboard';
 import { extractErrorMessage } from '@/utils/error';
 
 // Sessions outside any registered folder are grouped as "未分类".
@@ -545,7 +546,7 @@ export default function SessionHistoryPanel({ collapsed, onExpandSidebar, onNavi
   const copyFolderPath = async (folder: FolderInfo) => {
     closeMenu();
     try {
-      await navigator.clipboard.writeText(folder.worktree);
+      await copyText(folder.worktree);
       toast.success(t('history.pathCopied'));
     } catch (err: any) {
       toast.error(t('history.copyFailed'), err?.message);
@@ -923,10 +924,10 @@ export default function SessionHistoryPanel({ collapsed, onExpandSidebar, onNavi
             </>
           ) : (
             <>
-              {sessionFolder ? (
-                <button type="button" onClick={() => { setFolderDialog({ mode: 'rename', folder: sessionFolder }); closeMenu(); }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus"><Pencil className="h-4 w-4 text-ui-secondary" />{t('history.renameFolder')}</button>
-              ) : (
-                <button type="button" onClick={() => { setRenaming({ id: activeSession.id, value: activeSession.title }); closeMenu(); }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus"><Pencil className="h-4 w-4 text-ui-secondary" />{t('history.rename')}</button>
+              {/* Every session can be renamed, a project's too; the project itself keeps its own entry below. */}
+              <button type="button" onClick={() => { setRenaming({ id: activeSession.id, value: activeSession.title }); closeMenu(); }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus"><Pencil className="h-4 w-4 text-ui-secondary" />{t('history.rename')}</button>
+              {sessionFolder && (
+                <button type="button" onClick={() => { setFolderDialog({ mode: 'rename', folder: sessionFolder }); closeMenu(); }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus"><Folder className="h-4 w-4 text-ui-secondary" />{t('history.renameFolder')}</button>
               )}
               <button type="button" onClick={() => { void exportSession(activeSession); closeMenu(); }} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus"><Download className="h-4 w-4 text-ui-secondary" />{t('history.downloadJson')}</button>
               <button type="button" disabled={moveTargets.length === 0} onClick={() => setMenu({ ...menu, moving: true })} className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ui-focus"><FolderInput className="h-4 w-4 text-ui-secondary" />{t('history.move')}</button>

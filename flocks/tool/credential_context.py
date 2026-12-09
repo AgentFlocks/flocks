@@ -68,6 +68,14 @@ _temporary_credential_override_active: ContextVar[bool] = ContextVar(
 )
 
 
+class DeviceSecretsUnreadable(RuntimeError):
+    """The device's saved passwords or keys cannot be read on this node.
+
+    The message says which and what to do; the call fails with it instead of
+    reaching the device without them.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Internal result type for _build_overrides
 # ---------------------------------------------------------------------------
@@ -189,6 +197,8 @@ async def activate_device_credentials(device_id: str) -> AsyncIterator[bool]:
 
     Yields ``True`` if activation succeeded, ``False`` if the device was not
     found / disabled (caller may still continue with default credentials).
+    Raises :class:`DeviceSecretsUnreadable` when a saved secret of the device
+    cannot be read on this node.
     """
     ovr = await _build_overrides(device_id)
     secret_ovr, config_ovr, service_id, storage_key = ovr
@@ -244,6 +254,14 @@ async def _build_overrides(device_id: str) -> _DeviceOverrides:
 
     if creds is None:
         return _null
+
+    unreadable = creds.get("unreadable_secrets") or []
+    if unreadable:
+        from flocks.tool.device.secrets import unreadable_secrets_message
+
+        raise DeviceSecretsUnreadable(
+            unreadable_secrets_message(creds.get("name") or device_id, list(unreadable))
+        )
 
     storage_key: str = creds.get("storage_key", "")
     service_id: str = creds.get("service_id", "")

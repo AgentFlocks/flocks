@@ -71,6 +71,7 @@ import { TodoList, buildTodoSummary, pickTodoEntries } from './TodoList';
 export { buildTodoSummary } from './TodoList';
 import { useSessionMessages } from '@/hooks/useSessions';
 import { useSSE, type SSEConnectionStatus } from '@/hooks/useSSE';
+import { usePageVisible } from '@/hooks/usePageVisible';
 import { useReasoningToggle } from '@/hooks/useReasoningToggle';
 import { sessionApi, type ContextUsageSnapshot, type QueuedPrompt } from '@/api/session';
 import { permissionApi, type PendingPermission } from '@/api/permission';
@@ -84,19 +85,19 @@ import { areChatMessagePartsRenderEqual } from './sessionChatRenderEquality';
 import SessionCacheUsage from './SessionCacheUsage';
 import { areCacheUsageCallsEqual, getMessageCacheUsageCall, type CacheUsageCall } from '@/features/session-chat/cacheUsage';
 import { workspaceAPI } from '@/api/workspace';
+import { FolderFileLimitError, MAX_FOLDER_FILES, readDroppedFiles } from '@/utils/folderUpload';
 import { formatSmartTime } from '@/utils/time';
 import { getAgentDisplayDescription } from '@/utils/agentDisplay';
 import { copyText } from '@/utils/clipboard';
 import { sessionPath } from '@/utils/sessionUrl';
 import { createMessageId } from '@/utils/messageId';
 import {
-  FILE_INPUT_ACCEPT_IMAGES,
   batchCompressOptions,
   buildPromptParts,
   compressImageFile,
-  getFileExtension,
-  isImageFile,
+  looksLikeImageFile,
   readFileAsDataUrl,
+  sniffImageMime,
   type FilePartData,
   type ImagePartData,
 } from '@/utils/imageUpload';
@@ -305,6 +306,8 @@ export interface SessionChatProps {
   model?: { providerID: string; modelID: string } | null;
   /** Execution mode to include in prompt and queue requests. */
   executionMode?: SessionExecutionMode;
+  /** Reasoning effort sent with prompts, queued prompts and commands (as `variant`); none keeps the model's setting. */
+  reasoningEffort?: string | null;
   /** Called after a prompt using the current execution mode is accepted. */
   onExecutionModeAccepted?: (mode: SessionExecutionMode) => void;
   /** Persist Auto failover before sending through an existing session. */
@@ -373,11 +376,6 @@ export interface SessionChatProps {
    */
   supportsVision?: boolean | null;
   /**
-   * Attach files of any type, not only documents and images (reverse-engineering
-   * samples once the REA plugin is installed; the server applies the same rule).
-   */
-  allowAnyUpload?: boolean;
-  /**
    * Files the host takes itself before they become attachments (dropped on the message box,
    * picked from its file picker or pasted): returns the ones left for the tray.
    */
@@ -414,6 +412,7 @@ interface ComposerAttachment {
   id: string;
   file: File;
   name: string;
+  relativePath?: string;
   status: AttachmentStatus;
   /** For document attachments: the opaque staging ID returned by chat upload. */
   uploadID?: string;
@@ -1631,18 +1630,10 @@ const ABORT_SSE_SETTLE_DELAY = 2000;
 const SCROLL_BOTTOM_THRESHOLD_PX = 80;
 const FALLBACK_POLL_MS = 5_000;
 const PENDING_QUESTION_RECONCILE_MS = 2_000;
+// The two pollers above only cover for lost events: they stay quiet while the
+// stream is connected and this session had an event this recently.
+const SSE_LIVE_WINDOW_MS = 10_000;
 const WORKSPACE_UPLOAD_DEST = 'uploads';
-const FILE_INPUT_ACCEPT_DOCS = '.txt,.md,.json,.yaml,.yml,.xml,.csv,.pdf,.doc,.docx,.html,.htm,.ppt,.pptx,.xls,.xlsx,.zip';
-const FILE_INPUT_ACCEPT_ALL = `${FILE_INPUT_ACCEPT_DOCS},${FILE_INPUT_ACCEPT_IMAGES}`;
-const ALLOWED_UPLOAD_EXTENSIONS = new Set([
-  'txt', 'md', 'json', 'yaml', 'yml', 'xml', 'csv', 'pdf', 'doc', 'docx',
-  'html', 'htm', 'ppt', 'pptx', 'xls', 'xlsx', 'zip',
-]);
-
-function isAllowedUploadFile(file: File): boolean {
-  return ALLOWED_UPLOAD_EXTENSIONS.has(getFileExtension(file.name));
-}
-
 function getGoalBannerKey(goal: GoalBannerState | null): string {
   return goal ? `${goal.status}:${goal.objective}` : '';
 }
@@ -1994,6 +1985,7 @@ export default function SessionChat({
   agentName,
   model,
   executionMode = 'build',
+  reasoningEffort = null,
   onExecutionModeAccepted,
   modelAuto = false,
   display,
@@ -2012,7 +2004,6 @@ export default function SessionChat({
   onOpenContextFile,
   onOpenContext,
   supportsVision,
-  allowAnyUpload = false,
   interceptFiles,
   composerPrefill,
   onComposerPrefillApplied,
@@ -2402,6 +2393,7 @@ export default function SessionChat({
   const abortingRef = useRef(false);
   const sessionBusyRef = useRef(false);
   const sessionStatusRevisionRef = useRef(0);
+  const lastSessionEventAtRef = useRef(0);
   const goalHydrationVersionRef = useRef(0);
   // ID of the assistant message that was aborted; used to ignore its finish event
   const abortedMessageIdRef = useRef<string | null>(null);
@@ -2424,6 +2416,8 @@ export default function SessionChat({
   const scrollToBottomRafRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [readingFolder, setReadingFolder] = useState(false);
+  const pendingFolderReadsRef = useRef(0);
   const composerAddMenuButtonRef = useRef<HTMLButtonElement>(null);
   const isComposingRef = useRef(false);
 
@@ -2485,7 +2479,7 @@ export default function SessionChat({
     () => [...successfulDocAttachments, ...successfulImageAttachments],
     [successfulDocAttachments, successfulImageAttachments],
   );
-  const hasUploadingFiles = attachments.some((attachment) => attachment.status === 'uploading');
+  const hasUploadingFiles = readingFolder || attachments.some((attachment) => attachment.status === 'uploading');
   const canSend = !transport?.disabled && !sending && !hasUploadingFiles &&
     (
       !!input.trim()
@@ -3016,6 +3010,7 @@ export default function SessionChat({
       }
 
       const action = resolveSessionChatSSEAction(event, sessionId);
+      if (action.kind !== 'ignore') lastSessionEventAtRef.current = Date.now();
 
       switch (action.kind) {
         case 'ignore':
@@ -3384,6 +3379,19 @@ export default function SessionChat({
     onSseStatusChange?.(sseStatus);
   }, [sseStatus, onSseStatusChange]);
 
+  const sseStatusRef = useRef(sseStatus);
+  const pageVisible = usePageVisible();
+  const pageVisibleRef = useRef(pageVisible);
+  useEffect(() => {
+    sseStatusRef.current = sseStatus;
+    pageVisibleRef.current = pageVisible;
+  }, [sseStatus, pageVisible]);
+  /** Events are arriving: the fallback polls have nothing to recover. */
+  const streamIsLive = useCallback(() => (
+    sseStatusRef.current === 'connected'
+    && Date.now() - lastSessionEventAtRef.current < SSE_LIVE_WINDOW_MS
+  ), []);
+
   // Auto-scroll when messages update
   useEffect(() => {
     scrollToBottom();
@@ -3431,6 +3439,8 @@ export default function SessionChat({
     if (previous.draftKey === draftKey && previous.sessionId === sessionId) return;
     if (draftKey !== undefined && previous.draftKey === draftKey) return;
     attachmentScopeRef.current += 1;
+    pendingFolderReadsRef.current = 0;
+    setReadingFolder(false);
     discardAttachments();
   }, [draftKey, sessionId, discardAttachments]);
 
@@ -3453,6 +3463,8 @@ export default function SessionChat({
     abortedMessageIdRef.current = null;
     suppressStreamingUntilIdleRef.current = false;
     sessionBusyRef.current = false;
+    // Events of the previous session say nothing about this one's stream.
+    lastSessionEventAtRef.current = 0;
     sessionStatusRevisionRef.current += 1;
     statusCheckedRef.current = null;
     isAtBottomRef.current = true;
@@ -3595,12 +3607,13 @@ export default function SessionChat({
   useEffect(() => {
     if (!sessionId || (!isStreaming && !sending)) return;
     const timer = setInterval(() => {
+      if (!pageVisibleRef.current || streamIsLive()) return;
       fetchPendingQuestions(sessionId).catch((err) => {
         console.warn('[SessionChat] Failed to reconcile pending questions:', err);
       });
     }, PENDING_QUESTION_RECONCILE_MS);
     return () => clearInterval(timer);
-  }, [sessionId, isStreaming, sending, fetchPendingQuestions]);
+  }, [sessionId, isStreaming, sending, fetchPendingQuestions, streamIsLive]);
 
   // Refetch when page becomes visible again
   useEffect(() => {
@@ -3661,105 +3674,147 @@ export default function SessionChat({
   }, [setAttachments]);
 
   const uploadSelectedFiles = useCallback(async (entries: Array<{ id: string; file: File }>) => {
-    if (entries.length === 0) return;
-    try {
-      const response = await workspaceAPI.upload(
-        entries.map((entry) => entry.file),
-        WORKSPACE_UPLOAD_DEST,
-        'chat',
-      );
-      const uploaded = response.data.uploaded ?? [];
-      entries.forEach(({ id }, index) => {
-        const result = uploaded[index];
-        const attachment = attachmentsRef.current.find((item) => item.id === id);
-        // Register every returned ID, even if its chip was cancelled or the
-        // component unmounted while this batch was in flight. Dispose per item,
-        // outside React state updaters (which may be replayed or never run).
-        if (result?.uploadID) {
-          if (!uploadOwnershipRef.current.has(result.uploadID)) {
-            uploadOwnershipRef.current.set(result.uploadID, 'draft');
+    for (let offset = 0; offset < entries.length; offset += 50) {
+      const batch = entries.slice(offset, offset + 50).filter(({ id }) => (
+        attachmentsMountedRef.current && attachmentsRef.current.some((item) => item.id === id)
+      ));
+      if (batch.length === 0) continue;
+      try {
+        const response = await workspaceAPI.upload(
+          batch.map((entry) => entry.file),
+          WORKSPACE_UPLOAD_DEST,
+          'chat',
+        );
+        const uploaded = response.data.uploaded ?? [];
+        batch.forEach(({ id }, index) => {
+          const result = uploaded[index];
+          const attachment = attachmentsRef.current.find((item) => item.id === id);
+          // An image under another name is still an image: a model without
+          // vision does not take it, as it does not take one named like one.
+          const refusedImage = result?.kind === 'image' && supportsVision === false;
+          // Register every returned ID, even if its chip was cancelled or the
+          // component unmounted while this batch was in flight. Dispose per item,
+          // outside React state updaters (which may be replayed or never run).
+          if (result?.uploadID) {
+            if (!uploadOwnershipRef.current.has(result.uploadID)) {
+              uploadOwnershipRef.current.set(result.uploadID, 'draft');
+            }
+            if (!attachmentsMountedRef.current || !attachment || result.error || refusedImage) disposeUpload(result.uploadID);
           }
-          if (!attachmentsMountedRef.current || !attachment || result.error) disposeUpload(result.uploadID);
-        }
-        if (!attachmentsMountedRef.current || !attachment) return;
-        if (attachment.uploadID && attachment.uploadID !== result?.uploadID) disposeUpload(attachment.uploadID);
-        updateAttachment(id, (current) => !result || result.error || !result.uploadID ? {
-          ...current,
-          status: 'error',
-          uploadID: undefined,
-          error: result?.error || t('chat.upload.errorGeneric'),
-        } : {
-          ...current,
-          name: result.name || current.name,
-          status: 'success',
-          uploadID: result.uploadID,
-          mime: result.mime || current.file.type || 'application/octet-stream',
-          error: undefined,
+          if (!attachmentsMountedRef.current || !attachment) return;
+          if (attachment.uploadID && attachment.uploadID !== result?.uploadID) disposeUpload(attachment.uploadID);
+          updateAttachment(id, (current) => !result || result.error || !result.uploadID || refusedImage ? {
+            ...current,
+            status: 'error',
+            uploadID: undefined,
+            error: refusedImage ? t('chat.upload.imageNotSupported') : result?.error || t('chat.upload.errorGeneric'),
+          } : {
+            ...current,
+            name: current.relativePath || result.name || current.name,
+            status: 'success',
+            uploadID: result.uploadID,
+            mime: result.mime || current.file.type || 'application/octet-stream',
+            error: undefined,
+          });
         });
-      });
-    } catch (err: any) {
-      const detail = extractErrorMessage(err, t('chat.upload.errorGeneric'));
-      setAttachments((prev) => prev.map((attachment) => (
-        entries.some((entry) => entry.id === attachment.id)
-          ? { ...attachment, status: 'error', error: detail }
-          : attachment
-      )));
+      } catch (err: any) {
+        const detail = extractErrorMessage(err, t('chat.upload.errorGeneric'));
+        setAttachments((prev) => prev.map((attachment) => (
+          batch.some((entry) => entry.id === attachment.id)
+            ? { ...attachment, status: 'error', error: detail }
+            : attachment
+        )));
+      }
     }
-  }, [disposeUpload, setAttachments, updateAttachment, t]);
+  }, [disposeUpload, setAttachments, updateAttachment, supportsVision, t]);
 
-  const queueFilesForUpload = useCallback((picked: File[], { imageBlocked = false }: { imageBlocked?: boolean } = {}) => {
+  // An image goes inline once its bytes say it is one, in the type they have;
+  // a file only named like an image is uploaded so the server reads it.
+  const prepareImageAttachment = useCallback((id: string, file: File, opts?: { maxEdge?: number; quality?: number }) => {
+    sniffImageMime(file)
+      .then(async (imageMime) => {
+        if (!imageMime) {
+          updateAttachment(id, (current) => ({ ...current, isImage: false }));
+          await uploadSelectedFiles([{ id, file }]);
+          return;
+        }
+        const typed = file.type === imageMime
+          ? file
+          : new File([file], file.name, { type: imageMime, lastModified: file.lastModified });
+        const compressed = await compressImageFile(typed, opts);
+        const dataUrl = await readFileAsDataUrl(compressed);
+        setAttachments((prev) => prev.map((a) =>
+          a.id === id
+            ? { ...a, file: compressed, name: a.relativePath || compressed.name, status: 'success' as const, dataUrl, isImage: true, error: undefined }
+            : a
+        ));
+      })
+      .catch(() => {
+        setAttachments((prev) => prev.map((a) =>
+          a.id === id
+            ? { ...a, status: 'error' as const, error: t('chat.upload.errorGeneric') }
+            : a
+        ));
+      });
+  }, [setAttachments, t, updateAttachment, uploadSelectedFiles]);
+
+  const queueFilesForUpload = useCallback((picked: File[], {
+    imageBlocked = false,
+    relativePaths = new Map<File, string>(),
+  }: { imageBlocked?: boolean; relativePaths?: Map<File, string> } = {}) => {
+    if ((relativePaths.size > 0 || picked.some((file) => file.webkitRelativePath)) && picked.length > MAX_FOLDER_FILES) {
+      toast.error(t('chat.upload.folderLimit', { count: MAX_FOLDER_FILES }));
+      return;
+    }
+    const relativePath = (file: File) => relativePaths.get(file) || file.webkitRelativePath || undefined;
     const files = interceptFilesRef.current ? interceptFilesRef.current(picked) : picked;
     if (files.length === 0) return;
+    // Any file can be attached: the server reads each upload's content to
+    // decide how the model gets it and how it is previewed.
     const validDocEntries: Array<{ id: string; file: File }> = [];
     const validImageFiles: Array<{ id: string; file: File }> = [];
-    const invalidAttachments: ComposerAttachment[] = [];
-    let imageRejectedToastShown = false;
+    // Named like an image while images are not taken: the bytes decide.
+    const imageNamedEntries: Array<{ id: string; file: File }> = [];
 
     files.forEach((file, index) => {
       const id = `attachment-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`;
 
-      if (isImageFile(file)) {
+      if (looksLikeImageFile(file)) {
         if (imageBlocked || supportsVision === false) {
-          // Show a toast once for the whole batch of rejected images
-          if (!imageRejectedToastShown) {
-            imageRejectedToastShown = true;
-            toast.error(t('chat.upload.imageNotSupported'));
-          }
+          imageNamedEntries.push({ id, file });
         } else {
           validImageFiles.push({ id, file });
         }
         return;
       }
-
-      if (!allowAnyUpload && !isAllowedUploadFile(file)) {
-        invalidAttachments.push({
-          id,
-          file,
-          name: file.name,
-          status: 'error',
-          error: t('chat.upload.invalidType'),
-        });
-        return;
-      }
       validDocEntries.push({ id, file });
     });
 
-    if (invalidAttachments.length > 0) {
-      setAttachments((prev) => [...prev, ...invalidAttachments]);
-    }
-
     // Handle document uploads (server upload)
-    if (validDocEntries.length > 0) {
+    const uploadDocuments = (entries: Array<{ id: string; file: File }>) => {
+      if (entries.length === 0) return;
       setAttachments((prev) => [
         ...prev,
-        ...validDocEntries.map(({ id, file }) => ({
+        ...entries.map(({ id, file }) => ({
           id,
           file,
-          name: file.name,
+          name: relativePath(file) || file.name,
+          relativePath: relativePath(file),
           status: 'uploading' as const,
         })),
       ]);
-      void uploadSelectedFiles(validDocEntries);
+      void uploadSelectedFiles(entries);
+    };
+    uploadDocuments(validDocEntries);
+
+    // A real image is refused, with one toast for the batch; a file only
+    // named like one is uploaded like any other document.
+    if (imageNamedEntries.length > 0) {
+      void Promise.all(imageNamedEntries.map(({ file }) => sniffImageMime(file))).then((imageMimes) => {
+        if (!attachmentsMountedRef.current) return;
+        if (imageMimes.some(Boolean)) toast.error(t('chat.upload.imageNotSupported'));
+        uploadDocuments(imageNamedEntries.filter((_, index) => !imageMimes[index]));
+      });
     }
 
     // Handle image files (read as base64, no server upload)
@@ -3769,7 +3824,8 @@ export default function SessionChat({
         ...validImageFiles.map(({ id, file }) => ({
           id,
           file,
-          name: file.name,
+          name: relativePath(file) || file.name,
+          relativePath: relativePath(file),
           status: 'uploading' as const,
           isImage: true,
         })),
@@ -3778,26 +3834,9 @@ export default function SessionChat({
       // together. A 4-image drop gets a tighter cap than a single image so
       // the combined base64 body still fits inside upstream gateway limits.
       const batchOpts = batchCompressOptions(validImageFiles.length);
-      validImageFiles.forEach(({ id, file }) => {
-        compressImageFile(file, batchOpts)
-          .then((compressed) => readFileAsDataUrl(compressed).then((dataUrl) => ({ compressed, dataUrl })))
-          .then(({ compressed, dataUrl }) => {
-            setAttachments((prev) => prev.map((a) =>
-              a.id === id
-                ? { ...a, file: compressed, name: compressed.name, status: 'success' as const, dataUrl, isImage: true }
-                : a
-            ));
-          })
-          .catch(() => {
-            setAttachments((prev) => prev.map((a) =>
-              a.id === id
-                ? { ...a, status: 'error' as const, error: t('chat.upload.errorGeneric') }
-                : a
-            ));
-          });
-      });
+      validImageFiles.forEach(({ id, file }) => prepareImageAttachment(id, file, batchOpts));
     }
-  }, [t, toast, uploadSelectedFiles, supportsVision, setAttachments, allowAnyUpload]);
+  }, [t, toast, uploadSelectedFiles, supportsVision, setAttachments, prepareImageAttachment]);
 
   const handleFileSelection = useCallback((fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -3813,26 +3852,11 @@ export default function SessionChat({
       error: undefined,
     }));
     if (attachment.isImage) {
-      compressImageFile(attachment.file)
-        .then((compressed) => readFileAsDataUrl(compressed).then((dataUrl) => ({ compressed, dataUrl })))
-        .then(({ compressed, dataUrl }) => {
-          setAttachments((prev) => prev.map((a) =>
-            a.id === attachmentId
-              ? { ...a, file: compressed, name: compressed.name, status: 'success' as const, dataUrl, error: undefined }
-              : a
-          ));
-        })
-        .catch(() => {
-          setAttachments((prev) => prev.map((a) =>
-            a.id === attachmentId
-              ? { ...a, status: 'error' as const, error: t('chat.upload.errorGeneric') }
-              : a
-          ));
-        });
+      prepareImageAttachment(attachmentId, attachment.file);
     } else {
       void uploadSelectedFiles([{ id: attachment.id, file: attachment.file }]);
     }
-  }, [setAttachments, updateAttachment, uploadSelectedFiles, t]);
+  }, [prepareImageAttachment, updateAttachment, uploadSelectedFiles]);
 
   const handleRemoveAttachment = useCallback((attachmentId: string) => {
     const attachment = attachmentsRef.current.find((item) => item.id === attachmentId);
@@ -3860,12 +3884,42 @@ export default function SessionChat({
     }
   }, []);
 
-  const handleComposerDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
-    if (event.dataTransfer.files.length === 0) return;
+  const handleComposerDrop = useCallback(async (event: React.DragEvent<HTMLDivElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes('Files')) return;
     event.preventDefault();
     setIsDragOver(false);
-    handleFileSelection(event.dataTransfer.files);
-  }, [handleFileSelection]);
+    const scope = attachmentScopeRef.current;
+    const isCurrent = () => attachmentsMountedRef.current && scope === attachmentScopeRef.current;
+    let startedReading = false;
+    try {
+      const pending = readDroppedFiles(event.dataTransfer);
+      // Ordinary file drops retain their synchronous ordering with paste and
+      // host file interceptors. Only directory traversal needs an async read.
+      if (!(pending instanceof Promise)) {
+        queueFilesForUpload(pending.files);
+        return;
+      }
+      startedReading = true;
+      pendingFolderReadsRef.current += 1;
+      setReadingFolder(true);
+      const result = await pending;
+      if (!isCurrent()) return;
+      if (result.hasDirectory && result.files.length === 0) {
+        toast.error(t('chat.upload.emptyFolder'));
+        return;
+      }
+      queueFilesForUpload(result.files, { relativePaths: result.relativePaths });
+    } catch (error) {
+      if (isCurrent()) toast.error(error instanceof FolderFileLimitError
+        ? t('chat.upload.folderLimit', { count: MAX_FOLDER_FILES })
+        : t('chat.upload.folderReadError'));
+    } finally {
+      if (startedReading && isCurrent()) {
+        pendingFolderReadsRef.current -= 1;
+        setReadingFolder(pendingFolderReadsRef.current > 0);
+      }
+    }
+  }, [queueFilesForUpload, t, toast]);
 
   /**
    * Execute a slash command via the dedicated command API.
@@ -3903,6 +3957,7 @@ export default function SessionChat({
         arguments: args,
         agent: agentName,
         messageID: messageId,
+        ...(reasoningEffort ? { variant: reasoningEffort } : {}),
       });
       if (command === 'goal' && args.trim()) {
         goalHydrationVersionRef.current += 1;
@@ -3990,6 +4045,7 @@ export default function SessionChat({
       if (model) payload.model = model;
       if (options?.displayText) payload.displayText = options.displayText;
       payload.executionMode = promptExecutionMode;
+      if (reasoningEffort) payload.variant = reasoningEffort;
 
       uploadSubmission?.start();
       await client.post(`/api/session/${sessionId}/prompt_async`, payload);
@@ -4047,6 +4103,7 @@ export default function SessionChat({
         ...(model ? { model } : {}),
         ...(options?.displayText ? { displayText: options.displayText } : {}),
         executionMode: promptExecutionMode,
+        ...(reasoningEffort ? { variant: reasoningEffort } : {}),
       });
       // Acceptance transfers ownership before the queue refresh or a parent
       // callback can switch/unmount this composer.
@@ -4241,6 +4298,7 @@ export default function SessionChat({
       try {
         const result = await client.post(`/api/session/${targetSessionId}/command`, {
           command: parsed.command, arguments: parsed.args,
+          ...(reasoningEffort ? { variant: reasoningEffort } : {}),
         }, { timeout: 0 });
         if (activeControlSession.current !== targetSessionId) return;
         if (result.data.action === 'fork') {
@@ -4553,7 +4611,7 @@ export default function SessionChat({
     const controller = new AbortController();
     let pollInFlight = false;
     const timer = setInterval(async () => {
-      if (pollInFlight) return;
+      if (pollInFlight || !pageVisibleRef.current || streamIsLive()) return;
       pollInFlight = true;
       const statusRevision = sessionStatusRevisionRef.current;
       const isCurrentPoll = () => !controller.signal.aborted
@@ -4640,7 +4698,7 @@ export default function SessionChat({
       controller.abort();
       clearInterval(timer);
     };
-  }, [isStreaming, sessionId, refetch]);
+  }, [isStreaming, sessionId, refetch, streamIsLive]);
 
   // Copy text to clipboard
   const handleCopy = useCallback((text: string) => {
@@ -5304,7 +5362,6 @@ export default function SessionChat({
               ref={fileInputRef}
               type="file"
               className="hidden"
-              accept={allowAnyUpload ? undefined : FILE_INPUT_ACCEPT_ALL}
               multiple
               onChange={(event) => {
                 handleFileSelection(event.target.files);
@@ -5375,8 +5432,14 @@ export default function SessionChat({
                     )}
                   </div>
                 )}
+                {readingFolder && (
+                  <div role="status" className="flex items-center gap-2 px-3 pt-2 text-xs text-zinc-500">
+                    <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
+                    {t('chat.upload.readingFolder')}
+                  </div>
+                )}
                 {attachments.length > 0 && (
-                  <div className={`flex flex-wrap gap-2 px-3 ${nodeRef ? 'pb-2' : 'pt-2'} ${attachments.length > 0 ? '' : 'hidden'}`}>
+                  <div className={`flex max-h-40 overflow-y-auto flex-wrap gap-2 px-3 ${nodeRef ? 'pb-2' : 'pt-2'} ${attachments.length > 0 ? '' : 'hidden'}`}>
                     {attachments.map((attachment) => {
                       const isUploading = attachment.status === 'uploading';
                       const isError = attachment.status === 'error';
@@ -5438,7 +5501,7 @@ export default function SessionChat({
                             <FileText aria-hidden="true" className="w-3.5 h-3.5 flex-shrink-0" />
                           )}
                           <div className="min-w-0">
-                            <div className="truncate font-medium">{attachment.name}</div>
+                            <div className="truncate font-medium" title={attachment.name}>{attachment.name}</div>
                             {attachment.error && (
                               <div className="text-[11px] truncate">{attachment.error}</div>
                             )}
@@ -5795,6 +5858,32 @@ function AgentMentionDropdown({
 // ChatMessageBubble
 // ============================================================================
 
+// Short tags for long MIME types; others show their subtype when it is short.
+const MIME_SHORT_LABELS: Record<string, string> = {
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'DOCX',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'XLSX',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'PPTX',
+  'application/msword': 'DOC',
+  'application/vnd.ms-excel': 'XLS',
+  'application/vnd.ms-powerpoint': 'PPT',
+  'application/x-ndjson': 'JSONL',
+  'application/octet-stream': 'BIN',
+  'image/svg+xml': 'SVG',
+  'text/markdown': 'MD',
+  'text/plain': 'TXT',
+};
+
+function mimeShortLabel(mime?: string): string | undefined {
+  const base = mime?.split(';')[0].trim().toLowerCase();
+  if (!base) return undefined;
+  if (MIME_SHORT_LABELS[base]) return MIME_SHORT_LABELS[base];
+  const subtype = (base.split('/').pop() ?? '').replace(/^(x-|vnd\.)/, '').split(/[.+]/).pop() ?? '';
+  return subtype && subtype.length <= 10 ? subtype.toUpperCase() : undefined;
+}
+
+// Image types a browser draws in an <img>; other images (TIFF, HEIC) show as files.
+const RENDERABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp']);
+
 function ContextFileCard({
   sessionId,
   resourceId,
@@ -5811,7 +5900,7 @@ function ContextFileCard({
   const { t } = useTranslation('session');
   const previewUrl = resourceId ? sessionApi.contextFilePreviewUrl(sessionId, resourceId) : null;
   const downloadUrl = resourceId ? sessionApi.contextFileDownloadUrl(sessionId, resourceId) : null;
-  const label = mime?.split('/').pop()?.toUpperCase();
+  const label = mimeShortLabel(mime);
   const content = (
     <>
       <FileText aria-hidden="true" className="h-4 w-4 text-slate-500 flex-shrink-0" />
@@ -6607,7 +6696,7 @@ function ChatMessageBubbleInner({
               {fileParts.length > 0 && (
                 <div className="mb-2 flex flex-row flex-wrap items-center gap-2">
                   {fileParts.map((part, i) => {
-                    const isImage = (part.mime || '').startsWith('image/');
+                    const isImage = RENDERABLE_IMAGE_MIMES.has((part.mime || '').split(';')[0].trim().toLowerCase());
                     if (isImage && part.url) {
                       const imageUrl = getRenderableFileUrl(part.url);
                       const messageSessionId = part.sessionID || message.sessionID;

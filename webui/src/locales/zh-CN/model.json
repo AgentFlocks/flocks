@@ -122,7 +122,8 @@
     "success": "成功",
     "failed": "失败",
     "configAdminOnly": "模型配置仅管理员可修改。",
-    "noModelsMember": "请联系管理员添加模型"
+    "noModelsMember": "请联系管理员添加模型",
+    "settingsUnavailable": "没读到模型的启用状态，这里只列出已知启用的模型，请稍后刷新页面重试。"
   },
   "status": {
     "connected": "已连接",

@@ -279,7 +279,9 @@ class TestContinuationMessage:
     async def test_continuation_keeps_turn_agent_model_and_mode(self):
         """Regression: the continuation used Message.create defaults, so after
         an auto-compaction the loop saw agent "rex", the fallback model and
-        Build mode even for a plan-mode turn of another agent."""
+        Build mode even for a plan-mode turn of another agent.  The reasoning
+        effort picked for the turn is kept too: plan_exit's switch to Build
+        copies it from the newest user message."""
         session_id = "ses_continuation_turn_fields"
         model = {"providerID": "gateway", "modelID": "gpt-test"}
         user = await _user(
@@ -288,6 +290,7 @@ class TestContinuationMessage:
             agent="analyst",
             model=model,
             executionMode=SessionExecutionMode.PLAN,
+            variant="xhigh",
         )
         for _ in range(3):
             await _assistant_with_read(session_id, user.id, "r" * 200)
@@ -308,6 +311,7 @@ class TestContinuationMessage:
         assert continuation.agent == "analyst"
         assert continuation.model == model
         assert continuation.executionMode == SessionExecutionMode.PLAN
+        assert continuation.variant == "xhigh"
         parts = await Message.parts(continuation.id, session_id)
         assert parts[0].synthetic is True
         assert parts[0].metadata == {"compactionContinuation": True}

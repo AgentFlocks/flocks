@@ -9,6 +9,8 @@ export interface WorkspaceNode {
   size?: number;
   modified_at?: number;
   is_text_file?: boolean;
+  /** The type found in the file's content (session uploads); previews follow it over the name. */
+  mime_type?: string;
   editable?: boolean;
   children?: WorkspaceNode[];
   project_name?: string;
@@ -33,6 +35,8 @@ export interface UploadResult {
   name: string;
   uploadID?: string;
   mime?: string;
+  /** How the content reads (chat uploads): text, pdf, image, document, archive or binary. */
+  kind?: string;
   path?: string;
   abs_path?: string;
   size?: number;

@@ -135,9 +135,11 @@ export default function SkillPage() {
     const inventory = await loadGroupItems();
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveGroup, refreshGroupingInventory, t, false, 'skill');
   };
-  const createGroup = async (key: string, group: string) => {
+  const createGroup = async (key: string | null, group: string) => {
     const inventory = await loadGroupItems();
     if (inventory.some((item) => matchesGroup(item.group, group))) throw new Error(t('pluginGroups:validation.duplicate'));
+    // Without a first item only the name is checked: the group starts empty.
+    if (key === null) return;
     await saveGroupItems(inventory.filter((item) => item.key === key), group, saveGroup, refreshGroupingInventory, t, false, 'skill');
   };
   const changeGroup = async (from: string, to: string | null) => {
@@ -418,7 +420,7 @@ export default function SkillPage() {
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 pt-3 md:flex-row">
-        <GroupNav itemKind="skill" inventoryComplete={!loading && !error} preferenceKey="skill" {...deriveGroupNav(groupItems)} items={groupItems} selection={groupSelection} onSelect={setGroupSelection} onMove={moveGroup} onCreate={createGroup} onRename={changeGroup} onDelete={(name) => changeGroup(name, null)} {...groupDrag} />
+        <GroupNav itemKind="skill" scope="skill" inventoryComplete={!loading && !error} preferenceKey="skill" {...deriveGroupNav(groupItems)} items={groupItems} selection={groupSelection} onSelect={setGroupSelection} onMove={moveGroup} onCreate={createGroup} onRename={changeGroup} onDelete={(name) => changeGroup(name, null)} {...groupDrag} />
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex-1 overflow-y-auto px-4 py-3 max-md:px-0">
         {visibleSkills.length === 0 ? (

@@ -20,13 +20,13 @@ import contextvars
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, NamedTuple, Optional
 
 from pydantic import BaseModel, Field
 
 from flocks.hub import access as hub_access
 from flocks.hub import local
-from flocks.hub.catalog import list_catalog, load_manifest, load_taxonomy
+from flocks.hub.catalog import list_catalog, load_manifest, load_taxonomy, scene_suite
 from flocks.hub.models import HubCatalogEntry, HubFileContent, HubFileNode, HubPluginManifest
 from flocks.hub.paths import safe_relative_path
 from flocks.hub.scenes import clock
@@ -1774,6 +1774,27 @@ async def runtime_gate(
     return _STATE_CHANGING, None
 
 
+class _GateEntry(NamedTuple):
+    installed: bool
+    state: str
+    workspaceId: Optional[str]
+
+
+async def _gate_entry(suite_id: str) -> Optional[_GateEntry]:
+    """The suite the gate asks about, read as :func:`_base_entries` reads it (its catalog state and
+    its own workspace) from what that suite and its parts are read from only
+    (flocks.hub.catalog.scene_suite): the gate runs on every request a page makes.  None when the
+    catalog lists no such suite."""
+    def read() -> Optional[_GateEntry]:
+        suite = scene_suite(suite_id)
+        if suite is None:
+            return None
+        meta = scene_meta_mod.scene_meta(suite.manifest) if suite.manifest is not None else None
+        return _GateEntry(suite.state in _INSTALLED_STATES, suite.state, meta.workspaceId if meta else None)
+
+    return await asyncio.to_thread(read)
+
+
 async def _runtime_block_once(suite_id: str, workspace_id: Optional[str]) -> Optional[tuple[int, str, str]]:
     if suite_id in _RUNNING_OPERATIONS:
         return 409, "scene_busy", BUSY
@@ -1786,7 +1807,7 @@ async def _runtime_block_once(suite_id: str, workspace_id: Optional[str]) -> Opt
         # The records cannot be reached (their database down, say): not the same as none at all.
         log.warning("hub.scenes.instance_unreachable", {"suiteId": suite_id, "error": str(exc)})
         return unknown
-    entry = next((item for item in await _all_suites() if item.id == suite_id), None)
+    entry = await _gate_entry(suite_id)
     if entry is None or not entry.installed or entry.state not in _COMPLETE_STATES:
         return 409, "scene_incomplete", "场景组件不完整，请先在场景管理补全安装。"
     if instance is not None:

@@ -1,7 +1,6 @@
 import hashlib
 import json
 import os
-import ssl
 import time
 import urllib.parse
 import http.client as httplib
@@ -9,6 +8,7 @@ from typing import Any, Callable, Optional
 
 from flocks.config.config_writer import ConfigWriter
 from flocks.security import get_secret_manager
+from flocks.tool.device.tls import unverified_context
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -114,7 +114,7 @@ def _open_connection(
     is_https: bool,
 ):
     if is_https and not verify_ssl:
-        return conn_cls(host, port, context=ssl._create_unverified_context())
+        return conn_cls(host, port, context=unverified_context())
     return conn_cls(host, port)
 
 

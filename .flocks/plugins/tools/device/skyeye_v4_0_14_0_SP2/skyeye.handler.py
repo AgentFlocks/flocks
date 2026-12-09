@@ -12,6 +12,7 @@ import aiohttp
 
 from flocks.config.config_writer import ConfigWriter
 from flocks import security
+from flocks.tool.device.tls import aiohttp_ssl
 from flocks.tool.registry import ToolContext, ToolResult
 
 
@@ -248,7 +249,7 @@ async def _login(session: aiohttp.ClientSession) -> tuple[bool, dict[str, Any], 
     }
 
     try:
-        async with session.post(auth_url, headers=headers, data=form_data, ssl=verify_ssl) as response:
+        async with session.post(auth_url, headers=headers, data=form_data, ssl=aiohttp_ssl(verify_ssl)) as response:
             token_payload = await response.json(content_type=None)
             if response.status >= 400:
                 return False, {}, f"SkyEye auth failed: HTTP {response.status}"
@@ -260,7 +261,7 @@ async def _login(session: aiohttp.ClientSession) -> tuple[bool, dict[str, Any], 
         return False, {}, f"SkyEye auth failed: {token_payload}"
 
     try:
-        async with session.get(auth_url, params={"token": access_token}, ssl=verify_ssl) as response:
+        async with session.get(auth_url, params={"token": access_token}, ssl=aiohttp_ssl(verify_ssl)) as response:
             html = await response.text()
             if response.status >= 400:
                 return False, {}, f"SkyEye login session init failed: HTTP {response.status}"
@@ -299,7 +300,7 @@ async def _request_json(endpoint: str, params: dict[str, Any], api_name: str) ->
             async with session.get(
                 request_url,
                 params=request_params,
-                ssl=auth_info["verify_ssl"],
+                ssl=aiohttp_ssl(auth_info["verify_ssl"]),
             ) as response:
                 payload = await response.json(content_type=None)
                 if response.status >= 400:
@@ -371,7 +372,7 @@ async def _request_bytes(endpoint: str, params: dict[str, Any], api_name: str) -
             async with session.get(
                 request_url,
                 params=request_params,
-                ssl=auth_info["verify_ssl"],
+                ssl=aiohttp_ssl(auth_info["verify_ssl"]),
             ) as response:
                 content = await response.read()
                 content_type = response.headers.get("Content-Type")

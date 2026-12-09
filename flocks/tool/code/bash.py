@@ -34,6 +34,14 @@ log = Log.create(service="tool.bash")
 # Constants
 MAX_METADATA_LENGTH = 30_000
 DEFAULT_TIMEOUT_MS = 2 * 60 * 1000  # 2 minutes
+# Nothing outside the tool bounds a running command, so a model-chosen timeout
+# of hours kept the session spinning for hours. Longer jobs belong in the
+# background with their output redirected to a file.
+MAX_TIMEOUT_MS = 10 * 60 * 1000  # 10 minutes
+# After the shell itself has exited, output still open past this long is held
+# by background processes it started (`server &`); waiting for them would last
+# until the timeout.
+BACKGROUND_OUTPUT_GRACE_SEC = 2.0
 MAX_OUTPUT_LINES = 1000
 MAX_OUTPUT_BYTES = 100 * 1024  # 100KB
 DEFAULT_PATH = os.environ.get(
@@ -72,7 +80,9 @@ Before executing commands:
 
 Usage notes:
 - The `command` argument is required.
-- You can specify an optional timeout in milliseconds. If not specified, commands time out after {DEFAULT_TIMEOUT_MS}ms.
+- You can specify an optional timeout in milliseconds, up to {MAX_TIMEOUT_MS}ms. If not specified, commands time out after {DEFAULT_TIMEOUT_MS}ms.
+- Commands get no input (stdin is empty), so prompts fail instead of waiting. Use non-interactive flags such as `-y` or `--yes`.
+- To leave a server or other long job running, start it in its own call, in the background with its output redirected to a file, e.g. `nohup <command> > /tmp/job.log 2>&1 &`, and check the file later. If background processes still hold this tool's output when the command exits, the command's process group is stopped, which includes processes it started with their output redirected; end the command with `wait` to wait for background jobs instead.
 - It is very helpful to write a clear, concise `description` in 5-10 words.
 - Never use shell redirection/copy/move to bypass file-policy denials from `write`/`edit`/`delete` tools.
 - If the output exceeds {MAX_OUTPUT_LINES} lines or {MAX_OUTPUT_BYTES} bytes, it will be truncated and the full output will be written to a file.
@@ -161,7 +171,8 @@ Passing multiline strings to native executables:
 
 Usage notes:
 - The `command` argument is required.
-- You can specify an optional timeout in milliseconds. If not specified, commands time out after {DEFAULT_TIMEOUT_MS}ms.
+- You can specify an optional timeout in milliseconds, up to {MAX_TIMEOUT_MS}ms. If not specified, commands time out after {DEFAULT_TIMEOUT_MS}ms.
+- Commands get no input (stdin is empty), so prompts fail instead of waiting. Use non-interactive switches such as `-Confirm:$false`, `-Force` or `--yes`.
 - It is very helpful to write a clear, concise `description` in 5-10 words.
 - Do not bypass file-policy denials by using shell redirection/copy/move instead of file tools.
 - If the output exceeds {MAX_OUTPUT_LINES} lines or {MAX_OUTPUT_BYTES} bytes, it will be truncated and the full output will be written to a file.
@@ -178,14 +189,19 @@ def _build_error_message(
     timeout_ms: int,
     timed_out: bool,
     aborted: bool,
+    notes: str = "",
 ) -> str:
-    """Build a concise failure message from bash execution details."""
+    """Build a concise failure message from bash execution details.
+
+    A failed call reaches the model as this text, so the tool's notes (what to
+    do instead) are added in full after the output, which may be clipped.
+    """
     if timed_out:
-        return f"Command timed out after {timeout_ms} ms"
+        return f"Command timed out after {timeout_ms} ms{notes}"
     if aborted:
         return "Command was aborted"
 
-    output_text = output.strip()
+    output_text = (output.strip() + notes).strip()
     if output_text:
         if exit_code is not None:
             return f"Command failed with exit code {exit_code}\n\n{output_text}"
@@ -400,6 +416,7 @@ async def bash_tool(
         return ToolResult(
             success=False, error=f"Invalid timeout value: {timeout_ms}. Timeout must be a positive number."
         )
+    timeout_ms = min(timeout_ms, MAX_TIMEOUT_MS)
 
     timeout_sec = timeout_ms / 1000
 
@@ -492,6 +509,9 @@ async def _execute_host(
             )
             proc = await asyncio.create_subprocess_exec(
                 *shell_cmd,
+                # Commands must not wait on the server's own stdin: a prompt
+                # would sit there until the timeout.
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
@@ -502,6 +522,7 @@ async def _execute_host(
             log.info("bash.execute.host", {"command": command, "cwd": cwd, "shell": shell})
             proc = await asyncio.create_subprocess_shell(
                 command,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=cwd,
@@ -586,6 +607,7 @@ async def _execute_sandboxed(
         proc = await asyncio.create_subprocess_exec(
             resolve_docker_binary(),
             *docker_args,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=host_workdir,
@@ -631,6 +653,7 @@ async def _stream_output(
     spill_file = None
     timed_out = False
     aborted = False
+    background_held = False
     last_publish = [0.0, 0]  # monotonic time, kept_bytes at last publish
 
     def current_output() -> str:
@@ -710,6 +733,13 @@ async def _stream_output(
         while not ctx.aborted:
             await asyncio.sleep(0.1)
 
+    async def wait_for_held_output() -> None:
+        # proc.wait() returns only once every pipe is closed (Python 3.12), so
+        # the shell's own exit shows up in returncode first.
+        while proc.returncode is None:
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(BACKGROUND_OUTPUT_GRACE_SEC)
+
     try:
         stream_tasks = [
             asyncio.create_task(read_stream(proc.stdout)),
@@ -718,10 +748,12 @@ async def _stream_output(
         wait_task = asyncio.create_task(proc.wait())
         completion_task = asyncio.gather(wait_task, *stream_tasks)
         abort_task = asyncio.create_task(wait_for_abort())
+        held_task = asyncio.create_task(wait_for_held_output())
 
+        stopped_early = False
         try:
             done, _pending = await asyncio.wait(
-                [completion_task, abort_task],
+                [completion_task, abort_task, held_task],
                 timeout=timeout_sec,
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -729,17 +761,24 @@ async def _stream_output(
                 timed_out = True
             elif abort_task in done and ctx.aborted:
                 aborted = True
-            else:
+            elif completion_task in done:
                 completion_task.result()
+            else:
+                background_held = True
         except asyncio.TimeoutError:
             timed_out = True
+        except BaseException:
+            # Cancelled (stopping a session cancels its step) or failed while
+            # waiting: the command must not keep running after the call ends.
+            stopped_early = True
+            raise
         finally:
-            if timed_out or aborted:
+            if timed_out or aborted or background_held or stopped_early:
                 await kill_process_tree(proc)
-            for task in (completion_task, abort_task):
+            for task in (completion_task, abort_task, held_task):
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(completion_task, abort_task, return_exceptions=True)
+            await asyncio.gather(completion_task, abort_task, held_task, return_exceptions=True)
 
         # Check for abort
         if ctx.aborted and not timed_out:
@@ -780,7 +819,21 @@ async def _stream_output(
     # Build result metadata
     result_metadata = []
     if timed_out:
-        result_metadata.append(f"bash tool terminated command after exceeding timeout {timeout_ms} ms")
+        note = f"bash tool terminated command after exceeding timeout {timeout_ms} ms"
+        if timeout_ms >= MAX_TIMEOUT_MS:
+            note += (
+                " (the maximum); run longer jobs in the background with output redirected"
+                " to a file, e.g. nohup <command> > /tmp/job.log 2>&1 &, and check the file"
+            )
+        result_metadata.append(note)
+    if background_held:
+        result_metadata.append(
+            "the command exited, but background processes it started still held its output open;"
+            " bash tool stopped waiting and stopped the command's process group, which also stops"
+            " processes this command started with their output redirected. To wait for background"
+            " jobs, end the command with `wait`; to keep a process running, start it in its own call"
+            " with its output redirected to a file, e.g. nohup <command> > /tmp/job.log 2>&1 &"
+        )
     if aborted:
         result_metadata.append("User aborted the command")
     if output_truncated:
@@ -789,24 +842,27 @@ async def _stream_output(
             note += f"; full output saved to: {spill_path}"
         result_metadata.append(note)
 
-    if result_metadata:
-        output += "\n\n<bash_metadata>\n" + "\n".join(result_metadata) + "\n</bash_metadata>"
+    def clip(text: str) -> str:
+        return text[:MAX_METADATA_LENGTH] + "\n\n..." if len(text) > MAX_METADATA_LENGTH else text
 
-    # Truncate output for metadata
-    truncated_output = output
-    if len(truncated_output) > MAX_METADATA_LENGTH:
-        truncated_output = truncated_output[:MAX_METADATA_LENGTH] + "\n\n..."
+    notes = "\n\n<bash_metadata>\n" + "\n".join(result_metadata) + "\n</bash_metadata>" if result_metadata else ""
+    clipped_body = clip(output)
+    output += notes
+
+    # Truncate output for metadata; the notes stay whole (the WebUI reads them at the end).
+    truncated_output = clipped_body + notes
 
     # Determine success based on exit code
     success = exit_code == 0 if exit_code is not None else not timed_out and not aborted
     error_message = None
     if not success:
         error_message = _build_error_message(
-            output=truncated_output,
+            output=clipped_body,
             exit_code=exit_code,
             timeout_ms=timeout_ms,
             timed_out=timed_out,
             aborted=aborted,
+            notes=notes,
         )
 
     metadata = {
@@ -817,6 +873,8 @@ async def _stream_output(
         "aborted": aborted,
         **(extra_metadata or {}),
     }
+    if background_held:
+        metadata["background_stopped"] = True
     if output_truncated:
         metadata["truncated"] = True
         metadata["total_bytes"] = total_bytes

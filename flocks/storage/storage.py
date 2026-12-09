@@ -1020,14 +1020,30 @@ class Storage:
             return "/".join(key)
         return key
 
-    @classmethod
-    def _like_prefix_pattern(cls, prefix: str) -> str:
-        """Return a SQLite LIKE pattern that treats prefix chars literally."""
-        return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    @staticmethod
+    def _prefix_upper_bound(prefix: str) -> Optional[str]:
+        """The smallest string above every string that starts with ``prefix``."""
+        for index in range(len(prefix) - 1, -1, -1):
+            code = ord(prefix[index]) + 1
+            if 0xD800 <= code <= 0xDFFF:
+                code = 0xE000
+            if code <= 0x10FFFF:
+                return prefix[:index] + chr(code)
+        return None
 
     @classmethod
-    def _like_prefix_clause(cls, column: str = "key") -> str:
-        return f"{column} LIKE ? ESCAPE '\\'"
+    def _prefix_range(cls, prefix: str, column: str = "key") -> Tuple[str, Tuple[str, ...]]:
+        """WHERE clause and its parameters for keys that start with ``prefix``.
+
+        A range on the primary key rather than ``LIKE ? ESCAPE``, which SQLite
+        cannot answer from the index: every prefix read scanned the whole
+        table.  Keys compare as stored (BINARY), so the match is exact and
+        case-sensitive.
+        """
+        upper = cls._prefix_upper_bound(prefix)
+        if upper is None:
+            return f"{column} >= ?", (prefix,)
+        return f"{column} >= ? AND {column} < ?", (prefix, upper)
 
     @staticmethod
     def _marker_row_count(marker: Dict[str, Any], key: str) -> int:
@@ -1743,10 +1759,8 @@ class Storage:
                         cursor = await db.execute("DELETE FROM storage WHERE key = ?", (key,))
                         deleted += max(cursor.rowcount, 0)
                     for prefix in prefixes_to_delete:
-                        cursor = await db.execute(
-                            f"DELETE FROM storage WHERE {cls._like_prefix_clause()}",
-                            (cls._like_prefix_pattern(prefix),),
-                        )
+                        where, where_params = cls._prefix_range(prefix)
+                        cursor = await db.execute(f"DELETE FROM storage WHERE {where}", where_params)
                         deleted += max(cursor.rowcount, 0)
                     if transaction_hook is not None:
                         await transaction_hook(db)
@@ -1870,8 +1884,8 @@ class Storage:
             async def _read_keys(db_path: Path = db_path):
                 async with cls.connect(db_path) as db:
                     if prefix:
-                        query = f"SELECT key FROM storage WHERE {cls._like_prefix_clause()}"
-                        params = (cls._like_prefix_pattern(prefix),)
+                        where, params = cls._prefix_range(prefix)
+                        query = f"SELECT key FROM storage WHERE {where}"
                     else:
                         query = "SELECT key FROM storage"
                         params = ()
@@ -1904,8 +1918,8 @@ class Storage:
             async def _read_rows(db_path: Path = db_path):
                 async with cls.connect(db_path) as db:
                     if prefix:
-                        query = f"SELECT key, value FROM storage WHERE {cls._like_prefix_clause()}"
-                        params = (cls._like_prefix_pattern(prefix),)
+                        where, params = cls._prefix_range(prefix)
+                        query = f"SELECT key, value FROM storage WHERE {where}"
                     else:
                         query = "SELECT key, value FROM storage"
                         params = ()
@@ -1969,12 +1983,12 @@ class Storage:
 
         safe_offset = max(int(offset), 0)
         safe_limit = max(int(limit), 0)
-        params = (cls._like_prefix_pattern(prefix),)
+        where, params = cls._prefix_range(prefix)
 
         async def _read_page():
             async with cls.connect(db_path) as db:
                 async with db.execute(
-                    f"SELECT COUNT(*) FROM storage WHERE {cls._like_prefix_clause()}",
+                    f"SELECT COUNT(*) FROM storage WHERE {where}",
                     params,
                 ) as cursor:
                     row = await cursor.fetchone()
@@ -1986,11 +2000,11 @@ class Storage:
                 async with db.execute(
                     f"""
                     SELECT key, value FROM storage
-                    WHERE {cls._like_prefix_clause()}
+                    WHERE {where}
                     ORDER BY key
                     LIMIT ? OFFSET ?
                     """,
-                    (cls._like_prefix_pattern(prefix), safe_limit, safe_offset),
+                    (*params, safe_limit, safe_offset),
                 ) as cursor:
                     rows = await cursor.fetchall()
                 return rows, total
@@ -2073,9 +2087,8 @@ class Storage:
         async def _clear_db(db_path: Path) -> int:
             async with cls.connect(db_path) as db:
                 if prefix:
-                    query = f"DELETE FROM storage WHERE {cls._like_prefix_clause()}"
-                    params = (cls._like_prefix_pattern(prefix),)
-                    cursor = await db.execute(query, params)
+                    where, params = cls._prefix_range(prefix)
+                    cursor = await db.execute(f"DELETE FROM storage WHERE {where}", params)
                 else:
                     query = "DELETE FROM storage WHERE key != ?"
                     params = (cls._multi_db_migration_marker_key,)

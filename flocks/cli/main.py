@@ -290,6 +290,10 @@ def main_callback(
     # another account with an error that hides why), and `--help` still answers.
     if ctx.invoked_subcommand in _SERVICE_COMMANDS and _service_commands_refused():
         return
+    # Root on another account's install: the command refuses, and the logger stays
+    # out of that account's data directory (``sudo -E``) as well.
+    if ctx.invoked_subcommand in _SERVICE_COMMANDS | {"update"} and _foreign_install_owner() is not None:
+        return
     # `flocks doctor` reads only: no log file, no pruning of old logs, and it
     # still has to answer when the runtime root is the thing that is broken.
     if ctx.invoked_subcommand == "doctor":
@@ -409,6 +413,20 @@ def _service_commands_refused() -> bool:
     return local_runtime_refused()
 
 
+def _foreign_install_owner() -> Optional[str]:
+    from flocks.cli.install_owner import foreign_install_owner
+
+    return foreign_install_owner()
+
+
+def _refuse_service_command(command: str) -> None:
+    """Refuse in a managed install, and when root runs another account's install."""
+    from flocks.cli.install_owner import refuse_root_on_foreign_install
+
+    _refuse_service_command_when_managed(command)
+    refuse_root_on_foreign_install(command)
+
+
 def _handle_service_error(error: Exception) -> None:
     """Print service errors consistently."""
     console.print(f"[red]\\[flocks] error: {rich_escape(str(error))}[/red]")
@@ -433,7 +451,7 @@ def start(
     """
     Start Flocks service in daemon mode.
     """
-    _refuse_service_command_when_managed("start")
+    _refuse_service_command("start")
     try:
         config = _service_config(
             no_browser=no_browser,
@@ -455,7 +473,7 @@ def stop():
     """
     Stop Flocks service.
     """
-    _refuse_service_command_when_managed("stop")
+    _refuse_service_command("stop")
     try:
         stop_all(_service_console())
     except _service_error_types() as error:
@@ -486,7 +504,7 @@ def restart(
     Restart Flocks service. Agents must use `flocks restart --server-only`;
     bare restart stops the supervisor and terminates the running agent.
     """
-    _refuse_service_command_when_managed("restart")
+    _refuse_service_command("restart")
     try:
         if server_only:
             restart_server(_service_console())
@@ -513,7 +531,7 @@ def status():
     """
     Show Flocks service status.
     """
-    _refuse_service_command_when_managed("status")
+    _refuse_service_command("status")
     try:
         show_status(_service_console())
     except _service_error_types() as error:
@@ -530,7 +548,7 @@ def logs(
     """
     Show Flocks service logs.
     """
-    _refuse_service_command_when_managed("logs")
+    _refuse_service_command("logs")
     try:
         show_logs(_service_console(), backend=backend, webui=webui, follow=follow, lines=lines)
     except _service_error_types() as error:

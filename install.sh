@@ -27,6 +27,26 @@ has_cmd() {
   command -v "$1" >/dev/null 2>&1
 }
 
+# Owner of $1, or of the nearest directory above it that exists.
+nearest_owner() {
+  local dir="$1"
+  while [[ ! -e "$dir" && "$dir" != "/" && "$dir" != "." ]]; do
+    dir="$(dirname "$dir")"
+  done
+  ls -ld "$dir" | awk '{print $3}'
+}
+
+# `sudo bash install.sh` in your own directory installs for root: the copy would belong to root and
+# scripts/install.sh would put the flocks command and its data under root's home, so the account that
+# ran sudo could not use what it installed.
+refuse_sudo_into_own_directory() {
+  local parent
+  [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] || return 0
+  parent="$(dirname "$INSTALL_DIR")"
+  [[ "$(nearest_owner "$parent")" == "${SUDO_USER}" ]] || return 0
+  fail "Running as root through sudo in ${SUDO_USER}'s own directory (${parent}): the install would be root's (program files owned by root, the flocks command and data under root's home), so ${SUDO_USER} could not use it. Run this script as ${SUDO_USER} without sudo; it asks for sudo itself where administrator rights are needed. To install for root, run it as root from a directory root owns, such as /root or /opt."
+}
+
 cleanup() {
   if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
     rm -rf "$TMP_DIR"
@@ -167,6 +187,7 @@ main() {
   trap cleanup EXIT
   parse_args "$@"
   ensure_dependencies
+  refuse_sudo_into_own_directory
 
   TMP_DIR="$(mktemp -d)"
   archive_path="$TMP_DIR/flocks.tar.gz"
