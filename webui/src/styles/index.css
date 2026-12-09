@@ -379,10 +379,14 @@
 
 /* Inverted controls (bg-zinc-950 + dark:bg-zinc-100 dark:text-zinc-950, e.g.
    the selected preference option) keep their own light dark-mode fill: forcing
-   the surface here put their dark label on a dark background (1.7:1). */
+   the surface here put their dark label on a dark background (1.7:1).
+   Solid slate buttons and links (bg-slate-900, e.g. the sign-in and
+   change-password buttons) are left to the raised rule below, and anything
+   that names its own dark fill (dark:bg-[#46515e]) keeps it: forcing the
+   surface here made them the color of the card they sit on. */
 .dark .bg-zinc-900,
 .dark .bg-gray-900,
-.dark .bg-slate-900,
+.dark .bg-slate-900:not(button):not(a):not([class*="dark:bg-"]),
 .dark .bg-zinc-950:not(.dark\:bg-zinc-100),
 .dark .bg-gray-950,
 .dark .bg-slate-950 {
