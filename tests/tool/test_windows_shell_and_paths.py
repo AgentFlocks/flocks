@@ -41,9 +41,11 @@ class _FakeProcess:
 def _controlled_environ(monkeypatch) -> dict:
     """Run with a small known environment plus the knowledgebase credential.
 
-    Host shells inherit the server environment minus that credential. The tests
-    compare the child environment as a whole, so a failure prints it; with this
-    fixture it only ever holds test values, never a developer's or CI's.
+    Host shells inherit the server environment minus that credential, plus the
+    interpreter running Flocks (``FLOCKS_PYTHON``, for scripts that use scene
+    data). The tests compare the child environment as a whole, so a failure
+    prints it; with this fixture it only ever holds test values, never a
+    developer's or CI's. Returns what the child should see.
     """
     for name in list(bash_module.os.environ):
         monkeypatch.delenv(name)
@@ -52,7 +54,7 @@ def _controlled_environ(monkeypatch) -> dict:
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("FLOCKS_KNOWLEDGEBASE_API_TOKEN", "kb-token")
     monkeypatch.setenv("FLOCKS_KNOWLEDGEBASE_URL", "http://knowledgebase.invalid")
-    return inherited
+    return {**inherited, "FLOCKS_PYTHON": sys.executable}
 
 
 def test_get_shell_windows_prefers_powershell_variants(monkeypatch):

@@ -45,7 +45,45 @@ python3 '<Base directory>/scripts/create.py' --out '<过程目录>/scene-package
 - 页面：入口文件以页面目录里 `manifest.json` 的 `entry` 为准（新建的是 `src/index.tsx`，一个默认导出组件的 React 页面），按用户要的内容改。多页面时照它再建一个页面目录，页面 ID 以场景 ID 开头，并加进 `workspace.json` 的分区。
 - 引用能力：`plugins/components/<id>/manifest.json` 和 `component.json` 里的 `components` 要一起改，两边保持一致。
 - 配置项：`plugins/components/<id>/config.schema.json` 的 `fields`；没有配置项就保持空列表。
+- 场景要自己保存数据（记录、任务状态、缓存）：用场景数据服务，见下一节。
 - 包里不能放密钥、口令、客户数据和生产地址，凭据留到安装后的配置里填。
+
+## 数据存储
+
+场景自己的数据（记录、任务状态、缓存）一律交给场景数据服务，不要自己建 SQLite 文件，也不写 SQL。主数据库是 PostgreSQL 的环境不接收直接写 SQLite 文件的场景包，运行时也会拦下；场景数据服务在两种主数据库上用法和结果一样，代码不用改。
+
+数据是 JSON 记录，按「场景 ID、集合」存取，集合不用建，第一次写入就有：
+
+- 技能脚本、工具插件：`from flocks.scene_data import SceneData`，`db = SceneData('<场景 ID>')`。技能脚本用 Flocks 自带的 Python 运行才能 import flocks：sh 里写 `"$FLOCKS_PYTHON" '<脚本路径>'`，Windows（bash 工具在 PowerShell 里执行）写 `& $env:FLOCKS_PYTHON '<脚本路径>'`。开了 Docker 沙箱时 bash 工具在容器里执行，容器里没有 `$FLOCKS_PYTHON` 和服务地址，调不到场景数据服务：要存数据的逻辑放进工具插件或工作流节点。
+- 页面后端（页面目录下的 `api/handlers.py`，只能 import 标准库）：`db = ctx.services.scene_data.scene('<场景 ID>')`；错误类也从它上面取，如 `except ctx.services.scene_data.Conflict:`。
+- 工作流的 python 节点：全局的 `scene_data`，场景 ID 作第一个参数，如 `scene_data.insert('<场景 ID>', 'events', {...})`。
+
+```python
+rid = db.insert('campaigns', {'name': 'Q4 演练', 'status': 'draft'})   # 传列表一次最多 1000 条
+db.update('campaigns', rid, set={'status': 'running'}, inc={'sent': 1})
+rows = db.find('campaigns', {'status': 'running', 'targets': {'gte': 100}}, order_by='-_created_at', limit=20)
+n = db.count('campaigns', {'status': 'running'})
+db.upsert('settings', {'id': 'mode', 'value': 'replay'})
+db.delete_many('campaigns', {'status': 'done'})
+```
+
+另有 get、update_many、delete、batch（几个调用放进一个事务，要么全做要么全不做；回答超过上限时整批不做、抛 TooLarge，上限默认 64 MiB，工作流节点里约 1.25 MiB，工作流调低隔离节点的 RPC 上限 process_rpc_max_response_bytes 时随之变小）、collections，count 可以带 group_by。条件里直接给值是等于，运算符有 eq、ne、gt、gte、lt、lte、in、nin、contains、icontains、starts_with、has（列表含某个元素）、exists，`$or` 表示或；字段可以写点号路径，如 `asset.owner`。id、`_created_at`、`_updated_at` 由服务维护，别的字段不能以 `_` 开头；整数不能超出 64 位范围，更大的数自己转成字符串再存。出错抛 SceneDataError 的子类（InvalidArgument、Conflict、TooLarge、Unavailable 等），`str(err)` 以错误码开头，如 `conflict: ...`；工作流里隔离运行的节点收到的是 RuntimeError，消息同样以错误码开头。完整规则见《Flocks 场景套件规范》第 12 章。
+
+旧场景已有的 SQLite 文件用导入命令搬进来：`"$FLOCKS_PYTHON" -m flocks.scene_data import '<场景 ID>' '<文件.db>'`，每张表变成一个集合。
+
+改完代码先跑一遍检查，它列出代码自己写 SQLite 文件的地方（error，要改）：
+
+```sh
+"$FLOCKS_PYTHON" -m flocks.scene_data check '<path>'
+```
+
+Windows 上：
+
+```powershell
+& $env:FLOCKS_PYTHON -m flocks.scene_data check '<path>'
+```
+
+打包进来但不在 Flocks 里运行、自己带 SQLite 文件的程序（比如发到别的机器上跑的采集端），在文件前 20 行写 `# scene-data: standalone`，检查只提醒、不拦。
 
 ## 4. 提交检查
 
@@ -56,7 +94,7 @@ scene_package action="submit" path="<path>"
 手边没有 scene_package 时先用 tool_search 搜 `scene_package` 加载它（它只在企业版里有）。
 
 - 通过：请用户点卡片上的「安装」；装好后场景在场景管理和 SOC 菜单里能看到，有页面的从顶栏或菜单打开。
-- 没通过：按返回的问题改 `path` 里的文件，再 submit，直到通过。不要让用户自己改文件或重新上传。
+- 没通过：按返回的问题改 `path` 里的文件，再 submit，直到通过。不要让用户自己改文件或重新上传。报「不能再用自己的 SQLite 文件保存数据」的，按上一节改成场景数据服务。
 - 提示同 ID 的场景已经存在：换一个 `--id` 重新生成；要做已装场景的新版本，把 index.json、两个 manifest.json 和 workspace.json 里的 version 一起改成新版本号再 submit，然后请用户到场景管理里这个场景的版本页确认更新。
 - 只做计划的会话不能 submit，请用户切到执行后再提交；沙箱里运行的会话也不能 submit，请用户换一个不在沙箱里的会话。
 

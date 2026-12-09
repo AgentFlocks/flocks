@@ -1174,7 +1174,7 @@ async def delete_suite(suite_id: str, user: Any) -> None:
     and, with the suite's operation claimed and its lock held (no install, update or uninstall
     runs on it meanwhile), no copy of it is installed.  What the scene manager keeps of it goes as
     after an uninstall: an instance left behind is removed, its configuration archive and
-    operation records stay.
+    operation records stay.  The records it kept in the scene data service are deleted.
     """
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
@@ -1198,9 +1198,34 @@ async def delete_suite(suite_id: str, user: Any) -> None:
             if not deleted:
                 raise SceneError(409, NOT_DELETABLE, "scene_not_deletable")
             await store.delete_instance(suite_id)
+            await _drop_scene_data(suite_id)
     finally:
         release_operation(suite_id, operation_id)
     await notify_changed(suite_id, "delete", named=named)
+
+
+async def _drop_scene_data(suite_id: str) -> None:
+    """The records the deleted scene kept in the scene data service go too (卸载并删除; an uninstall
+    keeps them).  The scene is already gone when this runs: a failure is logged, not raised."""
+    from flocks.scene_data import client as scene_data_client
+    from flocks.scene_data.protocol import SceneDataError, check_scene, drop_scene
+
+    try:
+        check_scene(suite_id)
+    except SceneDataError:
+        return  # not an id the service takes: nothing was kept under it
+    data_store = scene_data_client.local_store()
+    if data_store is None:
+        log.warning("hub.scenes.scene_data_not_dropped", {
+            "suiteId": suite_id, "error": "the scene data service is not running",
+        })
+        return
+    try:
+        deleted = await asyncio.to_thread(drop_scene, data_store, suite_id)
+    except Exception as exc:
+        log.warning("hub.scenes.scene_data_not_dropped", {"suiteId": suite_id, "error": str(exc)})
+        return
+    log.info("hub.scenes.scene_data_dropped", {"suiteId": suite_id, "records": deleted})
 
 
 def _installed_version(suite_id: str) -> Optional[str]:

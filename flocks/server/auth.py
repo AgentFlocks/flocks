@@ -57,6 +57,9 @@ PUBLIC_PATHS = frozenset({
     "/auth/login",
     "/auth/bootstrap-status",
     "/auth/bootstrap-admin",
+    # The scene data service answers only the token it makes at every start
+    # (flocks.scene_data.server), which processes the server starts inherit.
+    "/api/scene-data/rpc",
 })
 
 # The TUI-prefixed auth paths are public only for the verb that implements
@@ -69,6 +72,7 @@ PUBLIC_PATH_METHODS: dict[str, frozenset[str]] = {
     "/auth/login": frozenset({"POST", "OPTIONS"}),
     "/auth/bootstrap-admin": frozenset({"POST", "OPTIONS"}),
     "/auth/bootstrap-status": frozenset({"GET", "HEAD", "OPTIONS"}),
+    "/api/scene-data/rpc": frozenset({"POST"}),
 }
 
 # Static asset prefixes never require auth (WebUI / favicon / etc.)

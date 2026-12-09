@@ -337,7 +337,7 @@ Use `api/handlers.py` for server-side page logic:
 ```python
 async def get_stats(ctx, request):
     # ctx exposes trusted server-side helpers such as:
-    # ctx.user, ctx.page_id, ctx.secrets, ctx.logger
+    # ctx.user, ctx.page_id, ctx.secrets, ctx.logger, ctx.services.scene_data
     return {
         "open": 12,
         "critical": 3,
@@ -359,6 +359,45 @@ Implementation expectations for the runtime:
 - Secrets are read server-side through `ctx.secrets`, limited to the ids listed under `secrets` in `api/routes.yaml`; never return secrets to the page.
 - Watcher should monitor `api/routes.yaml` and `api/*.py`; API changes should hot-reload without restarting Flocks.
 - API runtime errors should be visible in page diagnostics (for example `dist/meta.json` or a dedicated API meta file).
+
+### Keeping Page Data
+
+A page backend that keeps data of its own (records, settings, job state) uses the scene data service through `ctx.services.scene_data`, never a SQLite file it opens itself and never SQL: where the main database is PostgreSQL, page code opening a SQLite file is refused at run time, and a scene package doing it is refused at upload. The service behaves the same on both main databases.
+
+Data is JSON records kept per scene and collection; a collection needs no setup. `ctx.services.scene_data.scene("<scene id>")` gives that scene's calls (use the scene's id; a page outside a scene: any id of lowercase letters, digits and hyphens, such as its page id). Handlers import only the standard library, so the error classes come from the same object: `except ctx.services.scene_data.Conflict`. An error a handler does not catch reaches the browser only as a 500 "page api execution failed". Calls block while the database answers: make them in a plain `def` handler (it runs in a worker thread) or through `asyncio.to_thread` from an `async def` one.
+
+```python
+import asyncio
+
+SCENE = "my-scene"
+
+
+def _db(ctx):
+    return ctx.services.scene_data.scene(SCENE)
+
+
+async def add_note(ctx, request):
+    body = await request.json()
+    record = {"text": str(body.get("text", "")), "status": "open"}
+    return {"ok": True, "id": await asyncio.to_thread(_db(ctx).insert, "notes", record)}
+
+
+def list_notes(ctx, request):
+    db = _db(ctx)
+    notes = db.find("notes", {"status": "open"}, order_by="-_created_at", limit=50, fields=["text", "status"])
+    return {"notes": notes, "total": db.count("notes")}
+
+
+def close_note(ctx, request):
+    db = _db(ctx)
+    try:
+        changed = db.update("notes", request.query_params.get("id", ""), set={"status": "closed"})
+    except db.InvalidArgument as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": changed is not None}
+```
+
+The calls: `insert` (a record, or a list of up to 1000; returns the id or the ids), `get`, `find` (`where`, `order_by` such as `"-score"`, `limit` up to 1000, `offset`, `fields`), `count` (with `group_by` to count per value), `update` (`set`, `unset`, `inc`, and a `where` the record must match), `update_many`, `upsert` (a whole record with its `id`), `delete`, `delete_many`, `batch` (several calls in one transaction), `collections`. A `where` is `{"field": value}` for equality or `{"field": {"gte": 60}}`; the operators are `eq ne gt gte lt lte in nin contains icontains starts_with has exists`, `"$or": [...]` matches any of its branches, and a dotted path walks nested objects. The service keeps each record's `id`, `_created_at` and `_updated_at`; other fields may not start with `_`. `"$FLOCKS_PYTHON" -m flocks.scene_data check <page dir>` (on Windows, where the bash tool runs PowerShell: `& $env:FLOCKS_PYTHON -m flocks.scene_data check <page dir>`) lists code that still opens SQLite files before the page ships.
 
 ### Call from Page Code
 
