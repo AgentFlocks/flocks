@@ -210,6 +210,22 @@ async def _serving_lifespan(app: FastAPI):
     
     # Initialize storage
     await _run_startup_phase(log, "storage.init", Storage.init)
+    # The scene data service (flocks.scene_data): scenes keep their records
+    # there, on whichever database this installation uses.  Where that is not
+    # SQLite, plugin code may not keep data in SQLite files of its own
+    # (flocks.scene_data.guard).  A start that cannot set these up still
+    # serves; the checks before install still apply.
+    from flocks.scene_data import guard as scene_data_guard
+    from flocks.scene_data import server as scene_data_server
+
+    for phase, step in (
+        ("scene_data.install", scene_data_server.install),
+        ("scene_data.guard", scene_data_guard.install),
+    ):
+        try:
+            await _run_startup_phase(log, phase, step)
+        except Exception as exc:
+            log.error(f"{phase}.failed", {"error": str(exc)})
     # Let flocks.session.ownership abort the sessions this process runs.
     from flocks.server.routes.session import install_remote_abort_handler
 
@@ -1464,6 +1480,7 @@ from flocks.server.routes.license import router as license_router
 from flocks.server.routes.enterprise_upgrade import router as enterprise_upgrade_router
 from flocks.server.routes.webui import router as webui_pages_router
 from flocks.server.routes.contracts import router as contracts_router
+from flocks.scene_data.server import router as scene_data_router
 # Original routes with /api/ prefix
 app.include_router(health_router, prefix="/api", tags=["Health"])
 app.include_router(public_health_router, tags=["Health"])
@@ -1533,6 +1550,8 @@ app.include_router(notifications_router, prefix="/api/notifications", tags=["Not
 app.include_router(device_router, prefix="/api/devices", tags=["Device"])
 app.include_router(webui_pages_router, prefix="/api", tags=["WebUI"])
 app.include_router(contracts_router, prefix="/api", tags=["AccessContracts"])
+# The scene data service, for processes holding its token (flocks.scene_data.server)
+app.include_router(scene_data_router, prefix="/api", tags=["SceneData"])
 
 # ============================================================
 # TUI Compatible Routes (without /api/ prefix)

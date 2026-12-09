@@ -478,6 +478,10 @@ async def _execute_host(
     env = os.environ.copy()
     env.pop("FLOCKS_KNOWLEDGEBASE_API_TOKEN", None)
     env.pop("FLOCKS_KNOWLEDGEBASE_URL", None)
+    # The interpreter running Flocks: a skill's script run with "$FLOCKS_PYTHON"
+    # can import flocks (scene data: from flocks.scene_data import SceneData).
+    # FLOCKS_SCENE_DATA_URL / _TOKEN stay: they are how such a script reaches it.
+    env["FLOCKS_PYTHON"] = sys.executable
     if sys.platform == "win32":
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
