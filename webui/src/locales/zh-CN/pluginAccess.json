@@ -1,0 +1,521 @@
+{
+  "level": {
+    "view": "可见",
+    "use": "可使用",
+    "edit": "可编辑",
+    "deny": "不可见",
+    "none": "无权限",
+    "denyExplicit": "不可见（显式屏蔽）"
+  },
+  "ownership": {
+    "official": "官方",
+    "personal": "个人",
+    "mine": "我",
+    "someone": "成员",
+    "personalTip": "{{owner}} 的个人插件"
+  },
+  "scope": {
+    "all": "全员",
+    "some": "指定用户组或同事",
+    "none": "暂不开放",
+    "onlyMe": "只有我",
+    "onlyOwner": "只有所有者",
+    "nobody": "暂不开放",
+    "deniedTip": "对 {{who}} 不可见",
+    "inactive": "（停用）",
+    "inactiveTip": "{{who}} 已停用，这条授权暂不生效",
+    "notOpened": "暂未开放",
+    "roleTip": "按系统角色授权",
+    "groupTip": "按用户组授权",
+    "userTip": "个人直授",
+    "denyTip": "显式屏蔽（不可见，优先级高于普通授予）",
+    "disabledTip": "用户组已停用，授权暂不生效",
+    "disabled": "{{name}}（停用）",
+    "selfOnly": "仅自己可见"
+  },
+  "types": {
+    "skill": "技能",
+    "agent": "智能体",
+    "tool": "工具",
+    "device": "设备接入",
+    "workflow": "工作流",
+    "webui": "页面",
+    "component": "场景套件"
+  },
+  "dialog": {
+    "title": "谁能用「{{name}}」",
+    "shareTitle": "共享「{{name}}」",
+    "close": "关闭",
+    "cancel": "取消",
+    "save": "保存",
+    "submit": "提交审批",
+    "saved": "已保存",
+    "submitted": "已提交审批",
+    "submittedHint": "管理员通过后生效，进度在「系统配置 → 权限审批」里看。",
+    "readOnly": "你可以使用这个插件，但不能修改谁能用它。",
+    "whoCanUse": "谁能用",
+    "everyoneCan": "全员",
+    "editAlso": "另外 {{names}} 可编辑",
+    "someTitle": "开放给",
+    "someEmpty": "还没选人，在下面添加用户组或同事。",
+    "denyTitle": "对这些人不可见",
+    "denyHint": "不可见优先于其他授权：这些人在列表里看不到它，运行时也调用不了。",
+    "hasCode": "含代码",
+    "codeNotice": "这个插件带可执行代码，开放之前确认来源可信。",
+    "codeNoticeOwner": "这个插件带可执行代码：共享给新的人要管理员审批，别人只能使用、不能编辑。",
+    "highRiskAll": "这是高风险插件，开放给全员之前确认每个人都需要它。",
+    "dependsNotice": "它调用的技能、工具和子智能体在运行时随它一起放行，不用另外开放。",
+    "noteLabel": "申请说明",
+    "notePlaceholder": "说明为什么要开放给这些人（选填）",
+    "pendingRequests": "有 {{count}} 条和它有关的申请待处理。",
+    "goApprovals": "去审批清单",
+    "addGroup": "添加用户组",
+    "hideGroup": "选择要屏蔽的用户组",
+    "addColleague": "添加同事",
+    "hideColleague": "选择要屏蔽的同事",
+    "noGroups": "还没有用户组",
+    "groupsAllAdded": "用户组都已加上",
+    "groupOption": "{{name}}（{{count}} 人）",
+    "inactive": "已失效",
+    "levelOf": "{{name}} 的权限",
+    "remove": "移除 {{name}}"
+  },
+  "preview": {
+    "after": "保存后 {{count}}/{{total}} 名成员能用",
+    "afterApproval": "审批通过后 {{count}}/{{total}} 名成员能用",
+    "gain": "新增：{{names}}",
+    "lose": "失去：{{names}}",
+    "unchanged": "能用的人不变",
+    "adminsNote": "管理员不受这里的设置限制。",
+    "namesMore": "{{names}} 等 {{count}} 人"
+  },
+  "transfer": {
+    "open": "转移所有权",
+    "title": "把所有权转给同事",
+    "hint": "对方接受后插件归对方所有，你不再能编辑它；现有的共享范围不变。",
+    "to": "选择接收人",
+    "notePlaceholder": "留言（选填）",
+    "send": "发出转移",
+    "sent": "已发给 {{name}}，对方接受后生效"
+  },
+  "request": {
+    "title": "申请使用 · {{name}}",
+    "hint": "管理员通过后你就能使用它。",
+    "reason": "申请理由",
+    "reasonPlaceholder": "说明业务用途...",
+    "send": "提交申请",
+    "sent": "已提交使用申请，已推送管理员通知铃铛",
+    "sentHint": "管理员处理后，结果在「系统配置 → 权限审批」里看。",
+    "subtitle": "提交后将实时推送管理员顶部通知铃铛"
+  },
+  "install": {
+    "title": "安装插件并设置可用范围 · {{name}}",
+    "whoCanUse": "装好后谁能用",
+    "all": "全员",
+    "allHint": "所有成员都能使用",
+    "groups": "指定用户组",
+    "groupsHint": "只有选中的用户组能使用",
+    "none": "暂不开放",
+    "noneHint": "只有管理员能用，之后再开放",
+    "noGroups": "还没有用户组，可以先选「暂不开放」，建好组后再开放。",
+    "confirm": "确认安装",
+    "highRisk": "高风险插件默认暂不开放，确认需要再开放给其他人。",
+    "suiteNote": "套件里的技能、工具和智能体使用同样的开放范围。",
+    "subtitle": "一步完成安装与授权，避免装完还要二次进入抽屉配置",
+    "options": {
+      "all": {
+        "name": "安装后对「全员（全部角色）」开放可使用",
+        "hint": "所有成员装完即可在插件广场和 Rex 对话中调用"
+      },
+      "role_member": {
+        "name": "按角色授权：所有「普通成员角色」可使用",
+        "hint": "按系统角色统一开放，新入职普通成员自动继承"
+      },
+      "groups": {
+        "name": "按用户组定向开放（业务隔离）",
+        "hint": "仅勾选的启用用户组可使用"
+      },
+      "none": {
+        "name": "暂不开放（仅管理员可见与验证）",
+        "hint": "严格白名单模式，后续再按需授权"
+      }
+    },
+    "pickGroups": "勾选目标用户组"
+  },
+  "batch": {
+    "title": "批量编辑权限（已选 {{count}} 个插件）",
+    "subtitle": "可批量配置可见 / 可使用 / 可编辑，或设为「不可见」对指定角色或用户组显式屏蔽",
+    "revokeTitle": "批量撤销授权（已选 {{count}} 个插件）",
+    "revokeSubtitle": "移除指定角色或用户组在这批插件上的直接授权，不影响其他有效授权来源",
+    "subject": "目标对象（角色或用户组）",
+    "revokeSubject": "选择要撤销的对象（角色或用户组）",
+    "subjectPlaceholder": "选择对象",
+    "groups": "按用户组",
+    "colleagues": "同事",
+    "level": "权限档位",
+    "levels": {
+      "deny": "不可见（显式屏蔽，优先于其他授权）",
+      "view": "可见",
+      "use": "可使用（推荐默认）",
+      "edit": "可编辑（不可编辑的插件自动落为可使用）"
+    },
+    "conflict": "冲突处理模式",
+    "onlyWiden": "仅追加 / 提权（防误降级）",
+    "onlyWidenHint": "若目标已有更高档位则保留不变",
+    "denyTitle": "显式屏蔽说明：",
+    "denyWarning": "选择「不可见」将直接覆盖该对象在所选 {{count}} 个插件上的既有权限配置，且优先级高于「全员」等其他角色授予。",
+    "revokeHits": "当前已选插件中，有 <strong>{{count}}</strong> 个存在该对象的直接授权记录，确认后将立即移除并实时重算。",
+    "run": {
+      "open": "应用批量权限",
+      "deny": "应用批量屏蔽",
+      "revoke": "确认批量撤销（{{count}}）"
+    },
+    "done": "已修改 {{changed}} 个插件",
+    "skipped": "跳过 {{count}} 个（个人插件或不允许的权限）",
+    "roles": "按系统角色",
+    "replace": "覆盖为选定档位",
+    "replaceHint": "可能将已有高权限插件降级",
+    "doneOpen": "批量编辑权限完成：更新 {{changed}} 个",
+    "donePreserved": "批量编辑权限完成：更新 {{changed}} 个，保留更高权限 {{count}} 个",
+    "doneDeny": "批量屏蔽完成：已对 {{changed}} 个插件设为「不可见」",
+    "doneRevoke": "已从 {{changed}} 个插件撤销该对象授权"
+  },
+  "panel": {
+    "title": "权限审批",
+    "description": "统一处理插件全员共享审批、使用权申请与所有权转移，与右上角全局通知实时同步"
+  },
+  "requests": {
+    "title": "审批清单",
+    "total": "共 {{count}} 条",
+    "pendingCount": "待处理 {{count}}",
+    "filterLabel": "按状态筛选",
+    "filter": {
+      "all": "全部状态（{{count}}）",
+      "pending": "仅待处理（{{count}}）",
+      "done": "已处理（{{count}}）"
+    },
+    "empty": "暂无符合条件的审批记录",
+    "columns": {
+      "plugin": "插件",
+      "kind": "申请类型",
+      "who": "发起人 / 对象",
+      "note": "申请说明",
+      "status": "状态",
+      "time": "时间",
+      "actions": "操作"
+    },
+    "kind": {
+      "use": "使用权申请",
+      "share": "共享审批",
+      "shareAll": "全员共享审批",
+      "transfer": "所有权转移"
+    },
+    "status": {
+      "pending": "待审批",
+      "approved": "已通过",
+      "rejected": "已驳回",
+      "invalid": "已失效",
+      "cancelled": "已撤回"
+    },
+    "transferStatus": {
+      "pending": "待接收",
+      "approved": "已完成交接",
+      "rejected": "已拒绝",
+      "invalid": "已失效",
+      "cancelled": "已撤回"
+    },
+    "sharesKept": "（延续有效共享：{{count}} 条）",
+    "waiting": "等待管理员审批",
+    "waitingFor": "等待 {{name}} 确认",
+    "closed": "已归档",
+    "approve": "通过",
+    "reject": "驳回",
+    "accept": "确认接收",
+    "refuse": "拒绝",
+    "cancel": "撤回",
+    "done": {
+      "approve": "已通过",
+      "reject": "已驳回",
+      "accept": "已确认接收，插件现在归你",
+      "refuse": "已拒绝接收",
+      "invalid": "申请已失效，没有授权",
+      "cancel": "已撤回"
+    },
+    "failed": "操作失败"
+  },
+  "groups": {
+    "hintAdmin": "用户组用来批量开放插件。停用后组内授权暂停，启用后恢复。",
+    "hintMember": "你所在的用户组，以及开放给这些组的插件。",
+    "create": "新建用户组",
+    "createTitle": "新建用户组",
+    "editTitle": "编辑「{{name}}」",
+    "emptyAdmin": "还没有用户组",
+    "emptyMember": "你还不在任何用户组里",
+    "disabled": "已停用",
+    "members": "{{count}} 人",
+    "plugins": "{{count}} 个插件",
+    "edit": "编辑",
+    "enable": "启用",
+    "disable": "停用",
+    "delete": "删除",
+    "disableTitle": "停用「{{name}}」？",
+    "disableImpact": "组内 {{members}} 人将暂时失去这个组在 {{plugins}} 个插件上的授权，重新启用后恢复。",
+    "deleteTitle": "删除「{{name}}」？",
+    "deleteImpact": "这个组在 {{plugins}} 个插件上的授权会一并清除（组内 {{members}} 人），删除后不能恢复。",
+    "enabledDone": "已启用",
+    "disabledDone": "已停用",
+    "deletedDone": "已删除",
+    "failed": "操作失败",
+    "noPlugins": "还没有开放给这个组的插件",
+    "name": "名称",
+    "description": "说明",
+    "membersTitle": "成员（已选 {{count}} 人）",
+    "searchMembers": "搜索成员",
+    "noUsers": "没有匹配的账号",
+    "admin": "管理员"
+  },
+  "chip": {
+    "noEdit": "你没有这个插件的编辑权限"
+  },
+  "roles": {
+    "all": "全员（全部角色）",
+    "admin": "管理员角色",
+    "member": "普通成员角色",
+    "short": {
+      "all": "全员",
+      "admin": "角色: 管理员",
+      "member": "角色: 普通成员"
+    }
+  },
+  "hub": {
+    "title": "插件广场",
+    "description": "浏览、安装与管理官方和个人插件，统一按角色与用户组控制可见及使用边界",
+    "search": "搜索插件名称、描述、标签或作者...",
+    "scopeColumn": "授权范围（角色 / 用户组）",
+    "myAccess": "我的权限",
+    "subjectRow": "授权对象",
+    "ownershipRow": "归属",
+    "official": "官方",
+    "personal": "个人插件",
+    "notOpened": "未授权",
+    "showing": "显示 {{start}}-{{end}} / 共 {{total}} 个插件",
+    "empty": "没有符合当前筛选条件的插件，点击「清空」可恢复全部列表。",
+    "clear": "清空（{{count}}）",
+    "moreFilters": "更多筛选",
+    "moreFiltersPicked": "更多筛选（已选 {{count}}）",
+    "lessFilters": "收起筛选",
+    "sortAsc": "点击按升序排序",
+    "sortDesc": "当前升序，点击切降序",
+    "sortNone": "当前降序，点击恢复默认顺序"
+  },
+  "actions": {
+    "grant": "授权",
+    "grantTip": "管理角色与用户组授权",
+    "grantPersonalTip": "查看并管控共享范围",
+    "share": "共享",
+    "shareTip": "共享与授权给角色、用户组或同事",
+    "use": "去使用",
+    "request": "申请使用",
+    "requested": "已申请"
+  },
+  "drawer": {
+    "tabs": {
+      "overview": "概览",
+      "flow": "流程图",
+      "files": "文件",
+      "deps": "依赖",
+      "access": "访问授权",
+      "share": "共享与所有权",
+      "versions": "版本"
+    },
+    "tabsLabel": "插件详情页签",
+    "close": "关闭",
+    "official": "官方",
+    "personal": "个人插件",
+    "id": "ID",
+    "typeOwnership": "类型 / 归属",
+    "tag": "Tag",
+    "useCase": "使用场景",
+    "trust": "信任等级 / 维护方",
+    "manifest": "Manifest",
+    "suiteItems": "套件内容（Suite items）",
+    "myAccess": "你的当前生效权限：",
+    "riskTitle": "运行权限与风险声明（Manifest）",
+    "riskHint": "声明插件运行时访问网络、设备或沙箱的系统能力（与「访问授权（谁能用）」分开管理）。",
+    "risk": {
+      "low": "低风险",
+      "medium": "中风险",
+      "high": "高风险",
+      "unknown": "未声明风险"
+    },
+    "perm": {
+      "network": "network",
+      "shell": "shell",
+      "filesystem": "filesystem: {{value}}",
+      "tool": "tool: {{name}}",
+      "none": "未声明额外系统能力"
+    },
+    "flowTitle": "Workflow 可视化流程图（节点实时标注当前账号对依赖插件的权限态）",
+    "flowNode": {
+      "granted": "已获权限 · {{level}}",
+      "missing": "依赖未获使用权（{{level}}）",
+      "builtin": "内置节点",
+      "dynamic": "运行时按调用逐次检查权限"
+    },
+    "filesTitle": "插件包文件",
+    "selectFile": "点击左侧文件查看详情",
+    "bytes": "{{path}} · {{size}} bytes",
+    "localFiles": "个人插件不在插件广场的文件里，到对应能力页查看和修改。",
+    "openLocal": "打开所在页面",
+    "depsTitle": "依赖插件状态与你的当前权限（授权此插件时可一键补齐依赖使用权）",
+    "depAccess": "你的权限：{{level}}",
+    "noDeps": "没有依赖其他插件",
+    "loading": "加载中…",
+    "loadFailed": "读取失败：{{message}}",
+    "states": {
+      "available": "可安装",
+      "installed": "已安装",
+      "partial": "待补全",
+      "updateAvailable": "可更新",
+      "incompatible": "不兼容",
+      "broken": "异常",
+      "localOnly": "仅本地"
+    }
+  },
+  "access": {
+    "ownerBanner": "<strong>所有者：{{owner}}</strong>（天然拥有可使用与编辑权）。点击「添加授权对象」即可共享给指定同事、用户组或系统角色；普通成员向「全员」共享将推送管理员审批。",
+    "officialBanner": "同时支持<strong>按系统角色授权</strong>（快速基线）与<strong>按用户组授权</strong>（业务隔离）；多条授予自动取最高档位，管理员显式设置的「不可见」优先生效。",
+    "configured": "已配置授权（{{count}} 条）",
+    "manageRoles": "管理角色与用户组",
+    "transfer": "转移所有权",
+    "add": "添加授权对象",
+    "sections": {
+      "role": "按系统角色授权",
+      "group": "按用户组授权",
+      "user": "指定成员直授"
+    },
+    "covered": "当前覆盖 {{count}} 名启用成员",
+    "byDefault": "还没有单独设置过，默认全员可使用",
+    "empty": "暂未向任何角色或用户组开放",
+    "inactive": "已停用",
+    "revoke": "撤销",
+    "revokeOf": "撤销 {{name}}",
+    "levelOf": "{{name}} 的权限档位",
+    "editDisabled": "可编辑（不可编辑）",
+    "saved": "授权已保存",
+    "tierChanged": "已调整为「{{level}}」",
+    "revoked": "已撤销该条授权",
+    "submitted": "已提交共享审批，管理员通知铃铛已更新",
+    "pendingShare": "有 {{count}} 条共享申请等待管理员审批，通过后生效。",
+    "pendingShareLocked": "有 {{count}} 条共享申请在等管理员审批，审批前不能再改共享；要改的话先到「权限审批」撤回这条申请。",
+    "readOnly": "你可以使用这个插件，但不能修改谁能用它。"
+  },
+  "addGrant": {
+    "title": "添加授权对象 · {{name}}",
+    "subtitle": "可按系统角色做快速基线授权，或按用户组做业务隔离授权",
+    "target": "1. 选择授权对象（角色 / 用户组 / 同事）",
+    "roles": "按系统角色（快速基线）",
+    "groups": "按用户组（业务隔离）",
+    "users": "指定同事（个人直授）",
+    "roleOption": "{{name}}（当前 {{count}} 人）",
+    "groupOption": "{{name}}（{{count}} 人）",
+    "groupDisabledOption": "{{name}}（已停用）（{{count}} 人）",
+    "approvalHint": "个人插件开放给「全员」将自动提交审批单并推送管理员通知铃铛。",
+    "codeHint": "这个插件会运行代码，共享给新对象要管理员审批。",
+    "tierAdmin": "2. 选择权限档位（四档单选，支持显式不可见）",
+    "tierMember": "2. 选择权限档位（三档递进单选，默认可使用）",
+    "tiers": {
+      "deny": {
+        "name": "不可见（显式屏蔽）",
+        "desc": "对该对象隐藏此插件并禁止调用，优先级高于同插件上的其他角色或全员授予"
+      },
+      "view": {
+        "name": "可见",
+        "desc": "可在列表中发现并查看详情，无法在对话或工作流中调用"
+      },
+      "use": {
+        "name": "可使用（推荐默认）",
+        "desc": "自动包含可见权，可在 Rex 对话、工作流与页面中正常调用"
+      },
+      "edit": {
+        "name": "可编辑",
+        "desc": "自动包含使用权，可修改插件配置、提示词或草稿版本",
+        "descOfficial": "官方只读插件不可编辑，仅开放至「可使用」",
+        "descCode": "会运行代码的插件只能由所有者和管理员编辑，仅开放至「可使用」",
+        "descType": "这类插件只能由所有者和管理员编辑，仅开放至「可使用」"
+      }
+    },
+    "missingDeps": "<strong>检测到 {{count}} 个未授权依赖插件：</strong>{{names}}。若不补齐使用权，执行该插件时会在依赖节点报错。",
+    "autoDeps": "同时为该授权对象一键补齐依赖插件的「可使用」权限",
+    "save": "保存授权",
+    "submit": "提交全员共享审批",
+    "savedDeps": "授权已保存，并自动补齐 {{count}} 个依赖插件使用权",
+    "targetNoUsers": "1. 选择授权对象（角色 / 用户组）"
+  },
+  "transferModal": {
+    "title": "转移所有权 · {{name}}",
+    "subtitle": "对方接受后新所有者立即生效；组员日常进出不会使交接失效",
+    "to": "选择新所有者",
+    "confirm": "确认移交",
+    "sent": "已向 {{name}} 发送所有权转移请求，对方接受后生效",
+    "noOne": "没有可以接收的同事"
+  },
+  "use": {
+    "toast": "已进入 Rex 对话，输入框里填好了「{{name}}」",
+    "failed": "打开 Rex 对话失败",
+    "prompt": {
+      "skill": "使用技能「{{name}}」（{{id}}）：",
+      "agent": "请智能体「{{name}}」（{{id}}）帮我：",
+      "workflow": "运行工作流「{{name}}」（{{id}}）：",
+      "tool": "使用工具「{{name}}」（{{id}}）：",
+      "device": "通过设备接入「{{name}}」（{{id}}）：",
+      "webui": "打开页面「{{name}}」（{{id}}）：",
+      "component": "使用场景套件「{{name}}」（{{id}}）："
+    }
+  },
+  "todo": {
+    "transfer": "所有权转移待接收",
+    "transferLine": "{{from}} 向你移交「{{plugin}}」",
+    "requestLine": "{{name}} 申请「{{plugin}}」",
+    "empty": "暂无待处理审批或转移请求"
+  },
+  "assets": {
+    "newPersonal": {
+      "skill": "新建个人技能",
+      "workflow": "新建个人工作流",
+      "agent": "新建个人智能体"
+    },
+    "toHub": "前往插件广场",
+    "header": {
+      "skill": {
+        "title": "技能库",
+        "description": "创建与复用安全分析技能；新建技能默认归属本人且立即可用，点击「共享」即可授权给同事、用户组或全员。"
+      },
+      "agent": {
+        "title": "智能体",
+        "description": "管理可委派的专用智能体，按角色与用户组控制调用权限。"
+      },
+      "workflow": {
+        "title": "工作流",
+        "description": "编排自动化处置流程；授权工作流后，流程里用到的工具和设备随工作流一起调用。"
+      }
+    }
+  },
+  "security": {
+    "installTitle": "新安装插件默认授权策略",
+    "installSub": "决定管理员从插件广场安装官方插件时，安装弹窗默认勾选的开放范围（每次安装均可单独改选）。高风险插件和设备接入始终默认暂不开放。",
+    "install": {
+      "all": "默认协同模式（推荐 3–30 人安全运营团队）",
+      "allHint": "安装确认弹窗默认勾选「对全员（全部角色）开放可使用」，装完即用，零冷启动摩擦。",
+      "none": "严格白名单模式（多部门强隔离部署）",
+      "noneHint": "安装确认弹窗默认勾选「暂不开放（仅管理员可见）」，必须显式指定角色或用户组后才生效。"
+    },
+    "installSaved": "已保存默认授权策略",
+    "discoverTitle": "成员发现未开放的官方插件",
+    "discoverSub": "开放给其他人的官方插件在成员那里显示为「可见」，成员可以在插件广场申请使用。",
+    "discoverLabel": "允许成员看到未开放给自己的官方插件并申请使用",
+    "discoverOn": "已允许成员发现未开放的官方插件",
+    "discoverOff": "已关闭成员发现未开放的官方插件",
+    "failed": "保存失败"
+  }
+}

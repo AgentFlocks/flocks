@@ -1,9 +1,10 @@
 import { useContext, type ReactNode } from 'react';
 import { ThemeContext, type ThemeMode } from '@/contexts/ThemeContext';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Bell,
+  Blocks,
   BookOpen,
   CircleHelp,
   Keyboard,
@@ -15,9 +16,12 @@ import {
   Sun,
   Moon,
   Check,
+  ShieldCheck,
+  UserCog,
   type LucideIcon,
 } from 'lucide-react';
 import type { UserNotification } from '@/api/notifications';
+import AccessTodoCards from '@/components/pluginAccess/AccessTodoCards';
 import type { NavWorkspaceId } from '@/utils/navPartitions';
 import WorkspaceModuleNav, { type HeaderWorkspace } from './WorkspaceModuleNav';
 export type { HeaderWorkspace } from './WorkspaceModuleNav';
@@ -42,9 +46,21 @@ interface WorkspaceHeaderProps {
   notifications: UserNotification[];
   onOpenNotification: (notification: UserNotification) => void;
   taskCounts?: { running: number; queued: number } | null;
+  /** Plugin access requests waiting for this user (0 while the plugin rules are off). */
+  accessPending?: number;
+  /**
+   * The plugin rules are on: the v0.5 prototype's pill to the accounts, roles
+   * and groups (inside the settings it leads back to the plugin hub), and the
+   * bell as its 通知与待办 — a count, the to-dos as cards, the approvals list.
+   */
+  accessLinks?: boolean;
   onOpenShortcuts: () => void;
   onOpenMobileNav: () => void;
 }
+
+// The prototype's header-pill: hidden on a phone, the icon alone up to 1024px.
+const PILL_CLASS =
+  'mr-1 hidden h-8 shrink-0 items-center gap-1.5 rounded-lg border border-ui-border bg-ui-subtle px-2 text-[12.5px] font-medium text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus sm:inline-flex lg:px-2.5 [&_svg]:stroke-[1.75]';
 
 const ICON_BUTTON_CLASS =
   'relative flex h-8 w-8 shrink-0 sm:h-9 sm:w-9 items-center justify-center rounded-lg text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus [&_svg]:stroke-[1.75]';
@@ -65,6 +81,8 @@ export default function WorkspaceHeader({
   notifications,
   onOpenNotification,
   taskCounts,
+  accessPending = 0,
+  accessLinks = false,
   onOpenShortcuts,
   onOpenMobileNav,
 }: WorkspaceHeaderProps) {
@@ -77,8 +95,11 @@ export default function WorkspaceHeader({
     { mode: 'dark', label: t('darkTheme'), icon: Moon },
   ];
   const navigate = useNavigate();
+  const inSettings = /^\/settings(\/|$)/.test(useLocation().pathname);
   const activeTasks = (taskCounts?.running ?? 0) + (taskCounts?.queued ?? 0);
-  const hasUnread = notifications.length > 0 || activeTasks > 0;
+  const hasUnread = notifications.length > 0 || activeTasks > 0 || accessPending > 0;
+  // The prototype's .notif-dot: how many to-dos and notifications wait, on the bell.
+  const todoCount = accessLinks ? accessPending + notifications.length : 0;
   const brandInitial = (productName.trim().charAt(0) || 'F').toUpperCase();
 
   return (
@@ -129,6 +150,17 @@ export default function WorkspaceHeader({
       </div>
 
       <div className="flex shrink-0 items-center sm:gap-0.5 lg:ml-3">
+        {accessLinks && !modulesHidden && (inSettings ? (
+          <Link to="/hub" className={PILL_CLASS} title={t('backToHub')} aria-label={t('pluginHub')} data-testid="header-hub-link">
+            <Blocks className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden lg:inline">{t('pluginHub')}</span>
+          </Link>
+        ) : (
+          <Link to="/settings/account" className={PILL_CLASS} title={t('accountsAndGroupsTip')} aria-label={t('accountsAndGroups')} data-testid="header-accounts-link">
+            <UserCog className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden lg:inline">{t('accountsAndGroups')}</span>
+          </Link>
+        ))}
         <HeaderMenu label={t('language')} align="right" menuClassName="w-40" triggerClassName={ICON_BUTTON_CLASS} trigger={<Languages className="h-[18px] w-[18px]" />}>
           {(close) => (
             <>
@@ -166,12 +198,19 @@ export default function WorkspaceHeader({
         <HeaderMenu
           label={t('notifications')}
           align="right"
-          menuClassName="w-80"
+          menuClassName={accessLinks ? 'w-[350px]' : 'w-80'}
           triggerClassName={ICON_BUTTON_CLASS}
           trigger={(
             <>
               <Bell className="h-[18px] w-[18px]" />
-              {hasUnread && (
+              {todoCount > 0 ? (
+                <span
+                  data-notification-count
+                  className="absolute right-0.5 top-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-ui-action px-1 text-[10px] font-semibold leading-none text-ui-on-action ring-2 ring-ui-surface"
+                >
+                  {todoCount > 99 ? '99+' : todoCount}
+                </span>
+              ) : hasUnread && (
                 <span data-notification-dot className="absolute right-2 top-2 h-2 w-2 rounded-full bg-red-500 ring-2 ring-ui-surface" />
               )}
             </>
@@ -179,7 +218,8 @@ export default function WorkspaceHeader({
         >
           {(close) => (
             <>
-              <div className={MENU_LABEL_CLASS}>{t('notifications')}</div>
+              <div className={MENU_LABEL_CLASS}>{accessLinks ? t('accessTodos', { count: todoCount }) : t('notifications')}</div>
+              {accessLinks && <AccessTodoCards />}
               {activeTasks > 0 && (
                 <button
                   type="button"
@@ -217,8 +257,26 @@ export default function WorkspaceHeader({
                   </span>
                 </button>
               ))}
-              {!hasUnread && (
+              {!accessLinks && !hasUnread && (
                 <p className="px-2.5 py-3 text-sm text-ui-muted">{t('noNotifications')}</p>
+              )}
+              {accessLinks && (
+                <>
+                  <div className={MENU_SEPARATOR_CLASS} />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="access-approvals-link"
+                    onClick={() => {
+                      close();
+                      navigate('/settings/plugin-access');
+                    }}
+                    className={MENU_ITEM_CLASS}
+                  >
+                    <ShieldCheck className="h-4 w-4 shrink-0 text-ui-secondary" />
+                    <span className="min-w-0 flex-1 truncate">{t('openAccessApprovals')}</span>
+                  </button>
+                </>
               )}
             </>
           )}

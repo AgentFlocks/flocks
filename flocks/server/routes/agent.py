@@ -42,6 +42,7 @@ from flocks.agent.agent_factory import (
     read_yaml_agent,
     update_yaml_agent,
 )
+from flocks.plugin_access import guards as plugin_access_guards
 from flocks.server.config_mutation import serialized_config_mutation
 from flocks.utils.log import Log
 
@@ -58,6 +59,31 @@ def _require_admin_for_agent_config(request: Request) -> None:
     from flocks.server.auth import require_admin
 
     require_admin(request)
+
+
+async def _require_agent_config(request: Request, name: Optional[str], need: str = "edit") -> bool:
+    """Who may create (*name* None) or change an agent; whether the caller is a member.
+
+    Without plugin rules only admins change agents, as before.  With them a
+    member creates agents of their own and changes the plugin and saved
+    agents the rules let them; built-in agents stay with the admins.
+    """
+    if not plugin_access_guards.is_member():
+        _require_admin_for_agent_config(request)
+        if name is not None and await plugin_access_guards.agent_is_governed(name):
+            # Admins too: a colleague's agent shared with nobody is not theirs to change.
+            await plugin_access_guards.require("agent", name, need)
+        return False
+    if name is not None:
+        if not await plugin_access_guards.agent_is_governed(name):
+            _require_admin_for_agent_config(request)
+        await plugin_access_guards.require("agent", name, need)
+    return True
+
+
+async def _require_agent_read(name: str, need: str = "view") -> None:
+    if await plugin_access_guards.agent_is_governed(name):
+        await plugin_access_guards.require("agent", name, need)
 
 
 def _require_known_provider(model: Optional["AgentModelInfo"]) -> None:
@@ -390,7 +416,7 @@ async def refresh_agents():
 async def list_agents():
     """List all available agents with model overrides applied."""
     try:
-        agents = await Agent.list()
+        agents = await plugin_access_guards.visible_only("agent", await Agent.list(), lambda a: a.name)
         overrides = await _load_model_overrides()
         delegatable_overrides = _load_delegatable_overrides()
         all_tool_names = await _get_all_tool_names_async()
@@ -412,6 +438,7 @@ async def get_agent(name: str):
         agent = await Agent.get(name)
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent {name} not found")
+        await _require_agent_read(name)
         overrides = await _load_model_overrides()
         delegatable_overrides = _load_delegatable_overrides()
         all_tool_names = await _get_all_tool_names_async()
@@ -430,6 +457,7 @@ async def get_agent_prompt(name: str):
         agent = await Agent.get(name)
         if not agent:
             raise HTTPException(status_code=404, detail=f"Agent {name} not found")
+        await _require_agent_read(name)
         if agent.prompt_protected:
             raise HTTPException(status_code=403, detail=PROTECTED_PROMPT_DETAIL)
         return {"prompt": agent.prompt or ""}
@@ -507,7 +535,10 @@ async def create_agent(req: AgentCreateRequest, request: Request):
     """
     from flocks.storage.storage import Storage
 
-    _require_admin_for_agent_config(request)
+    if await _require_agent_config(request, None):
+        # Permission rules decide what an agent may do without asking: an
+        # admin's setting, not part of a member's own agent.
+        req = req.model_copy(update={"permission": []})
     _require_known_provider(req.model)
     try:
         if await _protected_agent(req.name) is not None:
@@ -547,6 +578,7 @@ async def create_agent(req: AgentCreateRequest, request: Request):
         from flocks.agent.registry import Agent as AgentRegistry
         AgentRegistry.register(req.name, _agent_data_to_info(agent_data))
         AgentRegistry.invalidate_cache()
+        await plugin_access_guards.claim("agent", req.name, new=True)
         log.info("agent.created", {"name": req.name})
         return _custom_agent_data_to_response(agent_data)
     except HTTPException:
@@ -583,7 +615,8 @@ async def update_agent(name: str, req: AgentUpdateRequest, request: Request):
     """
     from flocks.storage.storage import Storage
 
-    _require_admin_for_agent_config(request)
+    if await _require_agent_config(request, name, "edit") and "permission" in req.model_fields_set:
+        req = AgentUpdateRequest.model_validate(req.model_dump(exclude_unset=True, exclude={"permission"}))
     _require_known_provider(req.model)
     try:
         protected = await _protected_agent(name)
@@ -784,7 +817,7 @@ async def update_agent_delegatable(name: str, req: AgentDelegatableUpdateRequest
     """Update footer-toggle delegatable state without rewriting YAML sources."""
     from flocks.storage.storage import Storage
 
-    _require_admin_for_agent_config(request)
+    await _require_agent_config(request, name, "edit")
     try:
         if await _protected_agent(name) is not None:
             raise HTTPException(status_code=403, detail=PROTECTED_PROMPT_DETAIL)
@@ -841,7 +874,7 @@ async def delete_agent(name: str, request: Request):
     """
     from flocks.storage.storage import Storage
 
-    _require_admin_for_agent_config(request)
+    await _require_agent_config(request, name, "manage")
     try:
         if await _protected_agent(name) is not None:
             raise HTTPException(status_code=403, detail=PROTECTED_PROMPT_DETAIL)
@@ -886,6 +919,7 @@ async def delete_agent(name: str, request: Request):
 
         hub_local.remove_installed_record("agent", name)
         delegatable_settings.forget_override(name)
+        await plugin_access_guards.forget("agent", name)
 
         # Sync: remove from in-memory agent cache
         from flocks.agent.registry import Agent as AgentRegistry
@@ -911,7 +945,7 @@ async def update_agent_model(name: str, req: AgentModelUpdateRequest, request: R
     """
     from flocks.storage.storage import Storage
 
-    _require_admin_for_agent_config(request)
+    await _require_agent_config(request, name, "edit")
     _require_known_provider(req.model)
     try:
         agent = await Agent.get(name)
@@ -1033,6 +1067,7 @@ async def test_agent(name: str, req: AgentTestRequest = AgentTestRequest()):
         agent_info = await Agent.get(name)
         if not agent_info:
             raise HTTPException(status_code=404, detail=f"Agent {name} not found")
+        await _require_agent_read(name, "use")
     except HTTPException:
         raise
     except Exception as e:

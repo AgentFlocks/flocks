@@ -19,6 +19,7 @@ from flocks.server.auth import require_admin, require_user
 from flocks.storage.storage import Storage
 from flocks.utils.log import Log
 from flocks.config.config import get_user_plugins_root
+from flocks.plugin_access import guards as plugin_access_guards
 
 
 def _user_skills_root() -> Path:
@@ -333,7 +334,7 @@ async def list_skills():
     Returns list of all discovered skills from SKILL.md files.
     """
     try:
-        skills = await Skill.all()
+        skills = await plugin_access_guards.visible_only("skill", await Skill.all(), lambda s: s.name)
         disabled_set = Skill.load_disabled()
         result = [_skill_to_response(skill, disabled_set=disabled_set) for skill in skills]
         log.info("skills.list", {"count": len(result)})
@@ -352,7 +353,7 @@ async def skill_status():
     on runtime dependency checks (bins in PATH, env vars set).
     """
     try:
-        skills = await Skill.all()
+        skills = await plugin_access_guards.visible_only("skill", await Skill.all(), lambda s: s.name)
         disabled_set = Skill.load_disabled()
         result = []
         for skill in skills:
@@ -410,6 +411,7 @@ async def install_skill(req: SkillInstallRequest, _admin=Depends(require_admin))
             # stale disabled flag.
             Skill.forget_disabled(result.skill_name)
             Skill.clear_cache()
+            await plugin_access_guards.installed("skill", result.skill_name, install_path=result.location)
         await _refresh_agents_for_skill_change()
         log.info("skill.install.api.ok", {"source": req.source, "name": result.skill_name})
         return SkillInstallResponse(
@@ -436,6 +438,7 @@ async def get_skill(name: str):
         skill = await Skill.get(name)
         if not skill:
             raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
+        await plugin_access_guards.require("skill", name, "view")
 
         checked = Skill.check_eligibility(skill)
         disabled_set = Skill.load_disabled()
@@ -461,6 +464,8 @@ async def install_skill_deps(name: str, req: DepInstallRequest, _admin=Depends(r
     Executes the install specs declared in the skill's SKILL.md metadata
     (brew, npm, uv, pip, go).  Returns per-spec results.
     """
+    # Running what a skill declares is its manager's call (asked before the try: a refusal is no 500).
+    await plugin_access_guards.require("skill", name, "manage")
     try:
         results = await SkillInstaller.install_deps(
             name,
@@ -517,6 +522,7 @@ async def create_skill(req: SkillCreateRequest, _user=Depends(require_user)):
         # in the enabled state — that is what users expect.
         Skill.forget_disabled(req.name)
         Skill.clear_cache()
+        await plugin_access_guards.claim("skill", req.name, new=True)
         await _refresh_agents_for_skill_change()
 
         log.info("skill.created", {"name": req.name, "path": str(skill_path)})
@@ -568,6 +574,7 @@ async def update_skill_metadata(
         skill = await Skill.get(name)
         if not skill:
             raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
+        await plugin_access_guards.require("skill", name, "edit")
         _require_writable_skill(skill)
         if not _is_user_managed_skill(skill):
             raise HTTPException(
@@ -603,6 +610,7 @@ async def update_skill(name: str, req: SkillCreateRequest, _user=Depends(require
 
         target_name = _validate_skill_name(req.name)
         _validate_skill_description(req.description)
+        await plugin_access_guards.require("skill", name, "manage" if target_name != name else "edit")
         _require_writable_skill(skill)
         metadata = {"name": req.name, "description": req.description}
         if "group" in req.model_fields_set:
@@ -645,6 +653,7 @@ async def update_skill(name: str, req: SkillCreateRequest, _user=Depends(require
             # Carry the disabled flag (if any) across to the new name so the
             # user's preference survives renames.
             Skill.rename_disabled(name, req.name)
+            await plugin_access_guards.rename("skill", name, req.name)
             log.info("skill.renamed", {"old": name, "new": req.name, "path": location})
         else:
             if not _is_user_managed_skill(skill):
@@ -690,6 +699,7 @@ async def delete_skill(name: str, _user=Depends(require_user)):
         skill = await Skill.get(name)
         if not skill:
             raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
+        await plugin_access_guards.require("skill", name, "manage")
 
         _require_writable_skill(skill)
         if not _is_user_managed_skill(skill):
@@ -709,6 +719,7 @@ async def delete_skill(name: str, _user=Depends(require_user)):
         # does not accumulate ghost entries.
         Skill.forget_disabled(name)
         Skill.clear_cache()
+        await plugin_access_guards.forget("skill", name)
         await _refresh_agents_for_skill_change()
 
         log.info("skill.deleted", {"name": name})
@@ -734,6 +745,7 @@ async def toggle_skill_visibility(name: str, _user=Depends(require_user)):
         skill = await Skill.get(name)
         if not skill:
             raise HTTPException(status_code=404, detail=f"Skill not found: {name}")
+        await plugin_access_guards.require("skill", name, "manage")
 
         now_disabled = Skill.toggle_disabled(name)
         await _refresh_agents_for_skill_change()

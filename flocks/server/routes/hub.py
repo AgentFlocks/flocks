@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -36,6 +36,9 @@ from flocks.auth.context import AuthUser
 from flocks.hub.scenes import meta as scene_meta
 from flocks.hub.scenes import service as scene_service
 from flocks.hub.scenes.service import SceneSuiteEntry
+from flocks.plugin_access import guards as plugin_access_guards
+from flocks.plugin_access import hub_catalog as plugin_access_catalog
+from flocks.plugin_access.users import current as current_principal
 from flocks.server.auth import require_admin, require_user
 from flocks.utils.log import Log
 
@@ -46,6 +49,11 @@ log = Log.create(service="hub-routes")
 
 class HubInstallRequest(BaseModel):
     scope: str = Field(default="global", description="'global' only")
+    #: Who may use the plugin once installed (plugin rules): everyone, every
+    #: member (the 普通成员 role), the groups below, or nobody yet; left out,
+    #: the install policy decides.
+    access: Optional[Literal["all", "role_member", "groups", "none"]] = None
+    groups: list[str] = Field(default_factory=list, max_length=200)
 
 
 class HubUpdateRequest(HubInstallRequest):
@@ -61,6 +69,12 @@ class HubCatalogFacets(BaseModel):
     state: dict[str, int] = Field(default_factory=dict)
     trust: dict[str, int] = Field(default_factory=dict)
     riskLevel: dict[str, int] = Field(default_factory=dict)
+    #: The plugin rules' levels (view / use / edit …), only when the rules are on.
+    access: dict[str, int] = Field(default_factory=dict)
+    #: Admins: how many plugins name each subject (all, role:…, group:…, none), the 授权对象 row.
+    subjects: dict[str, int] = Field(default_factory=dict)
+    #: The plugin rules' ownership (official / personal), the 归属 row.
+    ownership: dict[str, int] = Field(default_factory=dict)
 
 
 class HubCatalogPageResponse(BaseModel):
@@ -170,6 +184,14 @@ async def _assert_visible(plugin_type: PluginType, plugin_id: str) -> None:
         raise HTTPException(status_code=404, detail=scene_service.NOT_ACCESSIBLE)
 
 
+async def _assert_manageable(plugin_type: PluginType, plugin_id: str) -> None:
+    """Seeing a plugin is not managing it: an admin may look at a colleague's plugin whose share
+    waits for a decision, not install, update or remove it (flocks.hub.access.manage_refusal)."""
+    refusal = await hub_access.manage_refusal(plugin_type, plugin_id, _current_user())
+    if refusal:
+        raise HTTPException(status_code=403, detail=refusal)
+
+
 async def _consistent(read):
     """*read* -- hub content, and what policies hide from this user -- as of one state of
     ownership (flocks.hub.access.consistent); still changing after a few tries, a 503."""
@@ -222,7 +244,37 @@ async def hub_catalog(
     prioritizeInstalled: bool = Query(default=False),  # noqa: N803 - API field name
     offset: int = Query(0, ge=0),
     limit: Optional[int] = Query(default=None, ge=1, le=200),
+    access: Optional[str] = Query(default=None, description="Levels, comma separated: view,use,edit"),
+    ownership: Optional[str] = Query(default=None, description="official or personal"),
+    subject: Optional[str] = Query(default=None, description="Admins: all, role:<admin|member>, group:<id> or none"),
+    sort: Optional[Literal["state", "level"]] = None,
+    order: Optional[Literal["asc", "desc"]] = None,
+    includeLocal: bool = Query(default=False),  # noqa: N803 - API field name
 ):
+    principal = current_principal()
+    access_filters = {
+        "levels": _split_csv(access),
+        "ownership": _split_csv(ownership),
+        "subject": subject,
+    }
+
+    async def with_access(
+        entries: list[HubCatalogEntry],
+        level_counts: Optional[dict[str, int]] = None,
+        subject_counts: Optional[dict[str, int]] = None,
+        ownership_counts: Optional[dict[str, int]] = None,
+    ) -> list[HubCatalogEntry]:
+        entries = await plugin_access_catalog.annotate(
+            entries, principal, **access_filters,
+            level_counts=level_counts, subject_counts=subject_counts, ownership_counts=ownership_counts,
+        )
+        return plugin_access_catalog.sort_entries(entries, sort, order)
+
+    async def local(listed: list[HubCatalogEntry]) -> list[HubCatalogEntry]:
+        if not includeLocal:
+            return []
+        return await plugin_access_catalog.local_entries(principal, listed)
+
     filters: dict[str, object] = {
         "plugin_type": type,
         "category": _split_csv(category),
@@ -241,12 +293,17 @@ async def hub_catalog(
             return [entry for entry in listed if (entry.type, entry.id) not in hidden]
 
         entries = await _consistent(read_filtered)
-        return _prioritize_installed_catalog_entries(entries) if prioritizeInstalled else entries
+        if includeLocal:
+            entries += filter_catalog_entries(await local(await asyncio.to_thread(list_catalog)), **filters)
+        if prioritizeInstalled:
+            entries = _prioritize_installed_catalog_entries(entries)
+        return await with_access(entries)
 
     async def read_all():
         return await asyncio.to_thread(list_catalog), await _hidden_for_current_user()
 
     catalog, hidden = await _consistent(read_all)
+    catalog = list(catalog) + await local(catalog)
 
     def load_page() -> tuple[list[HubCatalogEntry], HubCatalogFacets]:
         all_entries = [entry for entry in catalog if (entry.type, entry.id) not in hidden]
@@ -257,6 +314,7 @@ async def hub_catalog(
         return entries, facets
 
     entries, facets = await asyncio.to_thread(load_page)
+    entries = await with_access(entries, facets.access, facets.subjects, facets.ownership)
 
     page_limit = limit or 25
     total = len(entries)
@@ -775,13 +833,87 @@ async def hub_install_plugin(
 ):
     _guard_legacy_removed_plugin(plugin_type, plugin_id)
     await _assert_visible(plugin_type, plugin_id)
+    await _assert_manageable(plugin_type, plugin_id)
     _guard_guided_install(plugin_type, plugin_id)
     await _assert_install_allowed(plugin_type, plugin_id)
     op = _SceneOperation(plugin_type, plugin_id, "install")
     await op.open(admin)
-    return await _run_plain(op, lambda: install_plugin(
+    present = await asyncio.to_thread(_parts_present, plugin_type, plugin_id)
+    record = await _run_plain(op, lambda: install_plugin(
         plugin_type, plugin_id, scope=req.scope, before_files=op.package_check,
     ))
+    await _apply_install_access(plugin_type, plugin_id, req, keep=present)
+    return record
+
+
+def _parts_present(plugin_type: str, plugin_id: str) -> set[tuple[str, str]]:
+    """A suite's parts this operation will not install: their rules stay as they are.
+
+    The installer's own tests, taken before it runs: a name the deployment
+    controls (it never makes a local copy) and a payload already on disk.
+    """
+    if plugin_type != "component":
+        return set()
+    from flocks.hub.installer import _is_managed_ref
+    from flocks.hub.local import infer_local_install
+
+    try:
+        parts = load_manifest(plugin_type, plugin_id).components
+    except Exception:
+        return set()
+    return {
+        (str(part.type), str(part.id)) for part in parts
+        if _is_managed_ref(part.type, part.id) or infer_local_install(part.type, part.id) is not None
+    }
+
+
+def _parts_removed(plugin_type: str, plugin_id: str, before: set[tuple[str, str]]) -> set[tuple[str, str]]:
+    """A suite's parts its uninstall took away: on disk *before* it (``_parts_present``), no
+    longer after.  Another suite's, or the deployment's, stay; and a part that was not there,
+    such as an agent a user made under that name on the agents page, is not the suite's."""
+    if plugin_type != "component":
+        return set()
+    try:
+        parts = {(str(part.type), str(part.id)) for part in load_manifest(plugin_type, plugin_id).components}
+    except Exception:
+        return set()
+    return (parts & before) - _parts_present(plugin_type, plugin_id)
+
+
+async def _apply_install_access(
+    plugin_type: PluginType, plugin_id: str, req: HubInstallRequest, *, keep: set[tuple[str, str]] = frozenset(),
+) -> None:
+    """Who may use what was just installed: the install dialog's choice, else the install policy.
+
+    A suite's parts installed with it take the same choice, so whoever may
+    use the suite may use what it is made of, and follow later changes of the
+    suite (flocks.plugin_access.service._follow_suite).  Parts that were there
+    before (*keep*: reused, adopted or updated by the installer) keep who may
+    use them.
+    """
+    from flocks.hub.local import load_installed_records
+
+    try:
+        manifest = load_manifest(plugin_type, plugin_id)
+        risk = manifest.risk.level
+        parts = [(part.type, part.id) for part in manifest.components] if plugin_type == "component" else []
+    except Exception:
+        risk, parts = None, []
+    paths = {
+        (str(record.type), str(record.id)): record.installPath
+        for record in load_installed_records().values()
+    }
+    await plugin_access_guards.installed(
+        plugin_type, plugin_id, open_to=req.access, groups=req.groups,
+        install_path=paths.get((plugin_type, plugin_id)), risk=risk,
+    )
+    for part_type, part_id in parts:
+        if (str(part_type), str(part_id)) in keep:
+            continue
+        await plugin_access_guards.installed(
+            part_type, part_id, open_to=req.access, groups=req.groups, install_path=paths.get((part_type, part_id)),
+            suite=plugin_id,
+        )
 
 
 def _stream_operation(op: _SceneOperation, manifest: Any, run) -> StreamingResponse:
@@ -906,6 +1038,7 @@ async def hub_install_plugin_stream(
 ):
     _guard_legacy_removed_plugin(plugin_type, plugin_id)
     await _assert_visible(plugin_type, plugin_id)
+    await _assert_manageable(plugin_type, plugin_id)
     _guard_guided_install(plugin_type, plugin_id)
     await _assert_install_allowed(plugin_type, plugin_id)
     if plugin_type != "component":
@@ -918,7 +1051,9 @@ async def hub_install_plugin_stream(
     await op.open(admin)
 
     async def run(emit) -> None:
+        present = await asyncio.to_thread(_parts_present, plugin_type, plugin_id)
         await install_plugin(plugin_type, plugin_id, scope=req.scope, progress=emit, before_files=op.package_check)
+        await _apply_install_access(plugin_type, plugin_id, req, keep=present)
 
     return _stream_operation(op, manifest, run)
 
@@ -934,6 +1069,7 @@ async def hub_preview_update(
 ):
     _guard_legacy_removed_plugin(plugin_type, plugin_id)
     await _assert_visible(plugin_type, plugin_id)
+    await _assert_manageable(plugin_type, plugin_id)
     _guard_guided_install(plugin_type, plugin_id)
     await _assert_install_allowed(plugin_type, plugin_id)
     if plugin_type == "component":
@@ -967,6 +1103,7 @@ async def hub_update_plugin(
 ):
     _guard_legacy_removed_plugin(plugin_type, plugin_id)
     await _assert_visible(plugin_type, plugin_id)
+    await _assert_manageable(plugin_type, plugin_id)
     _guard_guided_install(plugin_type, plugin_id)
     await _assert_install_allowed(plugin_type, plugin_id)
     op = _SceneOperation(plugin_type, plugin_id, "update")
@@ -1004,6 +1141,7 @@ async def hub_update_plugin_stream(
     """
     _guard_legacy_removed_plugin(plugin_type, plugin_id)
     await _assert_visible(plugin_type, plugin_id)
+    await _assert_manageable(plugin_type, plugin_id)
     _guard_guided_install(plugin_type, plugin_id)
     await _assert_install_allowed(plugin_type, plugin_id)
     if plugin_type != "component":
@@ -1049,14 +1187,21 @@ async def hub_uninstall_plugin(
 ):
     _guard_legacy_removed_plugin(plugin_type, plugin_id)
     await _assert_visible(plugin_type, plugin_id)
+    await _assert_manageable(plugin_type, plugin_id)
     _guard_guided_install(plugin_type, plugin_id)
     op = _SceneOperation(plugin_type, plugin_id, "uninstall")
     await op.open(admin)
+    before = await asyncio.to_thread(_parts_present, plugin_type, plugin_id)
 
     async def run():
         return {"removed": await uninstall_plugin(plugin_type, plugin_id)}
 
-    return await _run_plain(op, run)
+    result = await _run_plain(op, run)
+    await plugin_access_guards.forget(plugin_type, plugin_id)
+    # The parts it took away go too: installed again, they start from that install's choice.
+    for part_type, part_id in await asyncio.to_thread(_parts_removed, plugin_type, plugin_id, before):
+        await plugin_access_guards.forget(part_type, part_id)
+    return result
 
 
 @router.post("/hub/refresh")

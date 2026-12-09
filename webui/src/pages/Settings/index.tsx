@@ -23,6 +23,7 @@ import { useProductName } from '@/contexts/ProductNameContext';
 import { useToast } from '@/components/common/Toast';
 import registry, { type ExtensionSettingsSection } from '@ext/registry';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePluginAccessStatus } from '@/hooks/usePluginAccessStatus';
 import { toolFailureConfigApi } from '@/api/toolFailureConfig';
 import {
   isSettingsSectionId,
@@ -50,6 +51,7 @@ function lazySettingsPage<T extends LazySettingsModule>(
 const ConfigPage = lazySettingsPage(() => import('@/pages/Config'));
 const SystemLogPage = lazySettingsPage(() => import('@/pages/SystemLog'));
 const ArchivedDataPage = lazySettingsPage(() => import('./ArchivedDataPanel'), ['session']);
+const PluginAccessPage = lazySettingsPage(() => import('./PluginAccessPanel'), ['pluginAccess']);
 
 
 function SegmentedOption({
@@ -400,6 +402,7 @@ function SettingsContent({ sectionId }: { sectionId: SettingsSectionId }) {
       {sectionId === 'account' && <ConfigPage />}
       {sectionId === 'archived-data' && <ArchivedDataPage />}
       {sectionId === 'system-logs' && <SystemLogPage />}
+      {sectionId === 'plugin-access' && <PluginAccessPage />}
       {ExtensionPage && <ExtensionPage />}
     </Suspense>
   );
@@ -410,6 +413,9 @@ export default function SettingsPage() {
   const sectionId = params.sectionId;
   // Same source as the layout sidebar, so menu and page can never disagree.
   const { groups } = useSettingsSectionGroups();
+  // The plugin rules' section joins the menu once the status says they are on:
+  // a link straight to it waits for that answer instead of bouncing away.
+  const pluginAccess = usePluginAccessStatus();
 
   if (!sectionId) {
     return <Navigate to="/settings/preferences" replace />;
@@ -425,6 +431,10 @@ export default function SettingsPage() {
 
   if (!isSettingsSectionId(sectionId)) {
     return <Navigate to="/settings/preferences" replace />;
+  }
+
+  if (sectionId === 'plugin-access' && pluginAccess === null) {
+    return <RoutePageSkeleton delayMs={180} />;
   }
 
   const sections = groups.flatMap((group) => group.items);

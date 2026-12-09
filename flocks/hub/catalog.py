@@ -1179,6 +1179,7 @@ def _entry_from_manifest(manifest: HubPluginManifest) -> HubCatalogEntry:
         description=manifest.description,
         descriptionCn=getattr(manifest, "descriptionCn", None),
         version=manifest.version,
+        author=manifest.author,
         category=manifest.category,
         tags=manifest.tags,
         useCases=manifest.useCases,
@@ -1262,6 +1263,7 @@ def _entry_from_index(
         description=item.description,
         descriptionCn=item.descriptionCn,
         version=version,
+        author=manifest.author if manifest is not None else None,
         category=item.category,
         tags=item.tags,
         useCases=item.useCases,
@@ -1298,6 +1300,7 @@ def _entry_from_provided(
         description=manifest.description,
         descriptionCn=getattr(manifest, "descriptionCn", None),
         version=manifest.version,
+        author=manifest.author,
         category=manifest.category,
         tags=_safe_tags(manifest.tags),
         useCases=manifest.useCases,
@@ -1325,6 +1328,7 @@ def _entry_from_system_manifest(manifest: HubPluginManifest, root: Path) -> HubC
         description=manifest.description,
         descriptionCn=getattr(manifest, "descriptionCn", None),
         version=manifest.version,
+        author=manifest.author,
         category=manifest.category,
         tags=manifest.tags,
         useCases=manifest.useCases,
@@ -1394,6 +1398,7 @@ def _entry_from_bundled_tool(
         description=manifest.description,
         descriptionCn=getattr(manifest, "descriptionCn", None),
         version=manifest.version,
+        author=manifest.author,
         category=manifest.category,
         tags=manifest.tags,
         useCases=manifest.useCases,
@@ -1444,6 +1449,22 @@ def scene_suite_workspace_owners(excluded: Iterable[str] = ()) -> dict[str, str]
         refs = _suite_webui_refs(entry)
         for workspace_id in refs or ():
             owners.setdefault(workspace_id, entry.id)
+    return owners
+
+
+def scene_suite_workspace_owner_lists() -> dict[str, list[str]]:
+    """Each WebUI workspace id → every scene suite (component) that ships it, in catalog order.
+
+    Whoever asks: what a workspace serves depends on all its suites, the
+    ones a reader may not see included (``scene_suite_workspace_owners``
+    names one, for showing it).
+    """
+    owners: dict[str, list[str]] = {}
+    for entry in _catalog_entries_snapshot():
+        if entry.type != "component":
+            continue
+        for workspace_id in _suite_webui_refs(entry) or ():
+            owners.setdefault(workspace_id, []).append(entry.id)
     return owners
 
 
@@ -1552,8 +1573,10 @@ def filter_catalog_entries(
                 [
                     entry.id,
                     entry.name,
+                    entry.nameCn or "",
                     entry.description,
                     entry.descriptionCn or "",
+                    entry.author or "",
                     entry.category,
                     *entry.tags,
                     *entry.useCases,

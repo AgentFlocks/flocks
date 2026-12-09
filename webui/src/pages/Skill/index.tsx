@@ -15,6 +15,16 @@ import {
   Filter,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import {
+  HubLinkButton,
+  PluginAccessFoot,
+  PluginAccessSummaries,
+  PluginAccessTags,
+  useAssetPageHeader,
+  usePersonalCreateLabel,
+  usePluginEditBlock,
+} from '@/components/pluginAccess/PluginAccessSummaries';
+import { usePluginAccessStatus } from '@/hooks/usePluginAccessStatus';
 import PageHeader from '@/components/common/PageHeader';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 import EmptyState from '@/components/common/EmptyState';
@@ -37,6 +47,10 @@ const PAGE_SIZE = 25;
 
 export default function SkillPage() {
   const { t } = useTranslation('skill');
+  // 新建个人技能: what a member's button says while the plugin rules are on.
+  const personalCreateLabel = usePersonalCreateLabel('skill');
+  // 技能库 / 智能体 / 工作流 as the prototype titles them, while the plugin rules are on.
+  const assetHeader = useAssetPageHeader('skill');
   const [skills, setSkills] = useState<Skill[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -58,7 +72,9 @@ export default function SkillPage() {
   // the Tool list page's column-filter behavior.
   const [enabledFilter, setEnabledFilter] = useState<Set<string>>(new Set());
   const [sourceColFilter, setSourceColFilter] = useState<Set<string>>(new Set());
-  const [viewMode, setViewMode] = usePluginViewMode('skill', 'list');
+  // The v0.5 prototype's 技能库 is cards: with the plugin rules on they lead, unless the user picked the list.
+  const accessOn = Boolean(usePluginAccessStatus()?.enabled);
+  const [viewMode, setViewMode] = usePluginViewMode('skill', accessOn ? 'cards' : 'list');
   // Throttle anchor for `refreshSkillsAndFetch` — visibility/focus listeners
   // can fire several times in a single second; without this guard the page
   // would hammer the backend every time the tab gets focus.
@@ -355,10 +371,11 @@ export default function SkillPage() {
   }
 
   return (
+    <PluginAccessSummaries type="skill" ids={pagedSkills.map((skill) => skill.name)}>
     <div className="h-full flex flex-col">
       <PageHeader
-        title={t('pageTitle')}
-        description={t('pageDescription')}
+        title={assetHeader?.title ?? t('pageTitle')}
+        description={assetHeader?.description ?? t('pageDescription')}
         icon={<BookOpen className="w-8 h-8" />}
       />
 
@@ -412,8 +429,9 @@ export default function SkillPage() {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors text-sm max-md:whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
-            {t('createSkill')}
+            {personalCreateLabel ?? t('createSkill')}
           </button>
+          <HubLinkButton type="skill" />
         </div>
       </div>
 
@@ -539,6 +557,7 @@ export default function SkillPage() {
         />
       )}
     </div>
+    </PluginAccessSummaries>
   );
 }
 
@@ -745,8 +764,12 @@ function SkillRow({ skill, isSelected, installingDeps, toggling, onSelect, onIns
             }
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block font-medium text-gray-900 truncate transition-colors group-hover/name:text-slate-700 group-focus-visible/name:underline">
-              {skill.name}
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 truncate font-medium text-gray-900 transition-colors group-hover/name:text-slate-700 group-focus-visible/name:underline">
+                {skill.name}
+              </span>
+              {/* 官方 / 个人 and the user's level, as on the cards (plugin rules on). */}
+              <PluginAccessTags id={skill.name} />
             </span>
             <span className="block text-[11px] text-gray-400 truncate mt-0.5">
               {skill.description || t('sheet.noDescription')}
@@ -791,6 +814,7 @@ function SkillRow({ skill, isSelected, installingDeps, toggling, onSelect, onIns
       {/* 操作列：编辑（+ 缺依赖时的安装按钮）；删除操作在编辑面板内 */}
       <td className="px-4 py-3 text-right">
         <div className="flex items-center justify-end gap-1">
+          <PluginAccessFoot id={skill.name} name={skill.name} compact />
           {grouping && <PluginGroupButton grouping={grouping} itemKey={skill.name} />}
           {hasMissingDeps && (
             <button
@@ -827,6 +851,8 @@ function SkillRow({ skill, isSelected, installingDeps, toggling, onSelect, onIns
 function SkillCard({ skill, isSelected, installingDeps, toggling, onSelect, onInstallDeps, onToggle, onDelete, grouping }: SkillRowProps) {
   const { t } = useTranslation('skill');
   const isUser = isUserManaged(skill);
+  // With the plugin rules on, only whoever may edit a skill may delete it.
+  const editBlock = usePluginEditBlock(skill.name);
   const enabled = !skill.disabled;
   const hasMissingDeps = skill.eligible === false && (skill.install_specs?.length ?? 0) > 0;
 
@@ -834,7 +860,10 @@ function SkillCard({ skill, isSelected, installingDeps, toggling, onSelect, onIn
     <PluginCard
       icon={isUser ? <FolderOpen className="h-4 w-4" /> : <Sparkles className="h-4 w-4" />}
       title={skill.name}
-      tags={<PluginSourceTag builtin={!isUser} label={isUser ? t('table.custom') : t('table.builtin')} />}
+      tags={<>
+        <PluginSourceTag builtin={!isUser} label={isUser ? t('table.custom') : t('table.builtin')} />
+        <PluginAccessTags id={skill.name} />
+      </>}
       status={<EnabledBadge enabled={enabled} />}
       statusControl={<EnabledSwitch enabled={enabled} loading={toggling} label={t('table.enabled')}
         title={enabled ? t('toggle.enabledTip') : t('toggle.disabledTip')}
@@ -850,13 +879,14 @@ function SkillCard({ skill, isSelected, installingDeps, toggling, onSelect, onIn
           <span className="shrink-0">{t('table.source')}</span>
           <span className="truncate font-mono" title={skill.location}>{skill.source ?? '-'}</span>
         </div>
+        <PluginAccessFoot id={skill.name} name={skill.name} className="mt-2" />
       </>}
       selected={isSelected}
       muted={skill.disabled}
       onOpen={() => onSelect(skill)}
       deleteLabel={t('sheet.delete')}
-      onDelete={isUser && onDelete ? () => onDelete(skill) : undefined}
-      deleteDisabledReason={isUser ? undefined : t('sheet.deleteBuiltinTip')}
+      onDelete={isUser && onDelete && !editBlock ? () => onDelete(skill) : undefined}
+      deleteDisabledReason={isUser ? editBlock : t('sheet.deleteBuiltinTip')}
       groupButton={grouping ? <PluginGroupButton grouping={grouping} itemKey={skill.name} iconOnly /> : undefined}
       extraActions={hasMissingDeps ? (
         <button type="button" onClick={(event) => onInstallDeps(skill, event)} disabled={installingDeps}

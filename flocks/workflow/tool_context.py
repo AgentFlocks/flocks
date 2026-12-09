@@ -131,6 +131,17 @@ async def build_workflow_tool_context(
             "action_name": action_name,
         },
     }
+    # Which stored workflow runs, and for whom (flocks.plugin_access.hook): the
+    # user of the request that started it, or -- for a run no user started --
+    # nobody, so a personal workflow runs as its owner.
+    from flocks.auth.context import get_current_auth_user
+
+    requester = get_current_auth_user()
+    extra["plugin_access"] = {
+        "workflow_id": workflow_id,
+        "user_id": requester.id if requester is not None else None,
+        "background": requester is None and not str(session_id or "").strip(),
+    }
     if isinstance(execution_context, Mapping):
         # Generic opaque context transport for nested workflow work.  No OSS
         # component interprets this carrier as identity, authorization, or

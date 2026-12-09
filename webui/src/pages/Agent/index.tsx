@@ -11,6 +11,15 @@ import EnabledSwitch from '@/components/plugin-groups/EnabledSwitch';
 import { EnabledBadge } from '@/pages/Tool/components/badges';
 import { requestConfirm } from '@/components/common/ConfirmDialog';
 import { useAgents } from '@/hooks/useAgents';
+import {
+  HubLinkButton,
+  PluginAccessFoot,
+  PluginAccessSummaries,
+  PluginAccessTags,
+  useAssetPageHeader,
+  usePersonalCreateLabel,
+  usePluginEditBlock,
+} from '@/components/pluginAccess/PluginAccessSummaries';
 import { agentAPI, Agent } from '@/api/agent';
 import { getAgentDisplayDescription, getAgentDisplayName } from '@/utils/agentDisplay';
 import AgentSheet from './AgentSheet';
@@ -34,6 +43,10 @@ export default function AgentPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshDone, setRefreshDone] = useState(false);
   const [viewMode, setViewMode] = usePluginViewMode('agent', 'cards');
+  // 新建个人智能体: what a member's button says while the plugin rules are on.
+  const personalCreateLabel = usePersonalCreateLabel('agent');
+  // 技能库 / 智能体 / 工作流 as the prototype titles them, while the plugin rules are on.
+  const assetHeader = useAssetPageHeader('agent');
   const [groupSelection, setGroupSelection] = useState<GroupSelection>(null);
   const asGroupItem = (agent: Agent) => ({
     key: agent.name, name: getAgentDisplayName(agent, i18n.language), group: agent.group,
@@ -136,10 +149,11 @@ export default function AgentPage() {
   }
 
   return (
+    <PluginAccessSummaries type="agent" ids={agents.map((agent) => agent.name)}>
     <div className="h-full flex flex-col">
       <PageHeader
-        title={t('pageTitle')}
-        description={t('pageDescription')}
+        title={assetHeader?.title ?? t('pageTitle')}
+        description={assetHeader?.description ?? t('pageDescription')}
         icon={<Bot className="w-8 h-8" />}
       />
 
@@ -168,8 +182,9 @@ export default function AgentPage() {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors text-sm max-md:whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
-            {t('createSubAgent')}
+            {personalCreateLabel ?? t('createSubAgent')}
           </button>
+          <HubLinkButton type="agent" />
         </div>
       </div>
 
@@ -190,7 +205,7 @@ export default function AgentPage() {
                 className="inline-flex items-center gap-2 px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors"
               >
                 <Plus className="w-5 h-5" />
-                {t('createSubAgent')}
+                {personalCreateLabel ?? t('createSubAgent')}
               </button>
             }
           />
@@ -260,6 +275,7 @@ export default function AgentPage() {
         />
       )}
     </div>
+    </PluginAccessSummaries>
   );
 }
 
@@ -540,9 +556,11 @@ function AgentCard({
   // (the API refuses changes), so its switch stays disabled and says why.
   const showDelegation = agent.mode === 'subagent';
   const sourceLabel = agent.promptProtected ? t('badge.protected') : agent.native ? t('badge.native') : t('badge.custom');
+  // With the plugin rules on, only whoever may edit an agent may delete it.
+  const editBlock = usePluginEditBlock(agent.name);
   const deleteDisabledReason = agent.promptProtected
     ? t('badge.protectedDeleteDisabled')
-    : agent.native ? t('badge.nativeDeleteDisabled') : undefined;
+    : agent.native ? t('badge.nativeDeleteDisabled') : editBlock;
 
   return (
     <PluginCard
@@ -554,6 +572,7 @@ function AgentCard({
         {agent.delegatable && (
           <span className="inline-flex items-center rounded bg-gray-50 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">{t('badge.delegatable')}</span>
         )}
+        <PluginAccessTags id={agent.name} />
       </>}
       status={showDelegation ? <EnabledBadge enabled={!!agent.delegatable} /> : undefined}
       statusControl={showDelegation ? (
@@ -568,12 +587,15 @@ function AgentCard({
       ) : undefined}
       description={displayDesc}
       emptyDescription={t('common:empty.noDescription')}
-      meta={agent.model ? (
-        <span className="inline-flex max-w-full items-center gap-1">
-          <Cpu className="h-3 w-3 shrink-0" />
-          <span className="truncate" title={agent.model.modelID}>{agent.model.modelID}</span>
-        </span>
-      ) : undefined}
+      meta={<>
+        {agent.model && (
+          <span className="inline-flex max-w-full items-center gap-1">
+            <Cpu className="h-3 w-3 shrink-0" />
+            <span className="truncate" title={agent.model.modelID}>{agent.model.modelID}</span>
+          </span>
+        )}
+        <PluginAccessFoot id={agent.name} name={displayName} className={agent.model ? 'mt-2' : ''} />
+      </>}
       selected={isSelected}
       onOpen={onClick}
       deleteLabel={t('badge.delete')}

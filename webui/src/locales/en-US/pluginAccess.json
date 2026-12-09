@@ -1,0 +1,521 @@
+{
+  "level": {
+    "view": "Can see",
+    "use": "Can use",
+    "edit": "Can edit",
+    "deny": "Hidden",
+    "none": "No access",
+    "denyExplicit": "Hidden (explicit)"
+  },
+  "ownership": {
+    "official": "Official",
+    "personal": "Personal",
+    "mine": "me",
+    "someone": "a member",
+    "personalTip": "Personal plugin of {{owner}}"
+  },
+  "scope": {
+    "all": "Everyone",
+    "some": "Chosen groups or colleagues",
+    "none": "Not opened yet",
+    "onlyMe": "Only me",
+    "onlyOwner": "Only the owner",
+    "nobody": "Not opened yet",
+    "deniedTip": "Hidden from {{who}}",
+    "inactive": "(disabled)",
+    "inactiveTip": "{{who}} is disabled, so this grant is paused",
+    "notOpened": "Not opened",
+    "roleTip": "Granted to a system role",
+    "groupTip": "Granted to a user group",
+    "userTip": "Granted to one colleague",
+    "denyTip": "Hidden explicitly (wins over other grants)",
+    "disabledTip": "The group is disabled: the grant is paused",
+    "disabled": "{{name}} (disabled)",
+    "selfOnly": "Only you"
+  },
+  "types": {
+    "skill": "Skill",
+    "agent": "Agent",
+    "tool": "Tool",
+    "device": "Device",
+    "workflow": "Workflow",
+    "webui": "Page",
+    "component": "Suite"
+  },
+  "dialog": {
+    "title": "Who can use “{{name}}”",
+    "shareTitle": "Share “{{name}}”",
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "submit": "Submit for approval",
+    "saved": "Saved",
+    "submitted": "Submitted for approval",
+    "submittedHint": "It takes effect once an admin approves it; follow it under Settings → Access approvals.",
+    "readOnly": "You can use this plugin but not change who can use it.",
+    "whoCanUse": "Who can use it",
+    "everyoneCan": "Everyone",
+    "editAlso": "{{names}} can also edit",
+    "someTitle": "Open to",
+    "someEmpty": "Nobody chosen yet: add groups or colleagues below.",
+    "denyTitle": "Hidden from",
+    "denyHint": "Hidden wins over every other grant: these people neither see it nor can run it.",
+    "hasCode": "Has code",
+    "codeNotice": "This plugin runs code: open it only if you trust where it came from.",
+    "codeNoticeOwner": "This plugin runs code: sharing it with new people needs an admin's approval, and others can only use it, not edit it.",
+    "highRiskAll": "This is a high-risk plugin: before opening it to everyone, make sure everyone needs it.",
+    "dependsNotice": "The skills, tools and sub-agents it calls are allowed along with it at run time; they need no opening of their own.",
+    "noteLabel": "Why",
+    "notePlaceholder": "Why open it to these people (optional)",
+    "pendingRequests": "{{count}} requests about it are waiting.",
+    "goApprovals": "Open the approvals list",
+    "addGroup": "Add a group",
+    "hideGroup": "Choose a group to hide it from",
+    "addColleague": "Add a colleague",
+    "hideColleague": "Choose a colleague to hide it from",
+    "noGroups": "No groups yet",
+    "groupsAllAdded": "Every group is listed",
+    "groupOption": "{{name}} ({{count}})",
+    "inactive": "No longer valid",
+    "levelOf": "Access of {{name}}",
+    "remove": "Remove {{name}}"
+  },
+  "preview": {
+    "after": "After saving, {{count}} of {{total}} members can use it",
+    "afterApproval": "Once approved, {{count}} of {{total}} members can use it",
+    "gain": "Gain: {{names}}",
+    "lose": "Lose: {{names}}",
+    "unchanged": "Who can use it stays the same",
+    "adminsNote": "Admins are not limited by this.",
+    "namesMore": "{{names}} and others ({{count}})"
+  },
+  "transfer": {
+    "open": "Transfer ownership",
+    "title": "Give it to a colleague",
+    "hint": "Once they accept, the plugin is theirs and you can no longer edit it; who it is shared with stays the same.",
+    "to": "Choose who receives it",
+    "notePlaceholder": "Message (optional)",
+    "send": "Send",
+    "sent": "Sent to {{name}}: it changes hands once they accept"
+  },
+  "request": {
+    "title": "Request access · {{name}}",
+    "hint": "You can use it once an admin approves.",
+    "reason": "Why",
+    "reasonPlaceholder": "What you need it for...",
+    "send": "Send request",
+    "sent": "Request sent; the admins are notified",
+    "sentHint": "The answer shows up under Settings → Access approvals.",
+    "subtitle": "The admins are notified right away"
+  },
+  "install": {
+    "title": "Install and choose who may use it · {{name}}",
+    "whoCanUse": "Who can use it once installed",
+    "all": "Everyone",
+    "allHint": "Every member can use it",
+    "groups": "Chosen groups",
+    "groupsHint": "Only the groups you pick can use it",
+    "none": "Not opened yet",
+    "noneHint": "Only admins can use it until you open it",
+    "noGroups": "No groups yet: choose “Not opened yet” and open it once the groups exist.",
+    "confirm": "Install",
+    "highRisk": "High-risk plugins start closed: open them to others only when needed.",
+    "suiteNote": "The suite's skills, tools and agents get the same scope.",
+    "subtitle": "Install and grant in one step",
+    "options": {
+      "all": {
+        "name": "Open to everyone (all roles) once installed",
+        "hint": "Every account may call it in the hub and in Rex"
+      },
+      "role_member": {
+        "name": "By role: every member may use it",
+        "hint": "Opened by the system role; new members get it too"
+      },
+      "groups": {
+        "name": "To chosen user groups (isolation)",
+        "hint": "Only the enabled groups picked below may use it"
+      },
+      "none": {
+        "name": "Not opened yet (admins only)",
+        "hint": "Allow-list mode: grant it later as needed"
+      }
+    },
+    "pickGroups": "Pick the groups"
+  },
+  "batch": {
+    "title": "Edit access of {{count}} selected plugins",
+    "subtitle": "Set Can see / Can use / Can edit for many plugins, or Hidden to block a role or group",
+    "revokeTitle": "Remove grants from {{count}} selected plugins",
+    "revokeSubtitle": "Removes a role's or group's own grants on these plugins; other grants stay",
+    "subject": "Role or group",
+    "revokeSubject": "Role or group to revoke",
+    "subjectPlaceholder": "Choose who",
+    "groups": "User groups",
+    "colleagues": "Colleagues",
+    "level": "Access level",
+    "levels": {
+      "deny": "Hidden (wins over every other grant)",
+      "view": "Can see",
+      "use": "Can use (recommended)",
+      "edit": "Can edit (plugins that cannot be edited get Can use)"
+    },
+    "conflict": "When a plugin already has access",
+    "onlyWiden": "Only add or raise (never lowers)",
+    "onlyWidenHint": "A plugin that already gives more keeps it",
+    "denyTitle": "Hiding: ",
+    "denyWarning": "Hidden overrides what this subject has on the {{count}} selected plugins and wins over everyone's grants.",
+    "revokeHits": "<strong>{{count}}</strong> of the selected plugins grant this subject directly; confirming removes those grants now.",
+    "run": {
+      "open": "Apply",
+      "deny": "Hide",
+      "revoke": "Remove ({{count}})"
+    },
+    "done": "{{changed}} plugins changed",
+    "skipped": "{{count}} skipped (personal plugins, or an access level they do not allow)",
+    "roles": "System roles",
+    "replace": "Set to the chosen level",
+    "replaceHint": "May lower plugins it had more on",
+    "doneOpen": "Updated {{changed}} plugins",
+    "donePreserved": "Updated {{changed}} plugins; {{count}} kept a higher level",
+    "doneDeny": "Hidden on {{changed}} plugins",
+    "doneRevoke": "Revoked on {{changed}} plugins"
+  },
+  "panel": {
+    "title": "Access approvals",
+    "description": "Shares with everyone, requests to use a plugin and ownership transfers in one place, in step with the bell at the top right"
+  },
+  "requests": {
+    "title": "Approvals",
+    "total": "{{count}} in all",
+    "pendingCount": "{{count}} waiting",
+    "filterLabel": "Filter by status",
+    "filter": {
+      "all": "All ({{count}})",
+      "pending": "Waiting only ({{count}})",
+      "done": "Handled ({{count}})"
+    },
+    "empty": "Nothing matches",
+    "columns": {
+      "plugin": "Plugin",
+      "kind": "Request",
+      "who": "From / to",
+      "note": "Note",
+      "status": "Status",
+      "time": "Time",
+      "actions": "Actions"
+    },
+    "kind": {
+      "use": "Use request",
+      "share": "Share",
+      "shareAll": "Share with everyone",
+      "transfer": "Ownership transfer"
+    },
+    "status": {
+      "pending": "Waiting",
+      "approved": "Approved",
+      "rejected": "Rejected",
+      "invalid": "No longer valid",
+      "cancelled": "Withdrawn"
+    },
+    "transferStatus": {
+      "pending": "To accept",
+      "approved": "Handed over",
+      "rejected": "Declined",
+      "invalid": "No longer valid",
+      "cancelled": "Withdrawn"
+    },
+    "sharesKept": " (shares that carry over: {{count}})",
+    "waiting": "Waiting for an admin",
+    "waitingFor": "Waiting for {{name}}",
+    "closed": "Closed",
+    "approve": "Approve",
+    "reject": "Reject",
+    "accept": "Accept",
+    "refuse": "Decline",
+    "cancel": "Withdraw",
+    "done": {
+      "approve": "Approved",
+      "reject": "Rejected",
+      "accept": "Accepted: the plugin is yours now",
+      "refuse": "Declined",
+      "invalid": "The request no longer applies; nothing was granted",
+      "cancel": "Withdrawn"
+    },
+    "failed": "That did not work"
+  },
+  "groups": {
+    "hintAdmin": "Groups open plugins to many people at once. A disabled group's grants pause until it is enabled again.",
+    "hintMember": "The groups you are in, and the plugins opened to them.",
+    "create": "New group",
+    "createTitle": "New group",
+    "editTitle": "Edit “{{name}}”",
+    "emptyAdmin": "No groups yet",
+    "emptyMember": "You are not in any group yet",
+    "disabled": "Disabled",
+    "members": "{{count}} members",
+    "plugins": "{{count}} plugins",
+    "edit": "Edit",
+    "enable": "Enable",
+    "disable": "Disable",
+    "delete": "Delete",
+    "disableTitle": "Disable “{{name}}”?",
+    "disableImpact": "Its {{members}} members lose this group's grants on {{plugins}} plugins until it is enabled again.",
+    "deleteTitle": "Delete “{{name}}”?",
+    "deleteImpact": "Its grants on {{plugins}} plugins go with it ({{members}} members). This cannot be undone.",
+    "enabledDone": "Enabled",
+    "disabledDone": "Disabled",
+    "deletedDone": "Deleted",
+    "failed": "That did not work",
+    "noPlugins": "No plugins are opened to this group yet",
+    "name": "Name",
+    "description": "Description",
+    "membersTitle": "Members ({{count}} chosen)",
+    "searchMembers": "Search members",
+    "noUsers": "No matching accounts",
+    "admin": "Admin"
+  },
+  "chip": {
+    "noEdit": "You cannot edit this plugin"
+  },
+  "roles": {
+    "all": "Everyone (all roles)",
+    "admin": "Admin role",
+    "member": "Member role",
+    "short": {
+      "all": "Everyone",
+      "admin": "Role: Admin",
+      "member": "Role: Member"
+    }
+  },
+  "hub": {
+    "title": "Plugin Hub",
+    "description": "Browse, install and manage official and personal plugins; roles and user groups decide who sees and uses each",
+    "search": "Search plugin name, description, tag or author...",
+    "scopeColumn": "Access (roles / groups)",
+    "myAccess": "My access",
+    "subjectRow": "Granted to",
+    "ownershipRow": "Ownership",
+    "official": "Official",
+    "personal": "Personal",
+    "notOpened": "Not granted",
+    "showing": "Showing {{start}}-{{end}} of {{total}} plugins",
+    "empty": "No plugin matches these filters. Clear them to see the full list.",
+    "clear": "Clear ({{count}})",
+    "moreFilters": "More filters",
+    "moreFiltersPicked": "More filters ({{count}} set)",
+    "lessFilters": "Fewer filters",
+    "sortAsc": "Sort ascending",
+    "sortDesc": "Ascending now; click for descending",
+    "sortNone": "Descending now; click for the default order"
+  },
+  "actions": {
+    "grant": "Access",
+    "grantTip": "Manage role and group grants",
+    "grantPersonalTip": "See and control who it is shared with",
+    "share": "Share",
+    "shareTip": "Share with roles, groups or colleagues",
+    "use": "Use",
+    "request": "Request access",
+    "requested": "Requested"
+  },
+  "drawer": {
+    "tabs": {
+      "overview": "Overview",
+      "flow": "Flow",
+      "files": "Files",
+      "deps": "Dependencies",
+      "access": "Access",
+      "share": "Sharing & ownership",
+      "versions": "Versions"
+    },
+    "tabsLabel": "Plugin detail tabs",
+    "close": "Close",
+    "official": "Official",
+    "personal": "Personal",
+    "id": "ID",
+    "typeOwnership": "Type / ownership",
+    "tag": "Tag",
+    "useCase": "Use case",
+    "trust": "Trust / maintainer",
+    "manifest": "Manifest",
+    "suiteItems": "Suite items",
+    "myAccess": "Your access: ",
+    "riskTitle": "Runtime permissions and risk (manifest)",
+    "riskHint": "What the plugin may reach when it runs: network, devices, the sandbox. Managed apart from who may use it.",
+    "risk": {
+      "low": "Low risk",
+      "medium": "Medium risk",
+      "high": "High risk",
+      "unknown": "Risk not declared"
+    },
+    "perm": {
+      "network": "network",
+      "shell": "shell",
+      "filesystem": "filesystem: {{value}}",
+      "tool": "tool: {{name}}",
+      "none": "No extra system access declared"
+    },
+    "flowTitle": "Workflow diagram (each node shows your access to the plugins it calls)",
+    "flowNode": {
+      "granted": "Access granted · {{level}}",
+      "missing": "Cannot use what it calls ({{level}})",
+      "builtin": "Built-in node",
+      "dynamic": "Each tool it calls is checked as it runs"
+    },
+    "filesTitle": "Package files",
+    "selectFile": "Select a file on the left to preview it",
+    "bytes": "{{path}} · {{size}} bytes",
+    "localFiles": "Personal plugins are not in the hub's files; see and change them on their own page.",
+    "openLocal": "Open its page",
+    "depsTitle": "Dependencies and your access to them (granting this plugin can open them too)",
+    "depAccess": "Your access: {{level}}",
+    "noDeps": "No plugin dependencies",
+    "loading": "Loading…",
+    "loadFailed": "Failed to load: {{message}}",
+    "states": {
+      "available": "Available",
+      "installed": "Installed",
+      "partial": "Incomplete",
+      "updateAvailable": "Update available",
+      "incompatible": "Incompatible",
+      "broken": "Broken",
+      "localOnly": "Local only"
+    }
+  },
+  "access": {
+    "ownerBanner": "<strong>Owner: {{owner}}</strong> (may always use and edit it). Add a grant to share it with colleagues, groups or system roles; a member's share with everyone waits for an admin.",
+    "officialBanner": "Grant by <strong>system role</strong> (a quick baseline) and by <strong>user group</strong> (team isolation); several grants give the highest level, and an admin's explicit Hidden wins.",
+    "configured": "Grants ({{count}})",
+    "manageRoles": "Roles and groups",
+    "transfer": "Transfer ownership",
+    "add": "Add grant",
+    "sections": {
+      "role": "By system role",
+      "group": "By user group",
+      "user": "To colleagues"
+    },
+    "covered": "Reaches {{count}} enabled accounts",
+    "byDefault": "Not set yet: everyone may use it by default",
+    "empty": "Not opened to any role or group yet",
+    "inactive": "Disabled",
+    "revoke": "Revoke",
+    "revokeOf": "Revoke {{name}}",
+    "levelOf": "Access of {{name}}",
+    "editDisabled": "Can edit (not editable)",
+    "saved": "Grant saved",
+    "tierChanged": "Changed to {{level}}",
+    "revoked": "Grant revoked",
+    "submitted": "Share submitted for approval; admins are notified",
+    "pendingShare": "{{count}} share request(s) wait for an admin; they apply once approved.",
+    "pendingShareLocked": "{{count}} share request(s) wait for an admin: sharing can change again once it is decided, or after you withdraw it under Approvals.",
+    "readOnly": "You may use this plugin but not change who may use it."
+  },
+  "addGrant": {
+    "title": "Add grant · {{name}}",
+    "subtitle": "Grant a system role for a quick baseline, or a user group to keep teams apart",
+    "target": "1. Who (role / group / colleague)",
+    "roles": "System roles (baseline)",
+    "groups": "User groups (isolation)",
+    "users": "Colleagues (direct)",
+    "roleOption": "{{name}} ({{count}} now)",
+    "groupOption": "{{name}} ({{count}})",
+    "groupDisabledOption": "{{name}} (disabled) ({{count}})",
+    "approvalHint": "Opening a personal plugin to everyone files an approval request and notifies the admins.",
+    "codeHint": "This plugin runs code: sharing it with someone new needs an admin's approval.",
+    "tierAdmin": "2. Level (four choices, Hidden included)",
+    "tierMember": "2. Level (three choices, Can use by default)",
+    "tiers": {
+      "deny": {
+        "name": "Hidden (explicit)",
+        "desc": "Hides the plugin from them and stops its use, over any other grant"
+      },
+      "view": {
+        "name": "Can see",
+        "desc": "Found in lists with its details; not called in conversations or workflows"
+      },
+      "use": {
+        "name": "Can use (recommended)",
+        "desc": "Includes seeing it; called normally in Rex, workflows and pages"
+      },
+      "edit": {
+        "name": "Can edit",
+        "desc": "Includes using it; may change its settings, prompts or drafts",
+        "descOfficial": "Official plugins are read only: Can use at most",
+        "descCode": "Plugins that run code are edited by their owner and admins only: Can use at most",
+        "descType": "Only the owner and admins edit this kind of plugin; it opens up to \"Can use\""
+      }
+    },
+    "missingDeps": "<strong>{{count}} dependencies are not granted:</strong> {{names}}. Without them the plugin fails at those steps.",
+    "autoDeps": "Also grant Can use on those dependencies to the same subject",
+    "save": "Save grant",
+    "submit": "Submit for approval",
+    "savedDeps": "Grant saved; {{count}} dependencies opened too",
+    "targetNoUsers": "1. Pick who (role / user group)"
+  },
+  "transferModal": {
+    "title": "Transfer ownership · {{name}}",
+    "subtitle": "The new owner takes over once they accept; group changes do not undo it",
+    "to": "New owner",
+    "confirm": "Transfer",
+    "sent": "Sent to {{name}}; it applies once they accept",
+    "noOne": "No colleague to transfer to"
+  },
+  "use": {
+    "toast": "Rex is open with {{name}} in the message box",
+    "failed": "Could not open a Rex conversation",
+    "prompt": {
+      "skill": "Use the skill {{name}} ({{id}}): ",
+      "agent": "Ask the agent {{name}} ({{id}}) to: ",
+      "workflow": "Run the workflow {{name}} ({{id}}): ",
+      "tool": "Use the tool {{name}} ({{id}}): ",
+      "device": "Through the device {{name}} ({{id}}): ",
+      "webui": "Open the page {{name}} ({{id}}): ",
+      "component": "Use the scenario suite {{name}} ({{id}}): "
+    }
+  },
+  "todo": {
+    "transfer": "Ownership offered to you",
+    "transferLine": "{{from}} hands you “{{plugin}}”",
+    "requestLine": "{{name}} asks for “{{plugin}}”",
+    "empty": "No approvals or transfers waiting"
+  },
+  "assets": {
+    "newPersonal": {
+      "skill": "New personal skill",
+      "workflow": "New personal workflow",
+      "agent": "New personal agent"
+    },
+    "toHub": "Go to the plugin hub",
+    "header": {
+      "skill": {
+        "title": "Skill library",
+        "description": "Create and reuse security analysis skills. A new skill is yours and ready at once; Share grants it to colleagues, user groups or everyone."
+      },
+      "agent": {
+        "title": "Agents",
+        "description": "Manage the specialist agents work is delegated to; who may call them goes by role and user group."
+      },
+      "workflow": {
+        "title": "Workflows",
+        "description": "Orchestrate automated response flows. Once a workflow is granted, the tools and devices it uses run with it."
+      }
+    }
+  },
+  "security": {
+    "installTitle": "Default access for newly installed plugins",
+    "installSub": "What the install dialog pre-selects when an administrator installs an official plugin from the hub (it can be changed on every install). High-risk plugins and device integrations always start closed.",
+    "install": {
+      "all": "Collaborative (recommended for 3–30 person security teams)",
+      "allHint": "The install dialog pre-selects \"Everyone (all roles) may use it\": usable as soon as it is installed.",
+      "none": "Strict allowlist (isolated departments)",
+      "noneHint": "The install dialog pre-selects \"Not open yet (administrators only)\": a role or group must be granted before anyone else can use it."
+    },
+    "installSaved": "Default access saved",
+    "discoverTitle": "Members find official plugins not open to them",
+    "discoverSub": "Official plugins open to others show to members as \"Can view\", and members can ask for them in the hub.",
+    "discoverLabel": "Let members see official plugins not open to them and ask to use them",
+    "discoverOn": "Members can now find official plugins not open to them",
+    "discoverOff": "Members no longer see official plugins not open to them",
+    "failed": "Could not save"
+  }
+}

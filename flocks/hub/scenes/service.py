@@ -1106,6 +1106,7 @@ async def _prepare_target(suite_id: str, target_version: str, user: Any) -> scen
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     _require_idle(suite_id)
     if not entry.installed:
         raise SceneError(409, "场景尚未安装", "scene_not_installed")
@@ -1178,6 +1179,7 @@ async def delete_suite(suite_id: str, user: Any) -> None:
     """
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
+    await _require_user_may_manage(suite_id, user)
     if not entry.deletable:
         raise SceneError(409, NOT_DELETABLE, "scene_not_deletable")
     # Asked before: once the scene is deleted nothing hides it, and a private scene's id stays unsaid.
@@ -1253,6 +1255,7 @@ async def set_enabled(suite_id: str, enabled: bool, user: Any) -> SceneSuiteEntr
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     if not entry.installed:
         raise SceneError(409, "场景尚未安装", "scene_not_installed")
     async with scene_lock(suite_id):
@@ -1413,6 +1416,7 @@ async def save_config(
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     if not entry.installed:
         raise SceneError(409, "场景安装后才能配置", "scene_not_installed")
     async with scene_lock(suite_id):
@@ -1486,6 +1490,7 @@ async def set_config_secret(suite_id: str, key: str, value: str, user: Any) -> S
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     if not entry.installed:
         raise SceneError(409, "场景安装后才能配置", "scene_not_installed")
     async with scene_lock(suite_id):
@@ -1533,6 +1538,7 @@ async def restore_config(suite_id: str, version: int, user: Any) -> SceneConfigV
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     async with scene_lock(suite_id):
         _require_idle(suite_id)
         entry = await _current_installed(suite_id, user, message="场景安装后才能配置")
@@ -1568,6 +1574,7 @@ async def validate(suite_id: str, user: Any) -> SceneValidationResult:
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     async with scene_lock(suite_id):
         _require_idle(suite_id)
         result = await _run_validation(suite_id, user)
@@ -1859,10 +1866,26 @@ async def prepare_use(suite_id: str, user: Any) -> SceneUse:
     return await _visibly(lambda: _prepare_use_once(suite_id, user))
 
 
+async def _require_user_may_manage(suite_id: str, user: Any) -> None:
+    """Seeing a scene is not maintaining it: a colleague's scene whose share waits for a decision
+    is looked at, not configured, switched or deleted (flocks.hub.access.manage_refusal)."""
+    refusal = await hub_access.manage_refusal("component", suite_id, user)
+    if refusal:
+        raise SceneError(403, refusal, "scene_not_managed_by_user")
+
+
+async def _require_user_may_use(suite_id: str, user: Any) -> None:
+    """Seeing a scene is not using it: 立即使用 needs what the policies (plugin rules) allow."""
+    refusal = await hub_access.use_refusal("component", suite_id, user)
+    if refusal:
+        raise SceneError(403, refusal, "scene_not_open_to_user")
+
+
 async def _prepare_use_once(suite_id: str, user: Any) -> SceneUse:
     entry = await get_suite(suite_id, user)
     _require_open(entry)
     _require_usable(entry)
+    await _require_user_may_use(suite_id, user)
     # The same gate the workspace's pages answer by: 立即使用 does not open what then refuses.
     block = await runtime_block(suite_id)
     if block is not None:
@@ -1894,6 +1917,7 @@ async def attach_session(suite_id: str, session_id: str, user: Any) -> None:
     entry = await get_suite(suite_id, user)
     _require_open(entry)
     _require_usable(entry)
+    await _require_user_may_use(suite_id, user)
     # The same gate as 立即使用 (a stored instance that cannot be read is not an old install's).
     block, seen = await runtime_gate(suite_id)
     if block is not None:

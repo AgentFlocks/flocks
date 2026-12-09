@@ -80,7 +80,9 @@ def _parse_model(model: Optional[str]) -> Optional[Dict[str, str]]:
     return {"modelID": model}
 
 
-async def _resolve_skill_content(skill_names: List[str], *, scope: Optional[str] = None) -> Dict[str, Any]:
+async def _resolve_skill_content(
+    skill_names: List[str], *, scope: Optional[str] = None, ctx: Optional[ToolContext] = None,
+) -> Dict[str, Any]:
     skill_names = [str(name).strip() for name in (skill_names or []) if str(name).strip()]
     if len(skill_names) == 0:
         return {"content": None, "error": None}
@@ -103,7 +105,13 @@ async def _resolve_skill_content(skill_names: List[str], *, scope: Optional[str]
         # Only surface enabled skills to the LLM — listing disabled ones in
         # an error message would invite the model to retry with them.
         all_skills = await Skill.list_enabled()
-        available = ", ".join(s.name for s in all_skills) or "none"
+        names = [s.name for s in all_skills]
+        if ctx is not None:
+            # Not the skills the delegating user may not use.
+            from flocks.plugin_access.runtime import usable_names
+
+            names = await usable_names(ctx, "skill", names)
+        available = ", ".join(names) or "none"
         return {"content": None, "error": f"Skills not found: {', '.join(missing)}. Available: {available}"}
     return {"content": "\n\n".join(resolved), "error": None}
 
@@ -261,7 +269,7 @@ async def delegate_task_tool(
     if execution_ended():
         return ToolResult(success=False, error="Execution stopped")
 
-    skill_result = await _resolve_skill_content(load_skills, scope=ctx.session_id)
+    skill_result = await _resolve_skill_content(load_skills, scope=ctx.session_id, ctx=ctx)
     if skill_result["error"]:
         return ToolResult(success=False, error=skill_result["error"])
 

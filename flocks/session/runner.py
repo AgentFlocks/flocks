@@ -1968,6 +1968,20 @@ class SessionRunner:
         # Resolve agent
         agent_name = last_user.agent or self.agent_name
         agent = await Agent.get(agent_name) or await Agent.get("rex")
+        # Plugin rules: a session keeps its agent only while its user may use it.
+        from flocks.plugin_access.runtime import agent_refusal as _plugin_access_agent_refusal
+
+        refusal = await _plugin_access_agent_refusal(agent.name, self.session.id)
+        if refusal:
+            error_dict = self._build_session_error_dict(
+                refusal, name="PluginAccessDenied", display_message=refusal, data={"agent": agent.name},
+            )
+            await self._create_error_assistant_message(
+                last_user=last_user, agent=agent, error_message=refusal, error_dict=error_dict, visible_text=refusal,
+            )
+            if self.callbacks.on_error:
+                await self.callbacks.on_error(refusal)
+            return StepResult(action="stop", error=refusal)
         self._turn_permission_ruleset = self._permission_ruleset_for_agent(agent)
         self._turn_delegating_sessions = None
 
@@ -2078,12 +2092,19 @@ class SessionRunner:
         # ``PromptRequest.system`` is a per-turn override of the agent prompt;
         # the rest of the system prompt (environment, tools, memory) stays.
         system_override = getattr(last_user, "system", None)
+        from flocks.plugin_access.runtime import (
+            agent_prompt as _plugin_access_agent_prompt,
+            agent_skill_names as _plugin_access_agent_skills,
+        )
+
         system_prompts = await SessionPrompt.build_system_prompt_blocks(
             session_id=self.session.id,
             session_directory=self.session.directory,
             agent_name=agent.name,
-            agent_prompt=system_override or getattr(agent, "prompt", None),
-            agent_skill_names=getattr(agent, "skills", ()) or (),
+            # Without the skills, agents and workflows the session's user may not use.
+            agent_prompt=system_override or await _plugin_access_agent_prompt(agent, self.session.id),
+            # A personal agent's skills only as far as the session's user may use them.
+            agent_skill_names=await _plugin_access_agent_skills(agent, self.session.id),
             prompt_profile=getattr(agent, "prompt_profile", "standard"),
             provider_id=self.provider_id,
             model_id=self.model_id,

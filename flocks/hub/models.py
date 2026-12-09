@@ -183,6 +183,8 @@ class HubCatalogEntry(BaseModel):
     description: str = ""
     descriptionCn: Optional[str] = None
     version: str = "0.0.0"
+    #: The manifest's author; a colleague's own plugin names its owner. Matched by ``q``.
+    author: Optional[str] = None
     category: str = "default"
     tags: list[str] = Field(default_factory=list)
     useCases: list[str] = Field(default_factory=list)
@@ -199,6 +201,9 @@ class HubCatalogEntry(BaseModel):
     native: bool = False
     brokenReason: Optional[str] = None
     guidedInstall: Optional[HubGuidedInstall] = None
+    #: What the signed-in user may do with it, when plugin rules are on
+    #: (flocks.plugin_access.hub_catalog); None otherwise.
+    access: Optional[dict[str, Any]] = None
 
 
 class HubTaxonomy(BaseModel):

@@ -23,9 +23,11 @@ function ServiceCard({
 }) {
   const { t } = useTranslation('task');
   const [keyVisible, setKeyVisible] = useState(false);
+  // The key is left out for users who may not see it (only that one is set).
+  const apiKey = service.apiKey ?? '';
   const maskedKey = keyVisible
-    ? service.apiKey
-    : `${service.apiKey.slice(0, 6)}${'•'.repeat(Math.max(0, service.apiKey.length - 12))}${service.apiKey.slice(-6)}`;
+    ? apiKey
+    : `${apiKey.slice(0, 6)}${'•'.repeat(Math.max(0, apiKey.length - 12))}${apiKey.slice(-6)}`;
 
   const locale = i18n.language ?? 'zh-CN';
   const publishedDate = new Date(service.publishedAt).toLocaleString(locale, {
@@ -82,30 +84,38 @@ function ServiceCard({
       <div>
         <label className="block text-xs text-gray-400 mb-1">API Key</label>
         <div className="flex items-center gap-1 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-2">
-          <span className="text-xs font-mono text-gray-700 flex-1 truncate">{maskedKey}</span>
-          <button
-            onClick={() => setKeyVisible(v => !v)}
-            className="text-xs text-slate-600 hover:text-slate-800 px-1 flex-shrink-0"
-          >
-            {keyVisible ? t('services.hideKey') : t('services.showKey')}
-          </button>
-          <CopyButton text={service.apiKey} />
+          {apiKey ? (
+            <>
+              <span className="text-xs font-mono text-gray-700 flex-1 truncate">{maskedKey}</span>
+              <button
+                onClick={() => setKeyVisible(v => !v)}
+                className="text-xs text-slate-600 hover:text-slate-800 px-1 flex-shrink-0"
+              >
+                {keyVisible ? t('services.hideKey') : t('services.showKey')}
+              </button>
+              <CopyButton text={apiKey} />
+            </>
+          ) : (
+            <span className="text-xs text-gray-500 flex-1 truncate">{t('services.keyWithheld')}</span>
+          )}
         </div>
       </div>
 
-      {/* Quick call example */}
-      <div>
-        <label className="block text-xs text-gray-400 mb-1">{t('services.quickCall')}</label>
-        <div className="bg-gray-900 rounded-lg px-3 py-2 relative overflow-x-auto">
-          <pre className="text-xs text-gray-300 font-mono whitespace-pre">{`curl -X POST ${service.invokeUrl} \\
-  -H "X-API-Key: ${service.apiKey}" \\
+      {/* Quick call example (it carries the key) */}
+      {apiKey && (
+        <div>
+          <label className="block text-xs text-gray-400 mb-1">{t('services.quickCall')}</label>
+          <div className="bg-gray-900 rounded-lg px-3 py-2 relative overflow-x-auto">
+            <pre className="text-xs text-gray-300 font-mono whitespace-pre">{`curl -X POST ${service.invokeUrl} \\
+  -H "X-API-Key: ${apiKey}" \\
   -H "Content-Type: application/json" \\
   -d '{"inputs": {}}'`}</pre>
-          <div className="absolute top-1.5 right-1.5">
-            <CopyButton text={`curl -X POST ${service.invokeUrl} \\\n  -H "X-API-Key: ${service.apiKey}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"inputs": {}}'`} />
+            <div className="absolute top-1.5 right-1.5">
+              <CopyButton text={`curl -X POST ${service.invokeUrl} \\\n  -H "X-API-Key: ${apiKey}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"inputs": {}}'`} />
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       {canRestart && (
         <div className={`grid gap-2 ${isRunning ? 'grid-cols-2' : 'grid-cols-1'}`}>

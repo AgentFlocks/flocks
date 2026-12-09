@@ -1515,6 +1515,9 @@ class WorkflowEngine:
             )
         assert node.workflow_id, "subworkflow node requires workflow_id"
         assert self.workflow_loader is not None
+        refusal = self._subworkflow_refusal(node.workflow_id, _runtime)
+        if refusal:
+            raise NodeExecutionError(node_id=node.id, message=refusal)
         try:
             sub_wf = self.workflow_loader(node.workflow_id)
         except NodeExecutionError:
@@ -1549,6 +1552,25 @@ class WorkflowEngine:
         last_outputs = result.outputs or (result.history[-1].outputs if result.history else {})
         output_k = node.output_key or "output"
         return {output_k: last_outputs}, ""
+
+    def _subworkflow_refusal(self, workflow_id: str, runtime: Optional["Runtime"]) -> Optional[str]:
+        """Why the run's user may not run this sub-workflow (plugin rules); None when they may."""
+        from flocks.plugin_access.users import enabled as plugin_access_enabled
+
+        if not plugin_access_enabled():
+            return None
+        from flocks.plugin_access.hook import subworkflow_refusal
+        from flocks.workflow._async_runtime import run_sync as _run_sync_on_shared_loop
+
+        registry = getattr(runtime or self.runtime, "tool_registry", None)
+        resolver = getattr(registry, "_tool_context", None)
+        ctx = None
+        if callable(resolver):
+            try:
+                ctx = resolver()
+            except Exception:
+                ctx = None
+        return _run_sync_on_shared_loop(subworkflow_refusal(ctx, workflow_id))
 
     def _select_edges(self, node: Any, payload: Dict[str, Any], edges: List[Edge]) -> List[Edge]:
         return EdgeResolver(dataflow_mode=self.dataflow_mode, trace=self.trace).select_edges(node, payload, edges)

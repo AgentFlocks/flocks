@@ -144,6 +144,7 @@ def _create_nested_tool_context(
     ctx: ToolContext,
     *,
     workflow_id: str | None = None,
+    registered_workflow_id: str | None = None,
 ) -> ToolContext:
     """Create an isolated child ToolContext for workflow node tools.
 
@@ -177,6 +178,9 @@ def _create_nested_tool_context(
             "workflow_id": str(workflow_id),
             "action_name": "run_workflow",
         }
+    # The stored workflow that runs (none for an inline definition or a file):
+    # what the plugin rules let its tool calls do (flocks.plugin_access.hook).
+    extra["plugin_access"] = {"workflow_id": str(registered_workflow_id)} if registered_workflow_id else {}
 
     return ToolContext(
         session_id=ctx.session_id,
@@ -774,6 +778,7 @@ async def run_workflow_tool(
         nested_tool_ctx = _create_nested_tool_context(
             ctx,
             workflow_id=display_workflow_id,
+            registered_workflow_id=registered_workflow_id,
         )
         call_kwargs: Dict[str, Any] = {
             "workflow": workflow_source,

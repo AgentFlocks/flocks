@@ -18,6 +18,14 @@ import { useToast } from '@/components/common/Toast';
 import PluginGroupButton from '@/components/plugin-groups/PluginGroupButton';
 import { useWorkflows } from '@/hooks/useWorkflow';
 import {
+  HubLinkButton,
+  PluginAccessFoot,
+  PluginAccessSummaries,
+  PluginAccessTags,
+  useAssetPageHeader,
+  usePersonalCreateLabel,
+} from '@/components/pluginAccess/PluginAccessSummaries';
+import {
   WorkflowCapabilityState,
   WorkflowSummary,
   WorkflowTriggerStatusSummary,
@@ -89,6 +97,10 @@ const CAPABILITY_DETAIL_LABEL_KEYS = {
 
 export default function WorkflowPage() {
   const { t, i18n } = useTranslation('workflow');
+  // 新建个人工作流: what a member's button says while the plugin rules are on.
+  const personalCreateLabel = usePersonalCreateLabel('workflow');
+  // 技能库 / 智能体 / 工作流 as the prototype titles them, while the plugin rules are on.
+  const assetHeader = useAssetPageHeader('workflow');
   const navigate = useNavigate();
   const { workflows, loading, error, refetch } = useWorkflows();
   const [refreshing, setRefreshing] = useState(false);
@@ -183,10 +195,11 @@ export default function WorkflowPage() {
   const showCustom  = customWorkflows.length > 0;
 
   return (
+    <PluginAccessSummaries type="workflow" ids={workflows.map((workflow) => workflow.id)}>
     <div className="h-full flex flex-col">
       <PageHeader
-        title={t('pageTitle')}
-        description={t('pageDescription')}
+        title={assetHeader?.title ?? t('pageTitle')}
+        description={assetHeader?.description ?? t('pageDescription')}
         icon={<WorkflowIcon className="w-8 h-8" />}
         // Refresh / create actions intentionally live in the toolbar below so
         // the page header stays uniform with Skill/Agent pages.
@@ -214,8 +227,9 @@ export default function WorkflowPage() {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 text-white rounded-lg hover:bg-red-700 transition-colors text-sm"
           >
             <Plus className="w-4 h-4" />
-            {t('createWorkflow')}
+            {personalCreateLabel ?? t('createWorkflow')}
           </button>
+          <HubLinkButton type="workflow" />
         </div>
       </div>
 
@@ -237,7 +251,7 @@ export default function WorkflowPage() {
                 className="inline-flex items-center gap-2 px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700"
               >
                 <Plus className="w-5 h-5" />
-                {t('createWorkflow')}
+                {personalCreateLabel ?? t('createWorkflow')}
               </button>
             }
           />
@@ -271,6 +285,7 @@ export default function WorkflowPage() {
         </div>
       </div>
     </div>
+    </PluginAccessSummaries>
   );
 }
 
@@ -453,6 +468,7 @@ function WorkflowCard({ workflow, grouping, layout = 'cards' }: { workflow: Work
               <span className="whitespace-nowrap text-[10px] text-gray-400">
                 {workflow.nodeCount} {t('stats.nodes')}
               </span>
+              <PluginAccessTags id={workflow.id} />
             </div>
           </div>
 
@@ -471,6 +487,7 @@ function WorkflowCard({ workflow, grouping, layout = 'cards' }: { workflow: Work
         <p className="text-xs text-gray-500 leading-relaxed line-clamp-2">
           {workflow.description || t('noDescription')}
         </p>
+        <PluginAccessFoot id={workflow.id} name={displayName} />
 
         <div
           ref={statusLineRef}

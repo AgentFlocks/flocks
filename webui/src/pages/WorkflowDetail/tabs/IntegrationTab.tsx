@@ -322,7 +322,7 @@ function buildApiCardGuideAction(
             driver: service.driver,
             serviceUrl: service.serviceUrl,
             invokeUrl: service.invokeUrl,
-            apiKeyConfigured: Boolean(service.apiKey),
+            apiKeyConfigured: Boolean(service.apiKey || service.apiKeyConfigured),
             publishedAt: service.publishedAt,
           }
         : {
