@@ -133,7 +133,14 @@ def test_tool_lookup_never_leaves_the_tool_roots(tmp_path, monkeypatch):
         assert tool_loader._find_yaml_file(name) is None, name
 
 
-def test_deleting_a_tool_keeps_a_handler_outside_its_directory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("script", ["own", "outside", "absolute"])
+def test_deleting_a_tool_deletes_no_handler_script(tmp_path, monkeypatch, script):
+    """Deleting a tool removes its YAML and nothing else.
+
+    ``script_file`` can name any file (``../`` steps, an absolute path), and
+    which handler no other tool needs cannot be told reliably: tools share a
+    handler through relative paths and links, and one may be added meanwhile.
+    """
     import yaml
 
     from flocks.tool import tool_loader
@@ -141,157 +148,61 @@ def test_deleting_a_tool_keeps_a_handler_outside_its_directory(tmp_path, monkeyp
 
     plugin_dir = tmp_path / "plugins" / "tools" / "api" / "acme"
     plugin_dir.mkdir(parents=True)
+    own = plugin_dir / "acme_lookup.handler.py"
     shared = tmp_path / "shared_handler.py"
-    shared.write_text("def handle(ctx): pass\n", encoding="utf-8")
+    for handler in (own, shared):
+        handler.write_text("def handle(ctx): pass\n", encoding="utf-8")
+    script_file = {"own": own.name, "outside": "../../../../shared_handler.py", "absolute": str(shared)}[script]
     yaml_path = plugin_dir / "acme_lookup.yaml"
     yaml_path.write_text(
-        yaml.safe_dump({"name": "acme_lookup", "handler": {"type": "script", "script_file": "../../../../shared_handler.py"}}),
-        encoding="utf-8",
-    )
-    own_yaml = plugin_dir / "acme_own.yaml"
-    own_handler = plugin_dir / "acme_own.handler.py"
-    own_handler.write_text("def handle(ctx): pass\n", encoding="utf-8")
-    own_yaml.write_text(
-        yaml.safe_dump({"name": "acme_own", "handler": {"type": "script", "script_file": "acme_own.handler.py"}}),
+        yaml.safe_dump({"name": "acme_lookup", "handler": {"type": "script", "script_file": script_file}}),
         encoding="utf-8",
     )
     monkeypatch.setitem(ToolRegistry._tools, "acme_lookup", SimpleNamespace(_yaml_path=yaml_path))
-    monkeypatch.setitem(ToolRegistry._tools, "acme_own", SimpleNamespace(_yaml_path=own_yaml))
 
     assert tool_loader.delete_yaml_tool("acme_lookup") is True
-    assert not yaml_path.exists() and shared.exists()
-    assert tool_loader.delete_yaml_tool("acme_own") is True
-    assert not own_yaml.exists() and not own_handler.exists()
+    assert not yaml_path.exists()
+    assert own.exists() and shared.exists()
 
 
-def test_deleting_one_tool_keeps_the_handler_its_siblings_share(tmp_path, monkeypatch):
-    """Several tools of a plugin share one handler (huaweicloud_waf: hw_waf.handler.py)."""
-    import yaml
+def test_a_deleted_tools_handler_does_not_run_on_a_plugin_scan(tmp_path, monkeypatch):
+    """The handler a deleted tool leaves behind is not imported by the plugin scan.
 
-    from flocks.tool import tool_loader
-    from flocks.tool.registry import ToolRegistry
-
-    plugin_dir = tmp_path / "plugins" / "tools" / "device" / "acme_waf"
-    plugin_dir.mkdir(parents=True)
-    handler = plugin_dir / "acme_waf.handler.py"
-    handler.write_text("def handle(ctx): pass\n", encoding="utf-8")
-    for tool in ("acme_waf_event", "acme_waf_host"):
-        (plugin_dir / f"{tool}.yaml").write_text(
-            yaml.safe_dump({"name": tool, "handler": {"type": "script", "script_file": "acme_waf.handler.py"}}),
-            encoding="utf-8",
-        )
-        monkeypatch.setitem(ToolRegistry._tools, tool, SimpleNamespace(_yaml_path=plugin_dir / f"{tool}.yaml"))
-
-    assert tool_loader.delete_yaml_tool("acme_waf_event") is True
-    assert handler.exists(), "acme_waf_host still uses it"
-    assert tool_loader.delete_yaml_tool("acme_waf_host") is True
-    assert not handler.exists(), "the last user removes it"
-
-
-def test_deleting_a_tool_keeps_a_handler_a_tool_elsewhere_names(tmp_path, monkeypatch):
-    import yaml
-
-    from flocks.tool import tool_loader
-    from flocks.tool.registry import ToolRegistry
-
-    tools_root = tmp_path / "plugins" / "tools"
-    owner_dir = tools_root / "api" / "acme"
-    other_dir = tools_root / "api" / "acme_extra"
-    owner_dir.mkdir(parents=True)
-    other_dir.mkdir(parents=True)
-    monkeypatch.setattr(tool_loader, "_TOOLS_SUBDIR", tools_root)
-    monkeypatch.chdir(tmp_path)
-    handler = owner_dir / "acme.handler.py"
-    handler.write_text("def handle(ctx): pass\n", encoding="utf-8")
-    owner_yaml = owner_dir / "acme_lookup.yaml"
-    owner_yaml.write_text(
-        yaml.safe_dump({"name": "acme_lookup", "handler": {"type": "script", "script_file": "acme.handler.py"}}),
-        encoding="utf-8",
-    )
-    (other_dir / "acme_report.yaml").write_text(
-        yaml.safe_dump({"name": "acme_report", "handler": {"type": "script", "script_file": "../acme/acme.handler.py"}}),
-        encoding="utf-8",
-    )
-    monkeypatch.setitem(ToolRegistry._tools, "acme_lookup", SimpleNamespace(_yaml_path=owner_yaml))
-
-    assert tool_loader.delete_yaml_tool("acme_lookup") is True
-    assert not owner_yaml.exists()
-    assert handler.exists(), "acme_report in another directory still uses it"
-
-
-def test_deleting_a_tool_keeps_a_handler_a_linked_yaml_names(tmp_path, monkeypatch):
-    """A script is named relative to the path a YAML is loaded through.
-
-    A device tool loaded from outside the tool roots names the handler; a link
-    to that YAML inside the roots names something else. Seeing the link first
-    must not hide the loaded path.
+    The scan imports the ``.py`` files under ``tools/`` for plugin tools. A YAML
+    tool's ``*.handler.py`` is loaded through its YAML only, so once the YAML is
+    gone its top-level code no longer runs; other modules are still imported.
     """
     import yaml
 
+    from flocks.plugin.loader import PluginLoader
     from flocks.tool import tool_loader
     from flocks.tool.registry import ToolRegistry
 
-    tools_root = tmp_path / "plugins" / "tools"
-    owner_dir = tools_root / "api" / "acme"
-    owner_dir.mkdir(parents=True)
-    monkeypatch.setattr(tool_loader, "_TOOLS_SUBDIR", tools_root)
-    monkeypatch.chdir(tmp_path)
-    handler = owner_dir / "acme.handler.py"
-    handler.write_text("def handle(ctx): pass\n", encoding="utf-8")
-    owner_yaml = owner_dir / "acme_lookup.yaml"
-    owner_yaml.write_text(
-        yaml.safe_dump({"name": "acme_lookup", "handler": {"type": "script", "script_file": "acme.handler.py"}}),
-        encoding="utf-8",
-    )
-    device_dir = tmp_path / "devices" / "acme_device"
-    device_dir.mkdir(parents=True)
-    device_yaml = device_dir / "acme_device.yaml"
-    device_yaml.write_text(
-        yaml.safe_dump({
-            "name": "acme_device",
-            "handler": {"type": "script", "script_file": "../../plugins/tools/api/acme/acme.handler.py"},
-        }),
-        encoding="utf-8",
-    )
-    link_dir = tools_root / "api" / "mirror"
-    link_dir.mkdir(parents=True)
-    (link_dir / "acme_device.yaml").symlink_to(device_yaml)
-    monkeypatch.setitem(ToolRegistry._tools, "acme_device", SimpleNamespace(_yaml_path=device_yaml))
-    monkeypatch.setitem(ToolRegistry._tools, "acme_lookup", SimpleNamespace(_yaml_path=owner_yaml))
+    root = tmp_path / "plugins"
+    plugin_dir = root / "tools" / "api" / "acme"
+    plugin_dir.mkdir(parents=True)
+    ran = tmp_path / "ran"
+    ran.mkdir()
 
+    def module(marker: str, body: str) -> str:
+        return f"from pathlib import Path\nPath({str(ran)!r}, {marker!r}).touch()\n{body}"
+
+    (plugin_dir / "acme_lookup.handler.py").write_text(module("handler", "def handle(ctx):\n    return None\n"), encoding="utf-8")
+    (plugin_dir / "acme_helpers.py").write_text(module("plugin", "TOOLS = []\n"), encoding="utf-8")
+    yaml_path = plugin_dir / "acme_lookup.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump({"name": "acme_lookup", "handler": {"type": "script", "script_file": "acme_lookup.handler.py"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setitem(ToolRegistry._tools, "acme_lookup", SimpleNamespace(_yaml_path=yaml_path))
     assert tool_loader.delete_yaml_tool("acme_lookup") is True
-    assert handler.exists(), "acme_device, loaded from devices/, still uses it"
 
+    monkeypatch.setattr(PluginLoader, "_plugin_root", root)
+    monkeypatch.setattr(PluginLoader, "_extension_points", dict(PluginLoader._extension_points))
+    ToolRegistry._register_plugin_extension_point()
+    PluginLoader.load_default_for_extension("TOOLS")
 
-def test_deleting_a_tool_keeps_the_handler_when_a_tool_directory_cannot_be_read(tmp_path, monkeypatch):
-    import yaml
-
-    from flocks.tool import tool_loader
-    from flocks.tool.registry import ToolRegistry
-
-    tools_root = tmp_path / "plugins" / "tools"
-    owner_dir = tools_root / "api" / "acme"
-    locked = tools_root / "api" / "locked"
-    owner_dir.mkdir(parents=True)
-    locked.mkdir(parents=True)
-    monkeypatch.setattr(tool_loader, "_TOOLS_SUBDIR", tools_root)
-    monkeypatch.chdir(tmp_path)
-    handler = owner_dir / "acme.handler.py"
-    handler.write_text("def handle(ctx): pass\n", encoding="utf-8")
-    owner_yaml = owner_dir / "acme_lookup.yaml"
-    owner_yaml.write_text(
-        yaml.safe_dump({"name": "acme_lookup", "handler": {"type": "script", "script_file": "acme.handler.py"}}),
-        encoding="utf-8",
-    )
-    monkeypatch.setitem(ToolRegistry._tools, "acme_lookup", SimpleNamespace(_yaml_path=owner_yaml))
-    locked.chmod(0)
-    try:
-        if os.access(locked, os.R_OK):
-            pytest.skip("running with permissions that read any directory")
-        assert tool_loader.delete_yaml_tool("acme_lookup") is True
-        assert handler.exists(), "a tool in the unreadable directory may use it"
-    finally:
-        locked.chmod(0o755)
+    assert sorted(path.name for path in ran.iterdir()) == ["plugin"]
 
 
 def test_script_handler_must_be_inside_a_plugin_root_not_a_lookalike(tmp_path, monkeypatch):

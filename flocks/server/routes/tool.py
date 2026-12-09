@@ -1960,9 +1960,7 @@ async def delete_tool(name: str, _admin: object = Depends(require_admin)):
     deleted = False
     if find_yaml_tool(name):
         try:
-            # Looks through the tool YAML files for a shared handler: off the
-            # event loop.
-            deleted = await asyncio.to_thread(delete_yaml_tool, name)
+            deleted = delete_yaml_tool(name)
         except Exception as e:
             log.error("tool.delete.error", {"error": str(e), "name": name})
             raise HTTPException(status_code=500, detail=str(e))

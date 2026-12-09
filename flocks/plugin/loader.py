@@ -303,6 +303,12 @@ class ExtensionPoint:
     replacement instances that have not been started.
     """
 
+    skip_module_suffixes: tuple = ()
+    """Endings of file names (``".handler.py"``) that are not modules of this
+    extension point: the scan never imports them. YAML tools load the script
+    handler they name themselves, so importing it here only ran its top-level
+    code, and kept running it once the tool was deleted."""
+
     _seen_keys: Set[str] = field(default_factory=set, repr=False)
     _loaded: bool = field(default=False, repr=False)
 
@@ -745,6 +751,8 @@ class PluginLoader:
             source_path = Path(source)
             if source_path.suffix in (".yaml", ".yml"):
                 cls._load_yaml_source(ext, source_path)
+                continue
+            if ext.skip_module_suffixes and source_path.name.endswith(ext.skip_module_suffixes):
                 continue
 
             try:
