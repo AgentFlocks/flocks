@@ -493,7 +493,9 @@ class TestUsageTracking:
         )
         from flocks.session.session import SessionInfo, SessionTime
 
-        usage_service._auto_backfill_complete = False
+        # Explicit backfills below; keep the stats calls from starting the
+        # automatic one in a loop this test closes right after.
+        usage_service._auto_backfill_complete = True
 
         session = SessionInfo(
             id="ses_backfill_live",
@@ -538,7 +540,7 @@ class TestUsageTracking:
             pricing=PriceConfig(input=3.0, output=15.0, cache_read=0.3, cache_write=3.75),
         )))
 
-        async def fake_list_all():
+        async def fake_list_all(**_kwargs):
             return [session]
 
         async def fake_list_messages(session_id: str, include_archived: bool = False):
@@ -651,7 +653,9 @@ class TestUsageTracking:
         )
         from flocks.session.session import SessionInfo, SessionTime
 
-        usage_service._auto_backfill_complete = False
+        # Explicit backfills below; keep the stats calls from starting the
+        # automatic one in a loop this test closes right after.
+        usage_service._auto_backfill_complete = True
 
         session = SessionInfo(
             id="ses_backfill",
@@ -683,7 +687,7 @@ class TestUsageTracking:
             cost=1.25,
         )
 
-        async def fake_list_all():
+        async def fake_list_all(**_kwargs):
             return [session]
 
         async def fake_list_messages(session_id: str, include_archived: bool = False):

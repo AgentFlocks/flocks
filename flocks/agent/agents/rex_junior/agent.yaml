@@ -7,5 +7,23 @@ hidden: false
 tags: [system]
 color: "#20B2AA"
 delegatable: true
-# Explicit tool allowlist for the focused executor.
-tools: []
+# Explicit tool allowlist for the focused executor. A subagent's turn is
+# offered only the tools it declares, so an empty list leaves it none.
+tools:
+  - read
+  - glob
+  - grep
+  - edit
+  - write
+  - apply_patch
+  - bash
+  - skill_load
+  - delegate_task
+  - todo
+  - run_workflow
+  - run_workflow_node
+  - webfetch
+  - websearch
+  - channel_message
+  # Delegation asks the child to report intermediate results this way.
+  - send_to_session

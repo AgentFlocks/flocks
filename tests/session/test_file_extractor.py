@@ -19,8 +19,10 @@ from flocks.session.utils.file_extractor import (
     extract_file_text,
     file_download_url_to_path,
     file_url_to_path,
+    attachment_input,
     is_text_extractable_mime,
     read_file_part_bytes,
+    sent_as_image,
     truncate_extracted_text,
 )
 
@@ -261,7 +263,7 @@ class TestExtractFileText:
 
     def test_image_file_returns_none(self, tmp_path):
         f = tmp_path / "image.png"
-        f.write_bytes(b"\x89PNG\r\n")
+        f.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
         result = extract_file_text(mime="image/png", filename="image.png", url=f.as_uri())
         assert result is None
 
@@ -300,3 +302,33 @@ class TestExtractFileText:
         result = extract_file_text(mime="text/plain", filename="inline.txt", url=url)
         assert result is not None
         assert "inline content from data uri" in result
+
+
+# ---------------------------------------------------------------------------
+# sent_as_image
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "data, declared, expected",
+    [
+        (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(200), "text/plain", True),
+        (b"just a note\n" * 20, "image/png", False),
+        (b'<svg xmlns="http://www.w3.org/2000/svg"><title>logo</title></svg>', "image/svg+xml", False),
+        (b"II*\x00\x08\x00\x00\x00" + bytes(64), "image/tiff", False),
+    ],
+)
+def test_sent_as_image_agrees_with_what_the_model_gets(tmp_path, data, declared, expected):
+    """Earlier turns leave out exactly what the latest turn sends as an image, by bytes."""
+    stored = tmp_path / "upl_file"
+    stored.write_bytes(data)
+    urls = [stored.resolve().as_uri(), f"data:{declared};base64," + base64.b64encode(data).decode()]
+    for url in urls:
+        assert sent_as_image(url=url, filename="file") is expected
+        assert (attachment_input(url=url, filename="file").kind == "image") is expected
+
+
+def test_sent_as_image_is_false_for_what_cannot_be_read(tmp_path):
+    assert sent_as_image(url="", filename="a.png") is False
+    assert sent_as_image(url=(tmp_path / "gone.png").resolve().as_uri(), filename="a.png") is False
+    assert sent_as_image(url="data:image/png;base64,@@@", filename="a.png") is False

@@ -205,7 +205,7 @@
     "showSecretAria": "显示{{label}}",
     "hideSecretAria": "隐藏{{label}}",
     "sslLabel": "SSL 验证",
-    "sslHint": "关闭可访问自签名证书的内网设备",
+    "sslHint": "关闭可访问自签名证书或只支持旧版 TLS 的内网设备",
     "enabledLabel": "启用设备",
     "enabledHint": "关闭后 Agent 不会调用此设备的工具",
     "aiAssistTitle": "Rex 辅助配置",

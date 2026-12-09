@@ -276,6 +276,22 @@ resolve_root_dir() {
   return 1
 }
 
+# `sudo bash scripts/install.sh` on a checkout in your own directory installs for root: the venv in the
+# checkout would belong to root and the flocks command and its data would go under root's home, so the
+# account that ran sudo could not use it.
+refuse_sudo_into_own_directory() {
+  local dir owner
+  [[ "$(id -u)" == "0" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] || return 0
+  for dir in "$ROOT_DIR" "$(dirname "$ROOT_DIR")"; do
+    owner="$(ls -ld "$dir" | awk '{print $3}')"
+    [[ "$owner" == "${SUDO_USER}" ]] || continue
+    if is_zh_install; then
+      fail "现在是用 sudo 以 root 身份在 ${SUDO_USER} 自己的目录（${dir}）里安装：装出来是 root 的（.venv 归 root，flocks 命令和数据在 root 的主目录），${SUDO_USER} 用不了。请去掉 sudo，用 ${SUDO_USER} 自己运行，需要管理员权限的步骤脚本会自己调用 sudo；确实要装给 root 用，先 sudo -i，再把源码放到 root 自己的目录（如 /root、/opt）里运行。"
+    fi
+    fail "Running as root through sudo in ${SUDO_USER}'s own directory (${dir}): the install would be root's (.venv owned by root, the flocks command and data under root's home), so ${SUDO_USER} could not use it. Run this script as ${SUDO_USER} without sudo; it asks for sudo itself where administrator rights are needed. To install for root, run it as root on a copy in a directory root owns, such as /root or /opt."
+  done
+}
+
 print_clone_hint_and_exit() {
   if is_zh_install; then
     cat <<EOF
@@ -1109,6 +1125,7 @@ main() {
   refresh_path
 
   resolve_root_dir || print_clone_hint_and_exit
+  refuse_sudo_into_own_directory
 
   if is_zh_install; then
     info "项目目录: $ROOT_DIR"

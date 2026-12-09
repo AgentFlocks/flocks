@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from flocks.project.instance import Instance
 
@@ -17,30 +18,41 @@ from flocks.project.instance import Instance
 _EXTENSION_HUB_ROOTS: dict[str, Path] = {}
 
 
-def _candidate_roots() -> list[Path]:
-    roots: list[Path] = []
+@lru_cache(maxsize=1)
+def _package_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+@lru_cache(maxsize=8)
+def _resolved_directory(directory: str) -> Path:
+    return Path(directory).resolve()
+
+
+def _candidate_roots() -> Iterator[Path]:
+    """Where the bundled hub may be, best first; made as they are walked, as the walk ends at the
+    first that exists (the root is looked up on every request a scene page makes)."""
     env_root = os.getenv("FLOCKS_HUB_ROOT")
     if env_root:
-        roots.append(Path(env_root).expanduser())
+        yield Path(env_root).expanduser()
 
     project_dir = Instance.get_directory()
     if project_dir:
-        roots.append(Path(project_dir) / ".flocks" / "flockshub")
+        yield Path(project_dir) / ".flocks" / "flockshub"
 
-    cwd = Path.cwd().resolve()
-    roots.extend(candidate / ".flocks" / "flockshub" for candidate in [cwd, *cwd.parents])
+    cwd = _resolved_directory(os.getcwd())
+    for candidate in (cwd, *cwd.parents):
+        yield candidate / ".flocks" / "flockshub"
 
-    package_root = Path(__file__).resolve().parents[2]
-    roots.append(package_root / ".flocks" / "flockshub")
-    roots.append(package_root.parent / ".flocks" / "flockshub")
-    return roots
+    package_root = _package_root()
+    yield package_root / ".flocks" / "flockshub"
+    yield package_root.parent / ".flocks" / "flockshub"
 
 
 def get_bundled_hub_root() -> Path:
     for root in _candidate_roots():
         if root.is_dir():
             return root
-    return Path.cwd().resolve() / ".flocks" / "flockshub"
+    return _resolved_directory(os.getcwd()) / ".flocks" / "flockshub"
 
 
 def register_hub_root(name: str, root: Path) -> None:

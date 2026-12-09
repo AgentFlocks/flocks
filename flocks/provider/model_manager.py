@@ -92,6 +92,18 @@ class ModelManager:
 
     # ==================== Model Settings ====================
 
+    @staticmethod
+    def _setting_from_raw(
+        provider_id: str, model_id: str, raw: Dict[str, Any]
+    ) -> ModelSetting:
+        return ModelSetting(
+            provider_id=provider_id,
+            model_id=model_id,
+            enabled=raw.get("enabled", True),
+            credential_id=raw.get("credential_id"),
+            default_parameters=raw.get("default_parameters", {}),
+        )
+
     def get_setting(
         self, provider_id: str, model_id: str
     ) -> Optional[ModelSetting]:
@@ -100,13 +112,19 @@ class ModelManager:
         if not raw:
             return None
 
-        return ModelSetting(
-            provider_id=provider_id,
-            model_id=model_id,
-            enabled=raw.get("enabled", True),
-            credential_id=raw.get("credential_id"),
-            default_parameters=raw.get("default_parameters", {}),
-        )
+        return self._setting_from_raw(provider_id, model_id, raw)
+
+    def list_settings(self, provider_id: str) -> List[ModelSetting]:
+        """The saved settings of every model of one provider, read in one go.
+
+        Models without saved settings are left out: they use the defaults.
+        """
+        prefix = f"{provider_id}/"
+        return [
+            self._setting_from_raw(provider_id, key[len(prefix):], raw)
+            for key, raw in ConfigWriter.get_all_model_settings().items()
+            if key.startswith(prefix) and len(key) > len(prefix) and isinstance(raw, dict) and raw
+        ]
 
     def update_setting(
         self,

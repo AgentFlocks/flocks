@@ -10,9 +10,22 @@ from __future__ import annotations
 import base64
 import io
 import logging
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 from urllib.parse import parse_qs, unquote, urlparse
+
+from flocks.utils.content_type import (
+    IMAGE,
+    MODEL_IMAGE_MIMES,
+    PDF,
+    ContentType,
+    decode_text,
+    detect_bytes,
+    detect_path,
+    format_size,
+    read_text_sample,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -35,6 +48,17 @@ _TEXT_EXTRACTABLE_MIMES = frozenset(
 _DEFAULT_MAX_CHARS = 12_000
 _DEFAULT_MAX_PAGES = 20
 _LOCAL_DOWNLOAD_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# Attachment text one user message carries into the prompt; a folder of 200
+# files would otherwise fill the context. Files past it are referenced by path.
+MESSAGE_TEXT_BUDGET = 48_000
+# Larger images are referenced instead: providers refuse them anyway.
+MAX_IMAGE_INPUT_BYTES = 20 * 1024 * 1024
+# Bytes decoded for one excerpt: a character takes at most four.
+_EXCERPT_BYTES = _DEFAULT_MAX_CHARS * 4
+# Room kept for "[Text content truncated]" or "[PDF content truncated]".
+_TRUNCATION_MARKER_CHARS = 32
+# Less of the budget than this left: the file is referenced, not cut to a stub.
+_MIN_EXCERPT_CHARS = 200
 
 
 def file_url_to_path(url: str) -> str:
@@ -69,6 +93,21 @@ def _read_local_path(path: str) -> Optional[bytes]:
         return None
 
 
+def _data_url_bytes(url: str) -> Optional[bytes]:
+    try:
+        _, encoded = url.split(",", 1)
+        return base64.b64decode(encoded)
+    except Exception as e:
+        _log.debug("read_file_part_bytes: data URI decode failed: %s", e)
+        return None
+
+
+def _local_file_path(url: str) -> Optional[str]:
+    if url.startswith("file://"):
+        return file_url_to_path(url)
+    return file_download_url_to_path(url)
+
+
 def read_file_part_bytes(url: str) -> Optional[bytes]:
     """Read raw bytes from a data URI, file:// URL, or local download URL.
 
@@ -78,15 +117,8 @@ def read_file_part_bytes(url: str) -> Optional[bytes]:
     if not url:
         return None
     if url.startswith("data:"):
-        try:
-            _, encoded = url.split(",", 1)
-            return base64.b64decode(encoded)
-        except Exception as e:
-            _log.debug("read_file_part_bytes: data URI decode failed: %s", e)
-            return None
-    if url.startswith("file://"):
-        return _read_local_path(file_url_to_path(url))
-    path = file_download_url_to_path(url)
+        return _data_url_bytes(url)
+    path = _local_file_path(url)
     if path:
         return _read_local_path(path)
     return None
@@ -140,6 +172,138 @@ def extract_pdf_text_from_bytes(
         return None
 
 
+@dataclass(frozen=True)
+class AttachmentInput:
+    """How one attachment is given to the model, decided by its content.
+
+    ``kind`` is ``image`` (``data`` holds the bytes, ``mime`` their type),
+    ``text`` (``text`` holds the excerpt with its header) or ``reference``
+    (``found`` says what the file is, ``note`` why it is not inline).
+    """
+
+    kind: str
+    text: str = ""
+    mime: str = ""
+    data: bytes = b""
+    found: Optional[ContentType] = None
+    size: Optional[int] = None
+    note: str = ""
+
+
+def _text_excerpt(source: Union[str, bytes], found: ContentType, max_chars: int) -> tuple[Optional[str], bool]:
+    """The start of a text file decoded in its encoding, and whether it was cut."""
+    if isinstance(source, bytes):
+        sample = source[:_EXCERPT_BYTES]
+        text = decode_text(sample, found.encoding, final=len(source) <= _EXCERPT_BYTES)
+        more = len(source) > _EXCERPT_BYTES
+    else:
+        text, more = read_text_sample(source, found, min(_EXCERPT_BYTES, max_chars * 4))
+    excerpt, cut = truncate_extracted_text(text, max_chars=max_chars)
+    if not excerpt:
+        return None, False
+    if cut or more:
+        return excerpt + "\n\n[Text content truncated]", True
+    return excerpt, False
+
+
+def attachment_input(
+    *,
+    url: str,
+    filename: str,
+    text_budget: int = MESSAGE_TEXT_BUDGET,
+) -> AttachmentInput:
+    """Decide from an attachment's bytes how the model gets it.
+
+    Images providers accept go as images, text in any encoding and PDFs with
+    a text layer go inline (within ``text_budget`` characters), and anything
+    else -- Office files, archives, executables, other images -- is referenced
+    so a tool can open it. Nothing is executed or unpacked.
+    """
+    if not url:
+        return AttachmentInput("reference")
+    name = Path(str(filename or "").replace("\\", "/")).name
+    source: Union[str, bytes, None]
+    if url.startswith("data:"):
+        source = _data_url_bytes(url)
+    else:
+        source = _local_file_path(url)
+    if source is None:
+        return AttachmentInput("reference")
+    try:
+        if isinstance(source, bytes):
+            found, size = detect_bytes(source, filename=name), len(source)
+        else:
+            found, size = detect_path(source, filename=name or None), Path(source).stat().st_size
+    except OSError as e:
+        _log.debug("attachment_input: file read failed: %s", e)
+        return AttachmentInput("reference")
+
+    if found.kind == IMAGE:
+        if found.mime not in MODEL_IMAGE_MIMES:
+            return AttachmentInput("reference", found=found, size=size, note="not an image type models take")
+        if size > MAX_IMAGE_INPUT_BYTES:
+            return AttachmentInput("reference", found=found, size=size, note="too large to send as an image")
+        data = source if isinstance(source, bytes) else _read_local_path(source)
+        if not data:
+            return AttachmentInput("reference", found=found, size=size)
+        return AttachmentInput("image", mime=found.mime, data=data, found=found, size=size)
+
+    if found.is_text or found.kind == PDF:
+        header = f"[Attached file: {filename or name or 'file'}]"
+        # A cut excerpt says where the rest is.
+        whole = f"\n[Whole file: {url}]" if url.startswith("file:") else ""
+        max_chars = min(
+            _DEFAULT_MAX_CHARS, text_budget - len(header) - 2 - _TRUNCATION_MARKER_CHARS - len(whole),
+        )
+        if max_chars < _MIN_EXCERPT_CHARS:
+            return AttachmentInput("reference", found=found, size=size, note="not inlined; read it from the path")
+        if found.is_text:
+            extracted, cut = _text_excerpt(source, found, max_chars)
+        else:
+            data = source if isinstance(source, bytes) else _read_local_path(source)
+            extracted = extract_pdf_text_from_bytes(data, max_chars=max_chars) if data else None
+            cut = bool(extracted) and extracted.endswith("[PDF content truncated]")
+        if extracted:
+            text = "\n".join([header, "", extracted]) + (whole if cut else "")
+            return AttachmentInput("text", text=text, found=found, size=size)
+        if found.kind == PDF:
+            return AttachmentInput("reference", found=found, size=size, note="no text layer")
+    return AttachmentInput("reference", found=found, size=size)
+
+
+# Base64 characters of a ``data:`` URL decoded to tell an image: its signature is in the first bytes.
+_IMAGE_HEAD_BASE64 = 64
+
+
+def sent_as_image(*, url: str, filename: str) -> bool:
+    """Whether :func:`attachment_input` sends the attachment to the model as an image.
+
+    Earlier turns leave out exactly these, whatever type the message stored:
+    a PNG kept as text/plain is left out, an SVG or a TIFF kept as image/*
+    is not. Reads only the start of the file.
+    """
+    if not url:
+        return False
+    name = Path(str(filename or "").replace("\\", "/")).name
+    try:
+        if url.startswith("data:"):
+            encoded = url.partition(",")[2]
+            try:
+                head = base64.b64decode(encoded[:_IMAGE_HEAD_BASE64])
+            except Exception:
+                head = _data_url_bytes(url) or b""
+            found, size = detect_bytes(head, filename=name), len(encoded.rstrip("=")) * 3 // 4
+        else:
+            path = _local_file_path(url)
+            if not path:
+                return False
+            found, size = detect_path(path, filename=name or None), Path(path).stat().st_size
+    except OSError as e:
+        _log.debug("sent_as_image: file read failed: %s", e)
+        return False
+    return found.kind == IMAGE and found.mime in MODEL_IMAGE_MIMES and size <= MAX_IMAGE_INPUT_BYTES
+
+
 def extract_file_text(
     *,
     mime: str,
@@ -148,30 +312,31 @@ def extract_file_text(
 ) -> Optional[str]:
     """Read a file and return its text representation.
 
-    Supports plain-text MIME types and PDF. Returns None when the file
+    Whether it is text (in whatever encoding) or a PDF is decided by its
+    bytes; ``mime`` is accepted for compatibility. Returns None when the file
     cannot be read or has no extractable text content.
     """
-    data = read_file_part_bytes(url)
-    if not data:
-        return None
+    attachment = attachment_input(url=url, filename=filename)
+    return attachment.text if attachment.kind == "text" else None
 
-    extracted: Optional[str] = None
-    if is_text_extractable_mime(mime):
-        decoded = data.decode("utf-8", errors="replace")
-        truncated, was_truncated = truncate_extracted_text(decoded)
-        if truncated:
-            suffix = "\n\n[Text content truncated]" if was_truncated else ""
-            extracted = truncated + suffix
-    elif mime == "application/pdf":
-        extracted = extract_pdf_text_from_bytes(data)
 
-    if not extracted:
-        return None
-
-    return "\n".join([f"[Attached file: {filename}]", "", extracted])
+def describe_reference(attachment: AttachmentInput) -> str:
+    """``label, size; note`` for a referenced attachment, or empty when unknown."""
+    found = attachment.found
+    if found is None:
+        return ""
+    details = [found.label]
+    if attachment.size is not None:
+        details.append(format_size(attachment.size))
+    text = ", ".join(details)
+    return f"{text}; {attachment.note}" if attachment.note else text
 
 
 __all__ = [
+    "AttachmentInput",
+    "MESSAGE_TEXT_BUDGET",
+    "attachment_input",
+    "describe_reference",
     "extract_pdf_text_from_bytes",
     "extract_file_text",
     "file_download_url_to_path",

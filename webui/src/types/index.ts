@@ -696,6 +696,8 @@ export interface UsageStats {
     currency: string;
     cost_by_currency: { currency: string; total_cost: number }[];
   }[];
+  /** The one-time count of older history is still running: the totals may still grow. */
+  backfill_running?: boolean;
 }
 
 /** Custom provider creation */
@@ -776,6 +778,8 @@ export interface ReasoningEffortOptions {
   pinned_by_extra_body?: boolean;
   /** That extra_body value (null when it is empty). */
   extra_body_effort?: string | null;
+  /** The model's reasoning switch is off; the level then changes requests only if applies_when_off. */
+  reasoning_off?: boolean;
 }
 
 // ==================== Provider Catalog Types ====================

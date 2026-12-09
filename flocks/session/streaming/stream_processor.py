@@ -139,6 +139,9 @@ class ToolCallState:
     metadata: Dict[str, Any] = field(default_factory=dict)
     # Model-emitted input before any tool.execute.before hook patched ``input``
     raw_input: Optional[Dict[str, Any]] = None
+    # The final result failed with "busy for a moment" (MCP pool full); the
+    # runner's loop guard does not count a plain retry of it as a failing loop.
+    transient: bool = False
 
 
 class StreamProcessor:
@@ -230,6 +233,10 @@ class StreamProcessor:
         # Send updates at most every 50ms during streaming
         self._last_text_event_time: float = 0
         self._last_reasoning_event_time: Dict[str, float] = {}  # Track per reasoning ID
+        # Display text of each reasoning part as last published / last given to
+        # reasoning_delta_callback (same roles as the two text fields above).
+        self._last_reasoning_visible: Dict[str, str] = {}
+        self._callback_reasoning_visible: Dict[str, str] = {}
         self._text_event_throttle_ms: float = 50
         self.recent_tool_signatures: List[tuple[str, str]] = []
         
@@ -401,21 +408,27 @@ class StreamProcessor:
         })
         if event.id in self.reasoning_parts:
             part = self.reasoning_parts[event.id]
-            previous_visible = self._sanitize_streaming_text_for_display(part.text)
             part.text += event.text
-            visible_text = self._sanitize_streaming_text_for_display(part.text)
-            visible_delta = self._appended_delta(previous_visible, visible_text)
+            # The display text runs the whole part through the sanitizer, so it
+            # is worked out only when something reads it, not for every chunk.
+            visible_text: Optional[str] = None
             
             # Update metadata if provided
             if event.metadata:
                 self._merge_reasoning_metadata(part, event.metadata)
             
             # Call reasoning delta callback for CLI display
-            if self.reasoning_delta_callback and visible_delta:
-                try:
-                    await self.reasoning_delta_callback(visible_delta)
-                except Exception as e:
-                    log.error("stream.reasoning_delta_callback.error", {"error": str(e)})
+            if self.reasoning_delta_callback:
+                visible_text = self._sanitize_streaming_text_for_display(part.text)
+                callback_delta = self._appended_delta(
+                    self._callback_reasoning_visible.get(event.id, ""), visible_text
+                )
+                self._callback_reasoning_visible[event.id] = visible_text
+                if callback_delta:
+                    try:
+                        await self.reasoning_delta_callback(callback_delta)
+                    except Exception as e:
+                        log.error("stream.reasoning_delta_callback.error", {"error": str(e)})
             
             # Throttle event publishing similar to text deltas
             if self.event_publish_callback and event.text:
@@ -431,6 +444,13 @@ class StreamProcessor:
                 
                 if should_publish:
                     self._last_reasoning_event_time[event.id] = current_time
+                    if visible_text is None:
+                        visible_text = self._sanitize_streaming_text_for_display(part.text)
+                    # Everything since the last published event, not just this chunk.
+                    visible_delta = self._appended_delta(
+                        self._last_reasoning_visible.get(event.id, ""), visible_text
+                    )
+                    self._last_reasoning_visible[event.id] = visible_text
                     log.debug("stream.reasoning.publishing_delta", {
                         "delta_len": len(event.text),
                         "total_len": len(part.text),
@@ -500,6 +520,8 @@ class StreamProcessor:
             
             # Remove from active tracking
             del self.reasoning_parts[event.id]
+            self._last_reasoning_visible.pop(event.id, None)
+            self._callback_reasoning_visible.pop(event.id, None)
             if reasoning_call_attempt:
                 raise TextToolCallError(
                     # flocks_autotest's DSML regression matches "reasoning" here.
@@ -1126,6 +1148,7 @@ class StreamProcessor:
             tool_state.status = "completed" if result.success else "error"
             tool_state.output = result.output if result.success else None
             tool_state.error = result.error if not result.success else None
+            tool_state.transient = not result.success and bool((result.metadata or {}).get("transient"))
             
             log.info("stream.tool_call.completed", {
                 "tool_call_id": tool_call_id,
@@ -1671,8 +1694,10 @@ class StreamProcessor:
         """Handle text content delta with throttling to reduce network/render overhead"""
         if self.current_text_part:
             self.current_text_part.text += event.text
-            visible_text = self._sanitize_streaming_text_for_display(self.current_text_part.text)
-            visible_delta = self._compute_visible_delta(self._last_visible_text, visible_text)
+            # The display text runs the whole reply through the sanitizer, so it
+            # is worked out only when something reads it: per chunk it made a
+            # reply that arrives in thousands of chunks quadratic.
+            visible_text: Optional[str] = None
             
             if len(self.current_text_part.text) <= 100 or len(self.current_text_part.text) % 100 < len(event.text):
                 log.debug("stream.text.delta", {
@@ -1684,6 +1709,7 @@ class StreamProcessor:
             # what they get, so measure from what they were already given: publishing
             # is throttled, and headless runs have no publish callback at all.
             if self.text_delta_callback:
+                visible_text = self._sanitize_streaming_text_for_display(self.current_text_part.text)
                 callback_delta = self._appended_delta(self._callback_visible_text, visible_text)
                 self._callback_visible_text = visible_text
                 if callback_delta:
@@ -1710,6 +1736,9 @@ class StreamProcessor:
                 
                 if should_publish:
                     self._last_text_event_time = current_time
+                    if visible_text is None:
+                        visible_text = self._sanitize_streaming_text_for_display(self.current_text_part.text)
+                    visible_delta = self._compute_visible_delta(self._last_visible_text, visible_text)
                     if len(self.current_text_part.text) <= 100 or len(self.current_text_part.text) % 100 < len(event.text):
                         log.debug("stream.text.publishing_delta", {
                             "delta_len": len(visible_delta),

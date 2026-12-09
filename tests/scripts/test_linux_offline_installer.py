@@ -1744,6 +1744,235 @@ def test_cli_wrapper_uses_only_the_installed_database_settings(tmp_path, selecte
     assert json.loads(result.stdout) == {"FLOCKS_DB_BACKEND": "postgres", selected: "installed-value"}
 
 
+def _run_wrapper_as_root(tmp_path: Path, *args: str, unit: bool = True, tasks: str = "29",
+                         tasks_after_update: str | None = None,
+                         drop_in: str | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run the rendered /usr/local/bin/flocks as root with stubbed id/runuser/systemctl.
+
+    Returns the run and the calls it made, in order: ``cli <args>`` for the Flocks CLI the
+    service user runs, ``systemctl <args>`` for systemd. ``tasks`` is what systemd reports as
+    TasksCurrent of flocks.service; ``tasks_after_update`` is what it reports once ``update`` ran.
+    ``drop_in`` is the command a drop-in (``systemctl edit flocks``) replaced ExecStart with;
+    ``unit=False`` is a machine where flocks.service does not exist.
+    """
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    calls = tmp_path / "calls"
+    state = tmp_path / "tasks"
+    state.write_text(tasks, encoding="utf-8")
+    cli = tmp_path / "opt" / "flocks" / ".venv" / "bin" / "flocks"
+    cli.parent.mkdir(parents=True)
+    cli.write_text(
+        "#!/bin/sh\n"
+        f'echo "cli $*" >> "{calls}"\n'
+        f'case " $* " in *" update "*) [ -z "${{TASKS_AFTER_UPDATE:-}}" ] || echo "$TASKS_AFTER_UPDATE" > "{state}" ;; esac\n'
+    )
+    cli.chmod(0o755)
+    # what systemd 252 prints (Debian 12): `systemctl cat` shows the unit file and its drop-ins,
+    # `systemctl show -p ExecStart` the command the unit runs, nothing for a unit that does not exist
+    unit_command = f"{cli} start --no-browser --skip-webui-build"
+    unit_file = tmp_path / "unit-file"
+    unit_file.write_text(f"# /etc/systemd/system/flocks.service\n[Service]\nExecStart={unit_command}\n" + (
+        f"\n# /etc/systemd/system/flocks.service.d/override.conf\n[Service]\nExecStart=\nExecStart={drop_in}\n"
+        if drop_in else ""), encoding="utf-8")
+    runs = drop_in or unit_command
+    exec_start = tmp_path / "exec-start"
+    exec_start.write_text("ExecStart={ path=" + runs.split()[0] + " ; argv[]=" + runs + " ; ignore_errors=no ; "
+                          "start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n"
+                          if unit else "", encoding="utf-8")
+    stub_sources = {
+        "id": '#!/bin/sh\n[ "$1" = -u ] && echo 0 || exit 1\n',
+        # runuser -u <user> -- <command...>: run the command as is
+        "runuser": '#!/bin/sh\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n',
+        "systemctl": (
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            f'  cat) {"" if unit else "exit 1;"} cat "{unit_file}" ;;\n'
+            f'  show) if [ "$3" = ExecStart ]; then cat "{exec_start}"; '
+            f'else printf "TasksCurrent=%s\\n" "$(cat "{state}")"; fi ;;\n'
+            f'  *) echo "systemctl $*" >> "{calls}" ;;\n'
+            "esac\n"
+        ),
+    }
+    for name, source in stub_sources.items():
+        (stubs / name).write_text(source, encoding="utf-8")
+        (stubs / name).chmod(0o755)
+    env_file = tmp_path / "flocks.env"
+    env_file.write_text(f"FLOCKS_REPO_ROOT={tmp_path}\n", encoding="utf-8")
+    wrapper = tmp_path / "flocks-wrapper"
+    wrapper.write_text(WRAPPER_SCRIPT.read_text(encoding="utf-8").replace("@ENV_FILE@", str(env_file))
+                       .replace("@FLOCKS_CLI@", str(cli)).replace("@SERVICE_USER@", "flocks"), encoding="utf-8")
+    env = {**os.environ, "PATH": str(stubs) + os.pathsep + os.environ["PATH"]}
+    if tasks_after_update is not None:
+        env["TASKS_AFTER_UPDATE"] = tasks_after_update
+    result = subprocess.run([BASH, str(wrapper), *args], env=env, capture_output=True, text=True, timeout=10)
+    made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    return result, made
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+def test_root_restart_goes_through_the_systemd_unit(tmp_path):
+    # `sudo flocks restart` used to start the service from the admin's shell: outside flocks.service,
+    # without its LimitNOFILE, inside the login session
+    result, calls = _run_wrapper_as_root(tmp_path, "restart", "--no-browser")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["cli stop", "systemctl restart flocks.service", "cli status"]
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+def test_root_stop_also_stops_the_systemd_unit(tmp_path):
+    # a stop beside systemd left the oneshot unit active, so `systemctl start flocks` then did nothing
+    result, calls = _run_wrapper_as_root(tmp_path, "stop")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["cli stop", "systemctl stop flocks.service"]
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize(("tasks", "expected"), [
+    ("29", ["cli status"]),
+    ("0", ["cli stop", "systemctl restart flocks.service", "cli status"]),
+    ("[not set]", ["cli stop", "systemctl restart flocks.service", "cli status"]),
+])
+def test_root_start_starts_the_unit_unless_it_runs_the_service(tmp_path, tasks, expected):
+    result, calls = _run_wrapper_as_root(tmp_path, "start", tasks=tasks)
+    assert result.returncode == 0, result.stderr
+    assert calls == expected
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize(("args", "refused"), [
+    (("start", "--port", "8080"), "--port"),
+    (("start", "--host=10.0.0.1"), "--host=10.0.0.1"),
+    (("start", "-h", "10.0.0.1"), "-h"),
+    (("--print-logs", "restart", "--port", "8080"), "--port"),
+    # a value left out: the CLI takes the next word as the value, so it is no help and no backend restart
+    (("restart", "--host", "--help"), "--host"),
+    (("restart", "--host", "--server-only"), "--host"),
+    (("start", "-h", "--help"), "-h"),
+    (("restart", "--webui-port", "--server-only"), "--webui-port"),
+    # after "--" the CLI reads no options
+    (("restart", "--", "--server-only"), "--"),
+])
+def test_root_start_refuses_options_the_unit_does_not_take(tmp_path, args, refused):
+    result, calls = _run_wrapper_as_root(tmp_path, *args)
+    assert result.returncode == 2
+    assert "FLOCKS_HOST、FLOCKS_PORT" in result.stderr and f"不接受 {refused}" in result.stderr
+    assert calls == []
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize("args", [
+    ("restart", "--server-only"),
+    ("start", "--help"),
+    ("stop", "--help"),
+    # wherever they stand: help answers, and a backend restart takes the CLI's own options
+    ("start", "--port", "8080", "--help"),
+    ("start", "--port=8080", "--help"),
+    ("restart", "--port", "8080", "--server-only"),
+    ("--print-logs", "restart", "--server-only"),
+])
+def test_root_backend_restart_and_help_go_to_the_cli(tmp_path, args):
+    result, calls = _run_wrapper_as_root(tmp_path, *args)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["cli " + " ".join(args)]
+
+
+def test_wrapper_knows_which_start_restart_options_take_a_value():
+    # the wrapper skips the word after these when it looks for --help and --server-only
+    import click
+    import typer.main
+
+    from flocks.cli import main as cli_main
+
+    commands = typer.main.get_command(cli_main.app).commands
+    taking_a_value = {name for command in ("start", "restart") for param in commands[command].params
+                      if isinstance(param, click.Option) and not param.is_flag and not param.count
+                      for name in param.opts}
+    listed = re.search(r"^\s*([-\w|]+)\) value_next=1 ;;$", WRAPPER_SCRIPT.read_text(encoding="utf-8"), re.M)
+    assert listed is not None and set(listed.group(1).split("|")) == taking_a_value
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize(("args", "systemd", "expected"), [
+    (("--print-logs", "restart"), {}, ["cli --print-logs stop", "systemctl restart flocks.service", "cli --print-logs status"]),
+    (("--log-level", "DEBUG", "stop"), {}, ["cli --log-level DEBUG stop", "systemctl stop flocks.service"]),
+    (("--log-level=DEBUG", "start", "--no-browser"), {"tasks": "0"},
+     ["cli --log-level=DEBUG stop", "systemctl restart flocks.service", "cli --log-level=DEBUG status"]),
+    (("--", "stop"), {}, ["cli -- stop", "systemctl stop flocks.service"]),
+    (("--print-logs", "update", "--yes"), {"tasks_after_update": "0"},
+     ["cli --print-logs update --yes", "cli --print-logs stop", "systemctl restart flocks.service"]),
+])
+def test_root_options_before_the_command_still_go_through_the_unit(tmp_path, args, systemd, expected):
+    # the CLI's own options (main_callback in flocks/cli/main.py) may come before the command
+    result, calls = _run_wrapper_as_root(tmp_path, *args, **systemd)
+    assert result.returncode == 0, result.stderr
+    assert calls == expected
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize("command", ["start", "restart", "stop", "update"])
+def test_root_leaves_a_unit_that_runs_another_install_alone(tmp_path, command):
+    # `systemctl edit flocks` pointed the unit at another install: the unit file still names this one
+    result, calls = _run_wrapper_as_root(tmp_path, command, tasks_after_update="0",
+                                         drop_in="/opt/other/flocks/.venv/bin/flocks start --no-browser")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["cli " + command]
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize(("before", "after", "expected"), [
+    # the upgrade's restart moved the service out of the unit: hand it back
+    ("29", "0", ["cli update --yes", "cli stop", "systemctl restart flocks.service"]),
+    # nothing to upgrade, or the service was not running under the unit before
+    ("29", "29", ["cli update --yes"]),
+    ("0", "0", ["cli update --yes"]),
+])
+def test_root_update_puts_the_restarted_service_back_under_the_unit(tmp_path, before, after, expected):
+    result, calls = _run_wrapper_as_root(tmp_path, "update", "--yes", tasks=before, tasks_after_update=after)
+    assert result.returncode == 0, result.stderr
+    assert calls == expected
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize("command", ["restart", "stop", "status", "update"])
+def test_root_without_the_unit_runs_the_cli_as_the_service_user(tmp_path, command):
+    # FLOCKS_OFFLINE_SKIP_SYSTEMD=1 installs and machines without systemd: the CLI's own supervisor
+    result, calls = _run_wrapper_as_root(tmp_path, command, unit=False)
+    assert result.returncode == 0, result.stderr
+    assert calls == ["cli " + command]
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+def test_root_status_and_logs_stay_with_the_cli(tmp_path):
+    result, calls = _run_wrapper_as_root(tmp_path, "status")
+    assert result.returncode == 0, result.stderr
+    assert calls == ["cli status"]
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize("args", [
+    ("restart",),
+    # the same command with sudo in front: a full restart is not a backend restart
+    ("restart", "--server-only"),
+    # nothing typed is echoed back, arguments may carry secrets
+    ("admin", "set-api-token", "--token", "s3cr3t"),
+    ("admin", "set-api-token", "--token=s3cr3t"),  # secret-guard: allow (a placeholder that must not be echoed)
+])
+def test_other_accounts_are_told_to_use_sudo(tmp_path, args):
+    env_file = tmp_path / "flocks.env"
+    env_file.write_text("FLOCKS_PORT=5173\n", encoding="utf-8")
+    env_file.chmod(0)
+    if os.access(env_file, os.R_OK):
+        pytest.skip("running as root: every file is readable")
+    wrapper = tmp_path / "flocks-wrapper"
+    wrapper.write_text(WRAPPER_SCRIPT.read_text(encoding="utf-8").replace("@ENV_FILE@", str(env_file))
+                       .replace("@FLOCKS_CLI@", sys.executable).replace("@SERVICE_USER@", "flocks"), encoding="utf-8")
+    result = subprocess.run([BASH, str(wrapper), *args], capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1
+    assert "在原命令前加 sudo" in result.stderr and "参数照原样带上" in result.stderr
+    assert "s3cr3t" not in result.stderr and "Permission denied" not in result.stderr
+
+
 def _install_over_existing(tmp_path, *, existing_env="", database_json=None, config_dir=None, dotenv=None):
     """Run the installer over an existing install; stubs stop it right after the controlled stop."""
     payload = _fake_payload(tmp_path)

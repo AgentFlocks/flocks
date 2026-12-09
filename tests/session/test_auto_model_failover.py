@@ -410,6 +410,34 @@ def test_quota_code_survives_sdk_body_and_exception_wrapping(wrapped):
     assert SessionRunner.classify_failover_error(error).reason == "billing"
 
 
+# OpenRouter answers 402 both when the balance is spent and, for a moment, when the
+# requests still settling fill its in-flight spending budget with the balance positive
+# (openrouter.ai/docs/api-reference/limits, 2026-12): only the first is out of quota.
+@pytest.mark.parametrize("body,quota", [
+    ({"error": {
+        "code": 402,
+        "message": "This request would exceed your available credits given your current in-flight requests. "
+                   "Retry after in-flight requests settle, or add credits.",
+        "metadata": {"reason": "in_flight_budget_exhausted", "limit_source": "openrouter_in_flight_budget"},
+    }}, False),
+    ({"error": {"code": 402, "message": "Insufficient credits. Add more using https://openrouter.ai/credits"}}, True),
+])
+def test_only_a_spent_openrouter_balance_is_out_of_quota(body, quota):
+    import httpx
+    import openai
+
+    response = httpx.Response(
+        402, json=body, request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
+    )
+    exception = openai.APIStatusError(f"Error code: 402 - {body}", response=response, body=body["error"])
+    runner = SessionRunner(session=_session(), provider_id="openrouter", model_id="model")
+
+    error = runner._exception_to_error_dict(exception)
+
+    assert SessionRetry.is_quota_exhausted(error) is quota
+    assert (error["data"].get("error_code") == MODEL_QUOTA_EXHAUSTED) is quota
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_fixed_model_loop_preserves_quota_or_cancellation(monkeypatch, cancelled):

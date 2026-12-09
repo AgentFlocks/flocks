@@ -60,6 +60,7 @@ const sessionApiGetMock = vi.fn();
 const sessionApiUpdateMock = vi.fn();
 const useSessionMessagesMock = vi.fn();
 const useSSEOptionsRef = vi.hoisted(() => ({ current: null as any }));
+const sseStatusMock = vi.hoisted(() => ({ current: 'connected' as string }));
 const tMock = (key: string, options?: Record<string, unknown>) => {
   const value = ({
   'chat.placeholder': '请输入消息',
@@ -193,7 +194,7 @@ vi.mock('@/hooks/useSessions', () => ({
 vi.mock('@/hooks/useSSE', () => ({
   useSSE: (options: any) => {
     useSSEOptionsRef.current = options;
-    return { status: 'connected' };
+    return { status: sseStatusMock.current };
   },
 }));
 
@@ -294,6 +295,7 @@ beforeEach(() => {
   pendingQuestionsHookMock.fetchPendingQuestions.mockResolvedValue(undefined);
   pendingQuestionsHookMock.pendingQuestions = {};
   useSSEOptionsRef.current = null;
+  sseStatusMock.current = 'connected';
   useSessionMessagesMock.mockReturnValue({
     messages: [],
     loading: false,
@@ -2957,31 +2959,98 @@ describe('SessionChat composer controls', () => {
     expect(JSON.stringify(promptCall?.[1])).not.toContain('/Users/');
   });
 
-  it('attaches a reverse-engineering sample only when any file type is allowed', async () => {
-    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+  it('attaches files of any type and sends only real images inline', async () => {
+    clientPostMock.mockImplementation((url: string, form: FormData) => (url === '/api/workspace/upload'
       ? Promise.resolve({
-        data: { uploaded: [{ uploadID: 'prt-sample', name: 'rea_demo', mime: 'application/octet-stream', size: 4, is_text_file: false }] },
+        data: {
+          uploaded: form.getAll('files').map((file, index) => ({
+            uploadID: `prt-upload-${(file as File).name}-${index}`,
+            name: (file as File).name,
+            mime: 'application/octet-stream',
+            size: (file as File).size,
+            is_text_file: false,
+          })),
+        },
       })
       : Promise.resolve({ data: {} })));
-    const sample = () => new File([new Uint8Array([0xcf, 0xfa, 0xed, 0xfe])], 'rea_demo', { type: 'application/octet-stream' });
+    const sample = new File([new Uint8Array([0xcf, 0xfa, 0xed, 0xfe])], 'rea_demo', { type: 'application/octet-stream' });
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+    const realImage = new File([png], 'chart.png', { type: 'image/png' });
+    const renamedText = new File(['just text'], 'photo.png', { type: 'image/png' });
 
-    const first = render(React.createElement(SessionChat, { sessionId: 'sess-1' }));
-    const docsOnly = first.container.querySelector('input[type="file"]') as HTMLInputElement;
-    expect(docsOnly.getAttribute('accept')).toContain('.pdf');
-    fireEvent.change(docsOnly, { target: { files: [sample()] } });
-    await screen.findByText('chat.upload.invalidType');
-    expect(clientPostMock).not.toHaveBeenCalledWith('/api/workspace/upload', expect.anything(), expect.anything());
-    first.unmount();
+    const { container } = render(React.createElement(SessionChat, { sessionId: 'sess-1' }));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(input.hasAttribute('accept')).toBe(false);
+    fireEvent.change(input, { target: { files: [sample, realImage, renamedText] } });
 
-    const second = render(React.createElement(SessionChat, { sessionId: 'sess-1', allowAnyUpload: true }));
-    const anyFile = second.container.querySelector('input[type="file"]') as HTMLInputElement;
-    expect(anyFile.hasAttribute('accept')).toBe(false);
-    fireEvent.change(anyFile, { target: { files: [sample()] } });
-    await waitFor(() => {
-      expect(clientPostMock).toHaveBeenCalledWith('/api/workspace/upload', expect.anything(), expect.anything());
-    });
-    expect(await screen.findByText('rea_demo')).toBeInTheDocument();
+    const uploadedNames = () => clientPostMock.mock.calls
+      .filter(([url]) => url === '/api/workspace/upload')
+      .flatMap(([, form]) => (form as FormData).getAll('files').map((file) => (file as File).name));
+    // The sample is uploaded at once; the file only named like an image follows once its bytes are read.
+    await waitFor(() => expect(uploadedNames()).toEqual(['rea_demo', 'photo.png']));
     expect(screen.queryByText('chat.upload.invalidType')).not.toBeInTheDocument();
+    await waitFor(() => {
+      const inline = Array.from(container.querySelectorAll('img')).find((img) => img.getAttribute('alt') === 'chart.png');
+      expect(inline?.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
+    });
+    expect(Array.from(container.querySelectorAll('img')).some((img) => img.getAttribute('alt') === 'photo.png')).toBe(false);
+  });
+
+  it('refuses an image under another name when the model has no vision', async () => {
+    clientPostMock.mockImplementation((url: string) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: {
+          uploaded: [
+            { uploadID: 'prt-shot', name: '截图', mime: 'image/png', kind: 'image', size: 16, is_text_file: false },
+            { uploadID: 'prt-notes', name: 'notes', mime: 'text/plain', kind: 'text', size: 9, is_text_file: true },
+          ],
+        },
+      })
+      : Promise.resolve({ data: {} })));
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+
+    const { container } = render(React.createElement(SessionChat, { sessionId: 'sess-1', supportsVision: false }));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [new File([png], '截图'), new File(['just text'], 'notes')] } });
+
+    expect(await screen.findByText('chat.upload.imageNotSupported')).toBeInTheDocument();
+    await waitFor(() => expect(clientDeleteMock).toHaveBeenCalledWith('/api/workspace/upload/chat/prt-shot'));
+    expect(clientDeleteMock).not.toHaveBeenCalledWith('/api/workspace/upload/chat/prt-notes');
+    expect(screen.getByText('notes')).toBeInTheDocument();
+  });
+
+  it('uploads a file only named like an image when the model has no vision, and refuses a real one', async () => {
+    clientPostMock.mockImplementation((url: string, form: FormData) => (url === '/api/workspace/upload'
+      ? Promise.resolve({
+        data: {
+          uploaded: form.getAll('files').map((file, index) => ({
+            uploadID: `prt-${(file as File).name}-${index}`,
+            name: (file as File).name,
+            mime: 'text/plain',
+            kind: 'text',
+            size: (file as File).size,
+            is_text_file: true,
+          })),
+        },
+      })
+      : Promise.resolve({ data: {} })));
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+
+    const { container } = render(React.createElement(SessionChat, { sessionId: 'sess-1', supportsVision: false }));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [
+      new File(['meeting notes'], 'notes.png', { type: 'image/png' }),
+      new File([png], 'photo.png', { type: 'image/png' }),
+    ] } });
+
+    const uploadedNames = () => clientPostMock.mock.calls
+      .filter(([url]) => url === '/api/workspace/upload')
+      .flatMap(([, form]) => (form as FormData).getAll('files').map((file) => (file as File).name));
+    await waitFor(() => expect(uploadedNames()).toEqual(['notes.png']));
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith('chat.upload.imageNotSupported'));
+    expect(await screen.findByText('notes.png')).toBeInTheDocument();
+    expect(screen.queryByText('photo.png')).not.toBeInTheDocument();
+    expect(screen.queryByText('chat.upload.imageNotSupported')).not.toBeInTheDocument();
   });
 
   it('lets the host take the files it handles itself, whether picked, dropped or pasted', async () => {
@@ -5558,6 +5627,67 @@ describe('SessionChat slash command routing', () => {
   });
 });
 
+describe('SessionChat reasoning effort', () => {
+  it('sends the composer\'s reasoning effort with a prompt, a queued prompt and a command', async () => {
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      reasoningEffort: 'xhigh',
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => { expect(await sendPrompt('plan the audit')).toBe(true); });
+    expect(clientPostMock).toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.objectContaining({
+      parts: [{ type: 'text', text: 'plan the audit' }],
+      variant: 'xhigh',
+    }));
+
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+      });
+    });
+    await act(async () => { expect(await sendPrompt('and then this')).toBe(true); });
+    expect(sessionApiEnqueuePromptMock).toHaveBeenCalledWith('sess-1', expect.objectContaining({
+      parts: [{ type: 'text', text: 'and then this' }],
+      variant: 'xhigh',
+    }));
+  });
+
+  it('sends the reasoning effort with a slash command', async () => {
+    const user = userEvent.setup();
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', reasoningEffort: 'low' }));
+    await user.type(screen.getByPlaceholderText('请输入消息'), '/tools{enter}');
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      expect.objectContaining({ command: 'tools', variant: 'low' }),
+    ));
+  });
+
+  it.each(['insert', 'steer'])('sends the reasoning effort with /%s', async (command) => {
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', reasoningEffort: 'low' }));
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: `/${command} also check B` } });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      { command, arguments: 'also check B', variant: 'low' },
+      { timeout: 0 },
+    ));
+  });
+
+  it('sends no reasoning effort when the composer has none', async () => {
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => { expect(await sendPrompt('hello')).toBe(true); });
+    const payload = clientPostMock.mock.calls.find(([url]) => url === '/api/session/sess-1/prompt_async')?.[1];
+    expect(payload).toBeDefined();
+    expect(payload).not.toHaveProperty('variant');
+  });
+});
+
 describe('truncateToolDisplayText', () => {
   it('returns short text unchanged', () => {
     expect(truncateToolDisplayText('bash')).toBe('bash');
@@ -7607,6 +7737,12 @@ describe('SessionChat SSE reconnect recovery', () => {
 });
 
 describe('SessionChat fallback polling', () => {
+  // The polls cover for a stream that is down or quiet; with events arriving
+  // they stay off (see 'SessionChat fallback polling while events arrive').
+  beforeEach(() => {
+    sseStatusMock.current = 'reconnecting';
+  });
+
   it('reconciles pending questions while the session is busy', async () => {
     vi.useFakeTimers();
     try {
@@ -7958,6 +8094,9 @@ describe('SessionChat fallback polling', () => {
 });
 
 describe('SessionChat fallback request lifecycle', () => {
+  beforeEach(() => {
+    sseStatusMock.current = 'reconnecting';
+  });
   const finishedPage = { data: { items: [makeFetchedMessage({ id: 'done', role: 'assistant', finish: 'stop' })] } };
   const emitStatus = (sessionID: string, type: string) => {
     act(() => useSSEOptionsRef.current.onEvent({ type: 'session.status', properties: { sessionID, status: { type } } }));
@@ -8046,6 +8185,103 @@ describe('SessionChat fallback request lifecycle', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     expect(messageRequests).toBe(2);
     expect(screen.queryByTitle('chat.stopTitle')).not.toBeInTheDocument();
+  });
+});
+
+describe('SessionChat fallback polling while events arrive', () => {
+  const busy = () => act(() => {
+    useSSEOptionsRef.current.onEvent({
+      type: 'session.status',
+      properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+    });
+  });
+  const messagePolls = () => clientGetMock.mock.calls.filter(([url]) => url === '/api/session/sess-1/message');
+
+  async function mountBusyChat() {
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', live: true }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    busy();
+    clientGetMock.mockClear();
+    pendingQuestionsHookMock.fetchPendingQuestions.mockClear();
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    delete (document as unknown as Record<string, unknown>).visibilityState;
+  });
+
+  it('leaves questions and messages to the stream while its events keep arriving', async () => {
+    vi.useFakeTimers();
+    await mountBusyChat();
+
+    for (let second = 0; second < 30; second += 3) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      busy();
+    }
+
+    expect(messagePolls()).toHaveLength(0);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).not.toHaveBeenCalled();
+  });
+
+  it('falls back to polling once the stream has been quiet for ten seconds', async () => {
+    vi.useFakeTimers();
+    await mountBusyChat();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_000);
+    });
+    expect(messagePolls()).toHaveLength(0);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(messagePolls()).toHaveLength(1);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).toHaveBeenCalledWith('sess-1');
+  });
+
+  it('polls right away while the stream is down', async () => {
+    vi.useFakeTimers();
+    sseStatusMock.current = 'reconnecting';
+    await mountBusyChat();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(messagePolls()).toHaveLength(1);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops both polls while the page is hidden and resumes when it is shown', async () => {
+    vi.useFakeTimers();
+    sseStatusMock.current = 'reconnecting';
+    await mountBusyChat();
+    act(() => {
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(messagePolls()).toHaveLength(0);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).not.toHaveBeenCalled();
+
+    act(() => {
+      delete (document as unknown as Record<string, unknown>).visibilityState;
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    clientGetMock.mockClear();
+    pendingQuestionsHookMock.fetchPendingQuestions.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(messagePolls()).toHaveLength(1);
+    expect(pendingQuestionsHookMock.fetchPendingQuestions).toHaveBeenCalledTimes(2);
   });
 });
 
