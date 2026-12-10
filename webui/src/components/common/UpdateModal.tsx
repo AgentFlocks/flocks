@@ -28,11 +28,10 @@ import {
 import { checkRestartReadiness } from '@/utils/restartPolling';
 import { formatProductVersion } from '@/utils/productVersion';
 import UpgradeHandoffSteps, { useHandoffFailureMessage } from './UpgradeHandoffSteps';
-import UpgradeFailureDetails, { failureOfEnterpriseUpgrade, failureOfReleaseUpdate, type UpgradeFailure } from './UpgradeFailureDetails';
-import { ENTERPRISE_UPDATE_CHANNEL, UPDATE_DISMISSED_KEY, buildUpdateDismissalKey } from '@/utils/updateDismissal';
+import UpgradeFailureDetails, { failureOfReleaseUpdate, type UpgradeFailure } from './UpgradeFailureDetails';
+import { UPDATE_DISMISSED_KEY, buildUpdateDismissalKey } from '@/utils/updateDismissal';
 import { withReleaseUpdate, type ReleaseUpdateSource } from '@/utils/releaseUpdate';
 import { extractErrorMessage, isServiceRefusal } from '@/utils/error';
-import { ENTERPRISE_UPGRADE_PAGE, EnterpriseUpgradeRefused, enterpriseUpgradeApi, enterpriseVersionInfo, type EnterpriseUpgradeState } from '@/api/enterpriseUpgrade';
 
 // ------------------------------------------------------------------ //
 
@@ -40,8 +39,6 @@ const HEALTH_POLL_INTERVAL = 2000;
 const HEALTH_POLL_TIMEOUT = 5 * 60 * 1000;
 // Upper bound while the upgrade handoff keeps answering; each of its steps times out within 5 minutes.
 const HANDOFF_MAX_WAIT = 30 * 60 * 1000;
-// The row of the dialog each step of a failed upgrade to the enterprise edition belongs to.
-const ENTERPRISE_FAILED_STAGE: Record<string, UpdateProgress['stage']> = { download: 'fetching', install: 'restarting' };
 
 export { UPDATE_DISMISSED_KEY };
 
@@ -72,20 +69,11 @@ function formatBytes(value?: number | null): string {
   return `${size.toFixed(precision)} ${units[unitIndex]}`;
 }
 
-/** A machine with an enterprise licence: its update is the new enterprise edition, from Console. */
-export interface EnterpriseUpdate {
-  /** Where the installer puts it (flocks.updater.enterprise.install_dir). */
-  installRoot: string;
-  /** This server may run the installer; otherwise the Flocks Pro page says what root has to run. */
-  canStart: boolean;
-}
-
 interface UpdateModalProps {
   initialInfo?: VersionInfo | null;
   forceInitialCheck?: boolean;
   /** Update channel to check and apply; unset means the default channel. */
   channel?: string;
-  enterprise?: EnterpriseUpdate | null;
   /** A build whose releases its own core installs: how a managed install applies one. */
   releaseUpdate?: ReleaseUpdateSource;
   canUpgrade?: boolean;
@@ -98,7 +86,6 @@ export default function UpdateModal({
   initialInfo,
   forceInitialCheck = false,
   channel = DEFAULT_UPDATE_CHANNEL,
-  enterprise = null,
   releaseUpdate,
   canUpgrade = true,
   onClose,
@@ -122,7 +109,6 @@ export default function UpdateModal({
   // refused, so the administrator may confirm a retry of that update (its outcome id), and is confirming it.
   const [retryRequestId, setRetryRequestId] = useState<string | null>(null);
   const [confirmingRetry, setConfirmingRetry] = useState(false);
-  const [installLog, setInstallLog] = useState<string | null>(null);
   const lastStageRef = useRef<UpdateProgress['stage'] | null>(null);
   const [restarting, setRestarting] = useState(false);
   const [handoffProgress, setHandoffProgress] = useState<UpgradeHandoffProgress | null>(null);
@@ -144,9 +130,9 @@ export default function UpdateModal({
     setChecking(true);
     setError(null);
     try {
-      const data = enterprise
-        ? await enterpriseVersionInfo(t('checkFailed'))
-        : await withReleaseUpdate(await checkUpdate(i18n.language, channel, force), releaseUpdate);
+      // The open edition's own releases, whatever enterprise licence the machine has: the move to the
+      // enterprise edition is the Flocks Pro page's, and a lapsed licence must not stand in the way.
+      const data = await withReleaseUpdate(await checkUpdate(i18n.language, channel, force), releaseUpdate);
       setInfo(data);
       if (data.error) setError(data.error);
     } catch (e: any) {
@@ -154,17 +140,13 @@ export default function UpdateModal({
     } finally {
       setChecking(false);
     }
-  }, [channel, enterprise, i18n.language, releaseUpdate, t]);
+  }, [channel, i18n.language, releaseUpdate, t]);
 
   useEffect(() => {
     if (!initialInfo) {
       void fetchVersion(forceInitialCheck);
     }
   }, [fetchVersion, forceInitialCheck, initialInfo]);
-
-  const addInstallStep = () => {
-    setSteps((prev) => (prev.some((step) => step.stage === 'restarting') ? prev : [...prev, { stage: 'restarting', message: '', success: null }]));
-  };
 
   const showFailure = (ended: UpgradeFailure, stage: UpdateProgress['stage'] | null) => {
     setFailure(ended);
@@ -174,66 +156,6 @@ export default function UpdateModal({
       // The step that failed is on screen, as a failed step, even when it failed as it began.
       setSteps((prev) => (prev.some((step) => step.stage === stage) ? prev : [...prev, { stage, message: '', success: false }]));
     }
-  };
-
-  // The installer runs apart from this server and stops it on the way. What answers here next says
-  // how it went: this open edition again, with why it failed, or the enterprise edition, for which
-  // this machine is no longer one to upgrade. Not answering just now says neither.
-  const pollEnterpriseUntilReady = (started: EnterpriseUpgradeState) => {
-    const startedAt = Date.now();
-    let lastKnown = started;
-    setInstallLog(started.log ?? null);
-    const unlock = (ended: UpgradeFailure) => {
-      showFailure(ended, ENTERPRISE_FAILED_STAGE[ended.step ?? ''] ?? 'restarting');
-      setRestartingSync(false);
-      setUpgrading(false);
-    };
-    const poll = async () => {
-      if (Date.now() - startedAt > HANDOFF_MAX_WAIT) {
-        // Whatever it was doing when last heard of, and where its log is: the server is not answering.
-        unlock({
-          ...failureOfEnterpriseUpgrade(lastKnown),
-          step: 'install',
-          reason: t('restartTimeout', { reason: t('restartUnknown') }),
-          recovery: 'unknown',
-        });
-        return;
-      }
-      try {
-        const situation = await enterpriseUpgradeApi.situation();
-        // Something else answering on the port (what is holding it, say) is no answer: only this server says so.
-        if (situation?.available === false || situation?.upgrade?.phase === 'finished') {
-          window.location.reload();
-          return;
-        }
-        // Another window or the terminal started another: how that one ends is not how this one did.
-        if (started.attempt && situation?.upgrade && situation.upgrade.attempt !== started.attempt) {
-          unlock({ ...failureOfEnterpriseUpgrade(lastKnown), step: 'install', reason: t('failure.superseded'), recovery: 'unknown' });
-          return;
-        }
-        if (situation?.upgrade) lastKnown = situation.upgrade;
-        if (situation?.upgrade?.log) setInstallLog(situation.upgrade.log);
-        if (situation?.upgrade?.phase === 'failed') {
-          const ended = failureOfEnterpriseUpgrade(situation.upgrade);
-          unlock(ended);
-          return;
-        }
-        if (situation?.upgrade?.phase === 'installing') addInstallStep();
-      } catch (e: any) {
-        // Refused rather than out of reach: another build answers here now (a new sign-in, say).
-        const refused = typeof e?.response?.status === 'number' && e.response.status < 500;
-        if (refused && (await checkRestartReadiness(null)).ready) {
-          window.location.reload();
-          return;
-        }
-      }
-      setTimeout(() => {
-        void poll();
-      }, HEALTH_POLL_INTERVAL);
-    };
-    setTimeout(() => {
-      void poll();
-    }, 1500);
   };
 
   // Installed apart from this server, which stays up until the install restarts it: that it answers
@@ -279,98 +201,8 @@ export default function UpdateModal({
     }, 1500);
   };
 
-  const handleEnterpriseUpgrade = async () => {
-    if (!enterprise?.canStart) {
-      window.location.assign(ENTERPRISE_UPGRADE_PAGE);
-      return;
-    }
-    setUpgrading(true);
-    setUpgradeAttempted(true);
-    setSteps([]);
-    setError(null);
-    setFailure(null);
-    setFailedStage(null);
-    // What the server recorded of this attempt says more than the message its stream ended with; an
-    // earlier attempt's record is not this one's.
-    let attempt: string | null = null;
-    const stopped = async (message: string | null | undefined, refused: boolean) => {
-      let recorded: EnterpriseUpgradeState | null = null;
-      let answered = false;
-      if (attempt) {
-        try {
-          const { upgrade } = await enterpriseUpgradeApi.situation();
-          answered = true;
-          if (upgrade?.attempt === attempt) recorded = upgrade;
-        } catch {
-          // Not answering just now: what the stream said is all there is.
-        }
-      }
-      // The stream went and the attempt goes on: how it ends is still to come.
-      if (recorded && recorded.phase !== 'failed') {
-        if (recorded.phase === 'installing') addInstallStep();
-        setRestartingSync(true);
-        pollEnterpriseUntilReady(recorded);
-        return;
-      }
-      const reason = message || t('upgradeFailed');
-      let ended: UpgradeFailure;
-      if (recorded) ended = failureOfEnterpriseUpgrade(recorded, reason);
-      // It began, the server said it stopped, and recorded nothing: it stopped asking Console.
-      else if (attempt && refused && answered) ended = { step: 'check', reason, recovery: 'unchanged' };
-      // Refused before it began: what the server said is the whole of it.
-      else if (!attempt && refused) ended = { reason };
-      // Nobody has said how it ended.
-      else ended = { reason, recovery: 'unknown' };
-      showFailure(ended, ENTERPRISE_FAILED_STAGE[ended.step ?? ''] ?? (lastStageRef.current || null));
-      setUpgrading(false);
-    };
-    lastStageRef.current = null;
-    try {
-      const state = await enterpriseUpgradeApi.start((event) => {
-        if (event.attempt) attempt = event.attempt;
-        if (event.stage !== 'downloading') return;
-        const received = event.received ?? 0;
-        const total = event.total ?? null;
-        lastStageRef.current = 'fetching';
-        setSteps([{
-          stage: 'fetching',
-          message: '',
-          success: null,
-          downloaded_bytes: received,
-          total_bytes: total,
-          percent: total ? (received / total) * 100 : null,
-        }]);
-      });
-      if (state.phase === 'installing') {
-        // The server reports the download once a second: the last of it comes with this.
-        setSteps((prev) => [
-          ...prev.map((step) => (step.total_bytes
-            ? { ...step, downloaded_bytes: step.total_bytes, percent: 100 }
-            : step)),
-          { stage: 'restarting', message: '', success: null },
-        ]);
-        setRestartingSync(true);
-        pollEnterpriseUntilReady(state);
-      } else if (state.phase === 'finished') {
-        window.location.reload();
-      } else if (state.phase === 'command') {
-        // Downloaded, and root has to run it: that page shows what to run.
-        window.location.assign(ENTERPRISE_UPGRADE_PAGE);
-      } else {
-        await stopped(state.message, true);
-      }
-    } catch (e: any) {
-      await stopped(e?.message, e instanceof EnterpriseUpgradeRefused || e?.refused === true);
-    }
-  };
-
   const handleUpgrade = useCallback(async (retryOf?: string) => {
     if (!info?.has_update || !canUpgrade || info.update_allowed === false) return;
-    // The way the shown version came: a background check must not change what this button does.
-    if (info.channel === ENTERPRISE_UPDATE_CHANNEL) {
-      await handleEnterpriseUpgrade();
-      return;
-    }
     setUpgrading(true);
     setUpgradeAttempted(true);
     setSteps([]);
@@ -430,12 +262,11 @@ export default function UpdateModal({
         restartFailureReasonRef.current = e.message;
       }
     }
-  }, [canUpgrade, channel, enterprise, i18n.language, info, releaseUpdate, t]);
+  }, [canUpgrade, channel, i18n.language, info, releaseUpdate, t]);
 
   const isBusy = upgrading || restarting;
   const restoring = restarting && handoffProgress?.phase === 'failed'
     && (handoffProgress.recovery === 'restoring' || handoffProgress.recovery === 'restarting');
-  const enterpriseShown = info?.channel === ENTERPRISE_UPDATE_CHANNEL;
   const showProgressDialog = upgradeAttempted || upgrading || restarting || steps.length > 0;
   const safeClose = () => {
     if (isBusy) return;
@@ -509,9 +340,7 @@ export default function UpdateModal({
   };
 
   const renderStep = (step: UpdateProgress, index: number) => {
-    const label = enterpriseShown
-      ? t(`enterpriseStageLabels.${step.stage}`, { defaultValue: step.stage })
-      : t(`stageLabels.${step.stage}`, { defaultValue: step.stage });
+    const label = t(`stageLabels.${step.stage}`, { defaultValue: step.stage });
     const restartFailed = step.stage === 'restarting' && handoffProgress?.phase === 'failed';
     const isError = step.stage === 'error' || restartFailed || step.stage === failedStage;
     const isSpinning = step.stage === 'restarting' && restarting && !restartFailed;
@@ -606,7 +435,7 @@ export default function UpdateModal({
                     )}
                     {!restoring && (isBusy || !error) && (
                       <p className="mt-2 text-sm leading-6 text-amber-800">
-                        {enterpriseShown ? t('enterpriseInstalling') : t('confirmUpgradeDesc')}
+                        {t('confirmUpgradeDesc')}
                       </p>
                     )}
                   </div>
@@ -622,10 +451,6 @@ export default function UpdateModal({
                 </div>
                 {restarting && !restoring && (
                   <p className="mt-2 text-xs text-gray-400">{t('restarting')}</p>
-                )}
-                {/* The service is down while it installs: if it does not come back, this is where to look on the machine. */}
-                {restarting && installLog && (
-                  <p className="mt-1 text-xs text-gray-400 [overflow-wrap:anywhere]">{t('failure.logPath')}{installLog}</p>
                 )}
               </div>
             )}
@@ -719,7 +544,7 @@ export default function UpdateModal({
                   {t('confirmUpgrade', { version: formatUpdateVersion(latestDisplayVersion) })}
                 </div>
                 <div className="mt-1 leading-5">
-                  {enterpriseShown && enterprise ? t('enterpriseDesc', { root: enterprise.installRoot }) : t('newVersionDesc')}
+                  {t('newVersionDesc')}
                 </div>
               </div>
             ) : (
@@ -727,11 +552,6 @@ export default function UpdateModal({
                 {checking
                   ? t('checkUpdate')
                   : error ?? (info?.deploy_mode === 'offline' && !info.latest_version ? t('offlineNotChecked') : t('upToDate'))}
-                {enterpriseShown && error && !checking && (
-                  <a href={ENTERPRISE_UPGRADE_PAGE} className="mt-1 block font-medium text-gray-700 underline">
-                    {t('enterpriseOpenPage')}
-                  </a>
-                )}
               </div>
             )}
             {/* The deploy-mode notice does not depend on has_update: an offline package
@@ -831,7 +651,7 @@ export default function UpdateModal({
             {canUpgrade && info?.has_update && info.update_allowed !== false && (
               <NoticePrimaryAction onClick={() => void handleUpgrade()} className="ml-auto">
                 <ArrowUpCircle className="w-3.5 h-3.5" />
-                {enterpriseShown && !enterprise?.canStart ? t('enterpriseOpenPage') : t('confirmAction')}
+                {t('confirmAction')}
               </NoticePrimaryAction>
             )}
           </div>

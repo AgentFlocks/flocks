@@ -2,7 +2,8 @@ import { DEFAULT_UPDATE_CHANNEL, type VersionInfo } from '@/api/update';
 
 export const UPDATE_DISMISSED_KEY = 'flocks-update-dismissed';
 
-/** The new enterprise edition, offered by Console to a machine with an enterprise licence. */
+/** The new enterprise edition, which this dialog offered a machine with a licence until 2026.12: dismissals of
+ * it stay apart from the open edition's. */
 export const ENTERPRISE_UPDATE_CHANNEL = 'enterprise';
 
 function normalizeVersionPart(value?: string | null): string {
