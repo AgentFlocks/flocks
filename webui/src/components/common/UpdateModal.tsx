@@ -86,6 +86,10 @@ interface UpdateModalProps {
   /** Update channel to check and apply; unset means the default channel. */
   channel?: string;
   enterprise?: EnterpriseUpdate | null;
+  /** Asks the machine again whether it goes by an enterprise licence still good, before each check
+   * the dialog makes: one that lapsed (or was taken) while the dialog was open is not checked on its
+   * old footing. Without it, `enterprise` as given. */
+  resolveEnterprise?: () => Promise<EnterpriseUpdate | null>;
   /** A build whose releases its own core installs: how a managed install applies one. */
   releaseUpdate?: ReleaseUpdateSource;
   canUpgrade?: boolean;
@@ -99,6 +103,7 @@ export default function UpdateModal({
   forceInitialCheck = false,
   channel = DEFAULT_UPDATE_CHANNEL,
   enterprise = null,
+  resolveEnterprise,
   releaseUpdate,
   canUpgrade = true,
   onClose,
@@ -144,7 +149,8 @@ export default function UpdateModal({
     setChecking(true);
     setError(null);
     try {
-      const data = enterprise
+      const enterpriseNow = resolveEnterprise ? await resolveEnterprise() : enterprise;
+      const data = enterpriseNow
         ? await enterpriseVersionInfo(t('checkFailed'))
         : await withReleaseUpdate(await checkUpdate(i18n.language, channel, force), releaseUpdate);
       setInfo(data);
@@ -154,7 +160,7 @@ export default function UpdateModal({
     } finally {
       setChecking(false);
     }
-  }, [channel, enterprise, i18n.language, releaseUpdate, t]);
+  }, [channel, enterprise, i18n.language, releaseUpdate, resolveEnterprise, t]);
 
   useEffect(() => {
     if (!initialInfo) {

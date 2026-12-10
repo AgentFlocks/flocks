@@ -455,10 +455,12 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     return () => window.removeEventListener('flocks:open-onboarding', handleOpenOnboarding);
   }, [handleOpenOnboarding]);
 
-  // A machine with an enterprise licence (the old enterprise edition after the page brought it to
-  // this open edition, or a licence taken here) is updated to the new enterprise edition, from
-  // Console, as the old edition's own reminder did. A release's own channel, when there is one, has
-  // the machine already; the open edition's releases stay on `flocks update`.
+  // A machine with an enterprise licence still good (the old enterprise edition after the page
+  // brought it to this open edition, or a licence taken here) is updated to the new enterprise
+  // edition, from Console, as the old edition's own reminder did. One whose licence has lapsed
+  // (expired, revoked, replaced: the server's judgement), or with none, is the open edition's and
+  // checks the open edition's releases. A release's own channel, when there is one, has the machine
+  // already.
   const enterpriseUpdateRef = useRef<EnterpriseUpdate | null>(null);
   const findEnterpriseUpdate = useCallback(async () => {
     if (registry.updateChannel) return null;
@@ -470,11 +472,14 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     setEnterpriseRead(true);
     // Not answering just now says nothing about the machine: what was known stands.
     if (situation === undefined) return enterpriseUpdateRef.current;
-    const found = situation.available && situation.previous?.license_id
+    const found = situation.available && situation.previous?.license_id && !situation.previous.lapsed
       ? { installRoot: situation.install_root, canStart: situation.can_start }
       : null;
     const known = enterpriseUpdateRef.current;
     if (!(known && found && known.installRoot === found.installRoot && known.canStart === found.canStart)) {
+      // What the other side offered (a licence lapsed, or taken, since) is not handed on: the dialog
+      // opened in its place checks again, or takes what this check finds.
+      if (Boolean(known) !== Boolean(found)) setUpdateInfo(null);
       enterpriseUpdateRef.current = found;
       setEnterpriseUpdate(found);
     }
@@ -1360,11 +1365,15 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
         <Suspense fallback={null}>
           {updateState !== 'idle' && (updateState === 'visible' || !onboardingOpen) && (
             <UpdateModal
+              // A new dialog when the machine changes sides (a licence lapsed, or taken): what it showed
+              // and would do were the other side's.
+              key={enterpriseUpdate ? 'enterprise' : 'release'}
               initialInfo={updateInfo}
               forceInitialCheck={updateCheckForced || updateInfo === null}
               // The channel the reminder checked; a stock build leaves it to the server.
               {...(registry.updateChannel ? { channel: registry.updateChannel } : {})}
               enterprise={enterpriseUpdate}
+              resolveEnterprise={findEnterpriseUpdate}
               {...(registry.releaseUpdate ? { releaseUpdate: registry.releaseUpdate } : {})}
               canUpgrade={canManageUpdates}
               onPresented={handleUpdatePresented}
