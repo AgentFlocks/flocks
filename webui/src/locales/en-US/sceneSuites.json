@@ -1,7 +1,7 @@
 {
   "title": "Scene management",
   "subtitle": "Manage and configure scene suites",
-  "pinHint": "Use the + at the end of the top bar to put scenes in the top bar",
+  "pinHint": "Use + Add scenes at the end of the top bar to put scenes in the top bar",
   "searchPlaceholder": "Search scenes...",
   "source": {
     "all": "All",

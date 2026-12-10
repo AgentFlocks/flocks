@@ -13,8 +13,9 @@ import HeaderMenu, { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SEPARATOR_CLASS } f
 const TRIGGER_CLASS = 'flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-sm text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus [&_svg]:stroke-[1.75]';
 
 /**
- * The 「+」 at the end of the top tabs: which scenes have a tab of their own,
- * chosen right where the tabs are. Until one is pinned it says so in words.
+ * 「+ 添加场景」 at the end of the top tabs: which scenes have a tab of their own,
+ * chosen right where the tabs are. The words go when the tabs need the room
+ * (or on a phone); the tooltip and the accessible name stay.
  */
 export default function ScenePinMenu({ suites }: { suites: HubSceneSuite[] }) {
   const { t, i18n } = useTranslation('nav');
@@ -25,7 +26,7 @@ export default function ScenePinMenu({ suites }: { suites: HubSceneSuite[] }) {
   if (candidates.length === 0) return null;
   const pinned = candidates.filter(isPinned).sort((left, right) => (left.pinOrder ?? 0) - (right.pinOrder ?? 0));
   const others = candidates.filter((suite) => !isPinned(suite));
-  const label = t('pinScenes', { defaultValue: '置顶场景' });
+  const label = t('pinScenes', { defaultValue: '添加场景' });
 
   const toggle = async (suite: HubSceneSuite) => {
     setBusyId(suite.id);
@@ -57,7 +58,7 @@ export default function ScenePinMenu({ suites }: { suites: HubSceneSuite[] }) {
       trigger={(
         <>
           <Plus aria-hidden="true" className="h-4 w-4" />
-          {pinned.length === 0 && <span className="whitespace-nowrap max-md:hidden">{label}</span>}
+          <span className="whitespace-nowrap max-md:hidden group-data-[crowded]/modules:hidden">{label}</span>
         </>
       )}
     >
