@@ -708,6 +708,11 @@ async def _require_agent_usable_for_chat(agent_name: Optional[str]) -> None:
             detail=f'Agent "{agent_name}" is disabled',
         )
 
+    # Choosing an agent to talk to is using it: the plugin rules apply (404 / 403 for a member).
+    from flocks.plugin_access.guards import require_runtime
+
+    await require_runtime("agent", agent.name)
+
 
 async def _prepare_session_agent_before_bootstrap(
     session: SessionModel,

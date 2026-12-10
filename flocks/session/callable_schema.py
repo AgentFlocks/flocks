@@ -54,11 +54,13 @@ async def _apply_callable_tool_resolvers(
             candidate = await candidate
         if not isinstance(candidate, list):
             continue
-        candidate_names = {
-            tool.name for tool in candidate
+        narrowed = {
+            tool.name: tool for tool in candidate
             if getattr(tool, "name", None) in allowed
         }
-        resolved = [tool for tool in resolved if tool.name in candidate_names]
+        # A resolver may hand back a copy of a tool with a narrower description
+        # (one that lists fewer items); the set of names only ever shrinks.
+        resolved = [narrowed[tool.name] for tool in resolved if tool.name in narrowed]
     return resolved
 
 

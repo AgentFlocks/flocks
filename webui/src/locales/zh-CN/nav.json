@@ -306,5 +306,12 @@
   "memory": "记忆",
   "socNeedsConfig": "待配置",
   "socCheckFailed": "验证未通过",
-  "socUncategorized": "未分类"
+  "socUncategorized": "未分类",
+  "pluginAccess": "权限审批",
+  "accountsAndGroups": "账号与组",
+  "accountsAndGroupsTip": "直达账号、角色与用户组管理",
+  "pluginHub": "插件广场",
+  "backToHub": "返回插件广场",
+  "accessTodos": "通知与待办（{{count}}）",
+  "openAccessApprovals": "查看权限审批清单"
 }

@@ -12,6 +12,7 @@ situation.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import signal
@@ -56,6 +57,36 @@ _ADMIN_SUBCOMMANDS = frozenset({"install", "install-deps"})
 def _flocks_executable() -> Optional[str]:
     """Locate the `flocks` CLI on PATH."""
     return shutil.which("flocks")
+
+
+async def _hidden_skills(ctx: ToolContext) -> set[str]:
+    """Installed skills the caller may not see (plugin permissions): status and find leave them out."""
+    from flocks.plugin_access import runtime, service
+    from flocks.plugin_access.users import enabled
+
+    if not enabled():
+        return set()
+    hidden = await service.hidden(await runtime.actor_for_context(ctx))
+    return {plugin_id for plugin_type, plugin_id in hidden if plugin_type == "skill"}
+
+
+def _without_hidden(subcommand: str, printed: str, hidden: set[str]) -> Optional[str]:
+    """The CLI's ``--json`` list minus the *hidden* installed skills; None when it does not parse."""
+    try:
+        entries = json.loads(printed)
+    except ValueError:
+        return None
+    if not isinstance(entries, list):
+        return None
+    kept = [
+        entry for entry in entries
+        if isinstance(entry, dict) and not (
+            entry.get("name") in hidden
+            # find also lists registries' skills: only the installed ones are someone's
+            and (subcommand == "status" or str(entry.get("source") or "").startswith("installed"))
+        )
+    ]
+    return json.dumps(kept, ensure_ascii=False, indent=2)
 
 
 @ToolRegistry.register_function(
@@ -216,6 +247,11 @@ async def flocks_skills(
     # calls don't hang.
     if subcommand in ("install", "remove") and "--yes" not in cmd and "-y" not in cmd:
         cmd.append("--yes")
+    hidden: set[str] = set()
+    if subcommand in _READ_ONLY_SUBCOMMANDS:
+        hidden = await _hidden_skills(ctx)
+        if hidden:
+            cmd.append("--json")  # a list the skills this user may not see can be taken out of
 
     log.info("flocks_skills.run", {"cmd": cmd})
 
@@ -272,6 +308,14 @@ async def flocks_skills(
     stdout = stdout_b.decode(errors="replace")
     stderr = stderr_b.decode(errors="replace")
     output = (stdout + stderr).strip()
+    if hidden:
+        output = stderr.strip() if proc.returncode != 0 else _without_hidden(subcommand, stdout, hidden)
+        if output is None:
+            return ToolResult(
+                success=False,
+                error=f"flocks skills {subcommand}: could not read the CLI's list, so nothing is shown",
+                title=f"flocks skills {subcommand}",
+            )
 
     # Truncate very long output so we don't flood the context window.
     if len(output) > _MAX_OUTPUT:

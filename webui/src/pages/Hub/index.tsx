@@ -1,9 +1,14 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Archive,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   CheckCircle,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Download,
   FileText,
   Folder,
@@ -13,8 +18,10 @@ import {
   Loader2,
   RefreshCw,
   Search,
+  Shield,
   Table2,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import PageHeader from '@/components/common/PageHeader';
@@ -40,11 +47,30 @@ import {
 } from '@/api/hub';
 import type { WorkflowJSON } from '@/api/workflow';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 import { getCatalogDescription } from '@/utils/mcpCatalog';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useProductName } from '@/contexts/ProductNameContext';
 import { useAuth } from '@/contexts/AuthContext';
 import { ReaHubActions, ReaStateBadge } from '@/features/rea/ReaHub';
+import { requestConfirm } from '@/components/common/ConfirmDialog';
+import { pluginAccessAPI, type Grant, type UserGroup } from '@/api/pluginAccess';
+import { usePluginAccessStatus } from '@/hooks/usePluginAccessStatus';
+import RequestUseDialog from '@/components/pluginAccess/RequestUseDialog';
+import InstallScopeDialog, { type InstallAccessChoice } from '@/components/pluginAccess/InstallScopeDialog';
+import BatchAccessDialog from '@/components/pluginAccess/BatchAccessDialog';
+import PluginDrawer, { type DrawerTab } from '@/components/pluginAccess/PluginDrawer';
+import PluginRowActions from '@/components/pluginAccess/RowActions';
+import { startPluginUse } from '@/components/pluginAccess/startUse';
+import { MyAccess, NEUTRAL_SQUARE, OwnershipBadge, SQUARE, ScopeSummary } from '@/components/pluginAccess/AccessBadges';
+import {
+  BTN,
+  BTN_XS,
+  BTN_XS_DANGER,
+  BTN_XS_GHOST,
+  BTN_XS_PRIMARY,
+  INPUT,
+} from '@/components/pluginAccess/styles';
 
 type ViewMode = 'table' | 'tree';
 
@@ -177,6 +203,36 @@ const HUB_TEXT = {
       broken: '异常',
       localOnly: '仅本地',
     },
+    access: {
+      level: '权限',
+      ownership: '归属',
+      official: '官方',
+      personal: '个人插件',
+      subject: '授权对象',
+      levels: { view: '可见', use: '可使用', edit: '可编辑' },
+      plugin: '插件',
+      version: '版本',
+      selectPage: '全选本页',
+      select: '选择',
+      // 已选 <b>N</b> 个插件
+      selectedBefore: '已选',
+      selectedAfter: '个插件',
+      batchCount: (label: string, count: number) => (count ? `${label}（${count}）` : label),
+      batchAccess: '批量编辑权限',
+      batchRevoke: '批量撤销',
+      batchInstall: '批量安装',
+      batchUpdate: '批量更新',
+      batchUninstall: '批量卸载',
+      clearSelection: '清空选择',
+      batchNoneInstall: '所选插件中暂无可安装/待补全官方项',
+      batchNoneUpdate: '所选插件中暂无可更新官方项',
+      batchNoneUninstall: '所选插件中暂无可卸载官方项',
+      batchNothing: '选中的插件里没有能执行这一步的',
+      batchConfirmUninstall: (count: number) => `确定卸载选中的 ${count} 个插件？卸载后它们的开放范围一并清除。`,
+      batchDone: (done: number, failed: number) => (failed ? `${done} 个完成，${failed} 个失败` : `${done} 个完成`),
+      batchProtected: '有本地改动，要单独更新',
+      many: (count: number) => `${count} 个插件`,
+    },
   },
   en: {
     description: 'Browse bundled Hub plugins and install them into the local plugin directory.',
@@ -240,6 +296,35 @@ const HUB_TEXT = {
       broken: 'Broken',
       localOnly: 'Local only',
     },
+    access: {
+      level: 'Access',
+      ownership: 'Ownership',
+      official: 'Official',
+      personal: 'Personal',
+      subject: 'Granted to',
+      levels: { view: 'Can see', use: 'Can use', edit: 'Can edit' },
+      plugin: 'Plugin',
+      version: 'Version',
+      selectPage: 'Select this page',
+      select: 'Select',
+      selectedBefore: '',
+      selectedAfter: 'selected',
+      batchCount: (label: string, count: number) => (count ? `${label} (${count})` : label),
+      batchAccess: 'Change access',
+      batchRevoke: 'Revoke',
+      batchInstall: 'Install',
+      batchUpdate: 'Update',
+      batchUninstall: 'Uninstall',
+      clearSelection: 'Clear selection',
+      batchNoneInstall: 'None of the selected official plugins can be installed or completed',
+      batchNoneUpdate: 'None of the selected official plugins has an update',
+      batchNoneUninstall: 'None of the selected official plugins can be uninstalled',
+      batchNothing: 'None of the selected plugins can do this',
+      batchConfirmUninstall: (count: number) => `Uninstall the ${count} selected plugins? Who could use them is cleared too.`,
+      batchDone: (done: number, failed: number) => (failed ? `${done} done, ${failed} failed` : `${done} done`),
+      batchProtected: 'Has local changes: update it on its own',
+      many: (count: number) => `${count} plugins`,
+    },
   },
 };
 
@@ -274,14 +359,21 @@ const EMPTY_HUB_FACETS: HubCatalogFacets = {
   state: {},
   trust: {},
   riskLevel: {},
+  access: {},
 };
 
 export default function HubPage() {
   const { i18n } = useTranslation();
+  // The plugin rules' shared words (levels, ownership); only read when the rules are on.
+  const { t: accessT } = useTranslation('pluginAccess', { useSuspense: false });
   const { user } = useAuth();
   const { productName } = useProductName();
   const toast = useToast();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const accessStatus = usePluginAccessStatus();
+  const accessOn = Boolean(accessStatus?.enabled);
+  const accessAdmin = accessOn && Boolean(accessStatus?.isAdmin);
   const text = i18n.language.toLowerCase().startsWith('zh') ? HUB_TEXT.zh : HUB_TEXT.en;
   const hubTitle = `${productName} Hub`;
   const hubDescription = i18n.language.toLowerCase().startsWith('zh')
@@ -302,6 +394,23 @@ export default function HubPage() {
   const [stateFilter, setStateFilter] = useState(searchParams.get('state') || '');
   const [tagFilter, setTagFilter] = useState('');
   const [useCaseFilter, setUseCaseFilter] = useState('');
+  // The plugin rules' filters and sort (only sent while the rules are on).
+  const [levelFilter, setLevelFilter] = useState('');
+  const [ownershipFilter, setOwnershipFilter] = useState('');
+  const [subjectFilter, setSubjectFilter] = useState('');
+  const [sortKey, setSortKey] = useState<'' | 'state' | 'level'>('');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [checked, setChecked] = useState<Map<string, HubCatalogEntry>>(new Map());
+  // With the plugin rules on, every row opens the prototype's drawer (on its 访问授权 tab from 授权 / 共享).
+  const [drawer, setDrawer] = useState<{ entry: HubCatalogEntry; tab?: DrawerTab } | null>(null);
+  const [requestTarget, setRequestTarget] = useState<HubCatalogEntry | null>(null);
+  // 批量编辑权限 opens the batch dialog on 开放, 批量撤销 on 撤销授权.
+  const [batchAccessAction, setBatchAccessAction] = useState<'open' | 'revoke' | null>(null);
+  const [installAsk, setInstallAsk] = useState<{
+    entry: { type: HubPluginType; name: string; risk?: string };
+    resolve: (choice: InstallAccessChoice | null) => void;
+  } | null>(null);
+  const [accessGroups, setAccessGroups] = useState<UserGroup[]>([]);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [page, setPage] = useState(1);
@@ -315,6 +424,16 @@ export default function HubPage() {
   const catalogRequestIdRef = useRef(0);
   const treeRequestIdRef = useRef(0);
   const debouncedQuery = useDebouncedValue(query, 250);
+  // What the plugin rules add to a catalog request: each row's access, personal
+  // plugins, and the access filters and sort.
+  const accessParams = useMemo(() => (accessOn ? {
+    includeLocal: true,
+    access: levelFilter || undefined,
+    ownership: ownershipFilter || undefined,
+    subject: accessAdmin ? (subjectFilter || undefined) : undefined,
+    sort: sortKey || undefined,
+    order: sortKey ? sortOrder : undefined,
+  } : {}), [accessAdmin, accessOn, levelFilter, ownershipFilter, sortKey, sortOrder, subjectFilter]);
   const catalogRequestKey = JSON.stringify([
     query,
     debouncedQuery,
@@ -324,6 +443,7 @@ export default function HubPage() {
     stateFilter,
     page,
     pageSize,
+    accessParams,
   ]);
   const treeRequestKey = JSON.stringify([
     query,
@@ -332,6 +452,7 @@ export default function HubPage() {
     useCaseFilter,
     tagFilter,
     stateFilter,
+    accessParams,
   ]);
   const currentCatalogRequestKeyRef = useRef(catalogRequestKey);
   const currentTreeRequestKeyRef = useRef(treeRequestKey);
@@ -360,6 +481,7 @@ export default function HubPage() {
         prioritizeInstalled: true,
         offset: (page - 1) * pageSize,
         limit: pageSize,
+        ...accessParams,
       });
       if (!isCurrentRequest()) return null;
       const nextItems = Array.isArray(res.data.items) ? res.data.items : [];
@@ -380,7 +502,7 @@ export default function HubPage() {
         if (!silent) setLoading(false);
       }
     }
-  }, [catalogRequestKey, debouncedQuery, page, pageSize, stateFilter, tagFilter, typeFilter, useCaseFilter]);
+  }, [accessParams, catalogRequestKey, debouncedQuery, page, pageSize, stateFilter, tagFilter, typeFilter, useCaseFilter]);
 
   const fetchTreeCatalog = useCallback(async (silent = false, propagateError = false) => {
     const requestKey = treeRequestKey;
@@ -400,6 +522,7 @@ export default function HubPage() {
         tags: tagFilter || undefined,
         state: stateFilter || undefined,
         prioritizeInstalled: true,
+        ...accessParams,
       });
       if (!isCurrentRequest()) return;
       setTreeItems(Array.isArray(res.data) ? res.data : []);
@@ -414,7 +537,7 @@ export default function HubPage() {
         setTreeLoading(false);
       }
     }
-  }, [debouncedQuery, stateFilter, tagFilter, treeRequestKey, typeFilter, useCaseFilter]);
+  }, [accessParams, debouncedQuery, stateFilter, tagFilter, treeRequestKey, typeFilter, useCaseFilter]);
 
   useEffect(() => {
     if (query !== debouncedQuery) return;
@@ -431,15 +554,27 @@ export default function HubPage() {
     hubAPI.categories({ includeCounts: false }).then(res => setTaxonomy(res.data as HubTaxonomyResponse)).catch(() => setTaxonomy(null));
   }, []);
 
+  // Admins filter by who a plugin is opened to: they need the groups' names.
   useEffect(() => {
-    if (!urlPluginId || catalogItems.length === 0) return;
+    if (!accessAdmin) return;
+    pluginAccessAPI.groups().then(res => setAccessGroups(res.data)).catch(() => setAccessGroups([]));
+  }, [accessAdmin]);
+
+  // A selection belongs to the rows it was made on.
+  useEffect(() => {
+    setChecked(new Map());
+  }, [catalogRequestKey]);
+
+  useEffect(() => {
+    if (!urlPluginId || catalogItems.length === 0 || accessStatus === null) return;
     const target = catalogItems.find(item => item.id === urlPluginId && (!urlType || item.type === urlType));
     if (target) {
-      setSelected(target);
+      if (accessOn) setDrawer({ entry: target });
+      else setSelected(target);
       setTypeFilter(target.type);
       setQuery(urlPluginId);
     }
-  }, [catalogItems, urlPluginId, urlType]);
+  }, [accessOn, accessStatus, catalogItems, urlPluginId, urlType]);
 
   const items = catalogItems;
 
@@ -451,7 +586,9 @@ export default function HubPage() {
     () => taxonomy?.tags ?? Array.from(new Set(catalogItems.flatMap(item => item.tags))).sort(),
     [catalogItems, taxonomy],
   );
-  const activeFilterCount = [typeFilter, useCaseFilter, tagFilter, stateFilter].filter(Boolean).length;
+  const activeFilterCount = [
+    typeFilter, useCaseFilter, tagFilter, stateFilter, levelFilter, ownershipFilter, subjectFilter,
+  ].filter(Boolean).length;
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
   const currentPage = Math.min(page, totalPages);
   const pagedItems = items;
@@ -493,10 +630,31 @@ export default function HubPage() {
     setSuiteInstallProgress(current => applySuiteInstallProgressEvent(current, progress));
   };
 
+  /** Installing with the rules on: who may use it, asked in the same step (null: cancelled). */
+  const askInstallScope = (entry: { type: HubPluginType; name: string; risk?: string }) => (
+    new Promise<InstallAccessChoice | null>(resolve => setInstallAsk({ entry, resolve }))
+  );
+
+  /** A protected install goes through the update route, which keeps no install choice: apply it here. */
+  const applyInstallChoice = async (entry: HubCatalogEntry, choice: InstallAccessChoice | null) => {
+    if (!choice || choice.access === 'all') return;
+    const grants: Grant[] = choice.access === 'groups'
+      ? choice.groups.map(id => ({ subject: { kind: 'group', id }, level: 'use' }))
+      : choice.access === 'role_member'
+        ? [{ subject: { kind: 'role', id: 'member' }, level: 'use' }]
+        : [];
+    await pluginAccessAPI.setGrants(entry.type, entry.access?.runtimeId ?? entry.id, grants);
+  };
+
   const runAction = async (entry: HubCatalogEntry, action: 'install' | 'update' | 'uninstall') => {
     if (!canManageHub) return;
     // Installed by Rex in a conversation, not by copying files; its own actions handle it.
     if (entry.guidedInstall) return;
+    let installChoice: InstallAccessChoice | null = null;
+    if (action === 'install' && accessAdmin) {
+      installChoice = await askInstallScope({ type: entry.type, name: getHubName(entry, i18n.language), risk: entry.riskLevel });
+      if (!installChoice) return;
+    }
     const key = `${entry.type}:${entry.id}:${action}`;
     setActionId(key);
     try {
@@ -506,11 +664,14 @@ export default function HubPage() {
           setActionId(null);
           return;
         }
+        await applyInstallChoice(entry, installChoice);
       } else if (action === 'install' && entry.type === 'component') {
         setSuiteInstallProgress(createSuiteInstallProgressState(entry));
-        await hubAPI.installStream(entry.type, entry.id, handleSuiteInstallProgress);
+        if (installChoice) await hubAPI.installStream(entry.type, entry.id, handleSuiteInstallProgress, 'global', installChoice);
+        else await hubAPI.installStream(entry.type, entry.id, handleSuiteInstallProgress);
       } else if (action === 'install') {
-        await hubAPI.install(entry.type, entry.id);
+        if (installChoice) await hubAPI.install(entry.type, entry.id, 'global', installChoice);
+        else await hubAPI.install(entry.type, entry.id);
       }
       if (action === 'update' && !await protectedUpdate.update(entry.type, entry.id)) {
         setActionId(null);
@@ -544,6 +705,11 @@ export default function HubPage() {
       setSelected(current => (
         current?.type === entry.type && current?.id === entry.id ? refreshedEntry : current
       ));
+      setDrawer(current => (
+        current && current.entry.type === entry.type && current.entry.id === entry.id && refreshedEntry
+          ? { ...current, entry: refreshedEntry }
+          : current
+      ));
     } catch (error) {
       toast.error(
         `${text.actionRefreshFailed}: ${getHubName(entry, i18n.language)}`,
@@ -559,7 +725,137 @@ export default function HubPage() {
     setUseCaseFilter('');
     setTagFilter('');
     setStateFilter('');
+    setLevelFilter('');
+    setOwnershipFilter('');
+    setSubjectFilter('');
     setPage(1);
+  };
+
+  /** 状态 / 权限 headers: ascending, descending, then back to the default order. */
+  const cycleSort = (key: 'state' | 'level') => {
+    if (sortKey !== key) {
+      setSortKey(key);
+      setSortOrder('asc');
+    } else if (sortOrder === 'asc') {
+      setSortOrder('desc');
+    } else {
+      setSortKey('');
+    }
+    setPage(1);
+  };
+
+  const entryKey = (entry: HubCatalogEntry) => `${entry.type}:${entry.id}`;
+  const toggleChecked = (entry: HubCatalogEntry) => {
+    setChecked(current => {
+      const next = new Map(current);
+      if (next.has(entryKey(entry))) next.delete(entryKey(entry));
+      else next.set(entryKey(entry), entry);
+      return next;
+    });
+  };
+  const togglePage = (all: boolean) => {
+    setChecked(all ? new Map(pagedItems.map(entry => [entryKey(entry), entry])) : new Map());
+  };
+
+  /**
+   * With the plugin rules on, every row (personal ones too) opens the drawer.
+   * Without them a personal plugin is not in the hub's files: it opens on its own page.
+   */
+  const openEntry = (entry: HubCatalogEntry, tab?: DrawerTab) => {
+    if (accessOn) {
+      setDrawer({ entry, tab });
+      return;
+    }
+    if (entry.source !== 'local') {
+      setSelected(entry);
+      return;
+    }
+    if (entry.type === 'workflow') navigate(`/workflows/${encodeURIComponent(entry.id)}`);
+    else if (entry.type === 'agent') navigate('/agents');
+    else if (entry.type === 'skill') navigate('/skills');
+  };
+
+  /** 去使用: a new Rex conversation with the plugin named in its message box. */
+  const goUseEntry = (entry: HubCatalogEntry) => {
+    const name = getHubName(entry, i18n.language);
+    startPluginUse({ type: entry.type, id: entry.access?.runtimeId ?? entry.id, name }, accessT, navigate)
+      .then(() => toast.success(accessT('use.toast', { name })))
+      .catch(error => toast.error(accessT('use.failed'), extractErrorMessage(error, text.unknownError)));
+  };
+
+  const batchEligible = (entry: HubCatalogEntry, action: 'install' | 'update' | 'uninstall') => {
+    if (entry.guidedInstall || entry.source === 'local') return false;
+    if (entry.access && !entry.access.canManage) return false;
+    if (action === 'install') return entry.state === 'available' || entry.state === 'partial';
+    if (action === 'update') return entry.state === 'updateAvailable';
+    return entry.state === 'installed' && !entry.native;
+  };
+
+  /** 批量安装 / 更新 / 卸载: one after another, then one report. */
+  const runBatch = async (action: 'install' | 'update' | 'uninstall') => {
+    const targets = Array.from(checked.values()).filter(entry => batchEligible(entry, action));
+    if (targets.length === 0) {
+      toast.error(text.access.batchNothing);
+      return;
+    }
+    let choice: InstallAccessChoice | null = null;
+    if (action === 'install') {
+      choice = await askInstallScope({
+        type: targets.length === 1 ? targets[0].type : 'skill',
+        name: targets.length === 1 ? getHubName(targets[0], i18n.language) : text.access.many(targets.length),
+        risk: targets.some(entry => entry.riskLevel === 'high' || entry.type === 'device') ? 'high' : undefined,
+      });
+      if (!choice) return;
+    }
+    if (action === 'uninstall' && !await requestConfirm({
+      description: text.access.batchConfirmUninstall(targets.length),
+      variant: 'danger',
+    })) return;
+    setActionId('batch');
+    let done = 0;
+    const failures: string[] = [];
+    for (const entry of targets) {
+      const label = getHubName(entry, i18n.language);
+      try {
+        if (action === 'install') {
+          const plan = (await hubAPI.previewUpdate(entry.type, entry.id)).data;
+          if (plan?.requiresConfirmation) {
+            failures.push(`${label}: ${text.access.batchProtected}`);
+            continue;
+          }
+          if (entry.type === 'component') {
+            await hubAPI.installStream(entry.type, entry.id, () => undefined, 'global', choice ?? undefined);
+          } else {
+            await hubAPI.install(entry.type, entry.id, 'global', choice ?? undefined);
+          }
+        } else if (action === 'update') {
+          if (!await protectedUpdate.update(entry.type, entry.id)) continue;
+        } else {
+          await hubAPI.uninstall(entry.type, entry.id);
+        }
+        done += 1;
+      } catch (error) {
+        failures.push(`${label}: ${extractErrorMessage(error, text.unknownError)}`);
+      }
+    }
+    setActionId(null);
+    setChecked(new Map());
+    try {
+      await Promise.all([
+        fetchCatalog(true, true),
+        viewMode === 'tree' ? fetchTreeCatalog(true, true) : Promise.resolve(),
+      ]);
+    } catch {
+      // The report below still says what happened; the list reloads on the next change.
+    }
+    const summary = text.access.batchDone(done, failures.length);
+    if (failures.length) toast.error(summary, failures.slice(0, 5).join('\n'));
+    else toast.success(summary);
+  };
+
+  const reloadAfterAccessChange = () => {
+    void fetchCatalog(true);
+    if (viewMode === 'tree') void fetchTreeCatalog(true);
   };
 
   if (isInitialLoading) {
@@ -583,13 +879,165 @@ export default function HubPage() {
     );
   }
 
+  const typeRow = (
+    <FilterRow
+      label={text.type}
+      soft={accessOn}
+      value={typeFilter}
+      onChange={value => {
+        setTypeFilter(value as HubPluginType | '');
+        setPage(1);
+      }}
+      options={[
+        { value: '', label: text.all },
+        ...HUB_PLUGIN_TYPES.map(type => ({
+          value: type,
+          label: formatPluginTypeLabel(type, i18n.language),
+          count: facetCounts.type[type] ?? 0,
+        })),
+      ]}
+    />
+  );
+  const useCaseRow = (
+    <FilterRow
+      label={text.useCase}
+      soft={accessOn}
+      value={useCaseFilter}
+      onChange={value => {
+        setUseCaseFilter(value);
+        setPage(1);
+      }}
+      options={[
+        { value: '', label: text.all },
+        ...useCases.map(useCase => ({
+          value: useCase,
+          label: formatTaxonomyLabel(useCase, taxonomy?.useCaseLabels, i18n.language),
+          title: useCase,
+          count: facetCounts.useCases[useCase] ?? 0,
+        })),
+      ]}
+    />
+  );
+  const tagRow = (
+    <FilterRow
+      label="Tag"
+      soft={accessOn}
+      value={tagFilter}
+      onChange={value => {
+        setTagFilter(value);
+        setPage(1);
+      }}
+      options={[
+        { value: '', label: text.all },
+        ...tags.map(tag => ({
+          value: tag,
+          label: formatTaxonomyLabel(tag, taxonomy?.tagLabels, i18n.language),
+          title: tag,
+          count: facetCounts.tags[tag] ?? 0,
+        })),
+      ]}
+    />
+  );
+  // With the plugin rules on, the requirement's order: installed, installable, updatable, incomplete.
+  const stateOptions = accessOn
+    ? (['installed', 'available', 'updateAvailable', 'partial'] as const)
+    : (['available', 'installed', 'partial', 'updateAvailable', 'incompatible'] as const);
+  const stateRow = (
+    <FilterRow
+      label={text.status}
+      soft={accessOn}
+      value={stateFilter}
+      onChange={value => {
+        setStateFilter(value);
+        setPage(1);
+      }}
+      options={[
+        { value: '', label: text.all },
+        ...stateOptions.map(state => ({
+          value: state,
+          label: text.states[state],
+          count: facetCounts.state[state] ?? 0,
+        })),
+      ]}
+    />
+  );
+  const levelRow = (
+    <FilterRow
+      label={text.access.level}
+      soft={accessOn}
+      value={levelFilter}
+      onChange={value => {
+        setLevelFilter(value);
+        setPage(1);
+      }}
+      options={[
+        { value: '', label: text.all },
+        ...(['view', 'use', 'edit'] as const).map(level => ({
+          value: level,
+          label: text.access.levels[level],
+          count: facetCounts.access?.[level] ?? 0,
+        })),
+      ]}
+    />
+  );
+  // The rules' own rows read their words from the rules' namespace: only built while the rules are on.
+  const ownershipRow = accessOn && (
+    <FilterRow
+      label={text.access.ownership}
+      soft={accessOn}
+      value={ownershipFilter}
+      onChange={value => {
+        setOwnershipFilter(value);
+        setPage(1);
+      }}
+      options={[
+        { value: '', label: text.all },
+        { value: 'official', label: accessT('hub.official'), count: facetCounts.ownership?.official ?? 0 },
+        { value: 'personal', label: accessT('hub.personal'), count: facetCounts.ownership?.personal ?? 0 },
+      ]}
+    />
+  );
+  const subjectRow = accessAdmin && (
+    <FilterRow
+      label={text.access.subject}
+      soft={accessOn}
+      value={subjectFilter}
+      onChange={value => {
+        setSubjectFilter(value);
+        setPage(1);
+      }}
+      options={[
+        { value: '', label: text.all },
+        ...(['all', 'role:admin', 'role:member'] as const).map(value => ({
+          value,
+          label: value === 'all' ? accessT('roles.short.all') : accessT(`roles.${value.slice(5)}`),
+          icon: <Shield className="h-3 w-3" />,
+          count: facetCounts.subjects?.[value] ?? 0,
+        })),
+        ...accessGroups.map(group => ({
+          value: `group:${group.id}`,
+          label: group.disabled ? accessT('scope.disabled', { name: group.name }) : group.name,
+          title: group.description || group.name,
+          icon: <Users className="h-3 w-3" />,
+          count: facetCounts.subjects?.[`group:${group.id}`] ?? 0,
+        })),
+        { value: 'none', label: accessT('hub.notOpened'), count: facetCounts.subjects?.none ?? 0 },
+      ]}
+    />
+  );
+  const foldedFilterCount = (accessOn
+    ? [ownershipFilter, typeFilter, useCaseFilter, tagFilter, accessAdmin ? subjectFilter : '']
+    : [useCaseFilter, tagFilter, stateFilter]
+  ).filter(Boolean).length;
+
   return (
     <div className="h-full min-h-0 flex flex-col" aria-busy={loading}>
       {protectedUpdate.dialog}
       <PageHeader
-        title={hubTitle}
-        description={hubDescription}
+        title={accessOn ? accessT('hub.title') : hubTitle}
+        description={accessOn ? accessT('hub.description') : hubDescription}
         icon={<Archive className="w-8 h-8" />}
+        wrap={accessOn}
         action={
           <div className="flex items-center gap-2">
             <div className="relative w-80 2xl:w-96 max-md:w-full">
@@ -600,13 +1048,13 @@ export default function HubPage() {
                   setQuery(e.target.value);
                   setPage(1);
                 }}
-                placeholder={text.searchPlaceholder}
+                placeholder={accessOn ? accessT('hub.search') : text.searchPlaceholder}
                 className="w-full pl-9 pr-3 py-2 border border-gray-300 rounded-lg text-sm outline-none bg-white/90 focus:ring-2 focus:ring-slate-200 focus:border-slate-400"
               />
             </div>
             <button
               onClick={() => setViewMode(viewMode === 'table' ? 'tree' : 'table')}
-              className="inline-flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg text-sm hover:bg-gray-50"
+              className={accessOn ? BTN : 'inline-flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg text-sm hover:bg-gray-50'}
             >
               {viewMode === 'table' ? <Folder className="w-4 h-4" /> : <Table2 className="w-4 h-4" />}
               {viewMode === 'table' ? text.treeView : text.tableView}
@@ -615,7 +1063,7 @@ export default function HubPage() {
               <button
                 onClick={handleRefresh}
                 disabled={refreshing}
-                className="inline-flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg text-sm hover:bg-gray-50 disabled:opacity-50"
+                className={accessOn ? BTN : 'inline-flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg text-sm hover:bg-gray-50 disabled:opacity-50'}
               >
                 <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
                 {text.refresh}
@@ -626,78 +1074,28 @@ export default function HubPage() {
       />
 
       <div className="shrink-0 px-4 pb-3 max-md:px-0">
+        {accessOn ? (
+          <AccessFilterCard
+            open={filtersOpen}
+            onToggle={() => setFiltersOpen(!filtersOpen)}
+            foldedCount={foldedFilterCount}
+            activeCount={activeFilterCount}
+            onClear={resetFacetFilters}
+            t={accessT}
+            main={<>{levelRow}{stateRow}</>}
+            folded={<>{ownershipRow}{typeRow}{useCaseRow}{tagRow}{accessAdmin && subjectRow}</>}
+          />
+        ) : (
         <div className="rounded-xl border border-gray-200 bg-gradient-to-r from-slate-50 via-white to-white shadow-sm overflow-hidden">
-          <div className="p-3">
-            <FilterRow
-              label={text.type}
-              value={typeFilter}
-              onChange={value => {
-                setTypeFilter(value as HubPluginType | '');
-                setPage(1);
-              }}
-              options={[
-                { value: '', label: text.all },
-                ...HUB_PLUGIN_TYPES.map(type => ({
-                  value: type,
-                  label: formatPluginTypeLabel(type, i18n.language),
-                  count: facetCounts.type[type] ?? 0,
-                })),
-              ]}
-            />
+          <div className="p-3 space-y-2">
+            {typeRow}
           </div>
 
           {filtersOpen && (
             <div className="px-3 pb-2 space-y-2">
-              <FilterRow
-                label={text.useCase}
-                value={useCaseFilter}
-                onChange={value => {
-                  setUseCaseFilter(value);
-                  setPage(1);
-                }}
-                options={[
-                  { value: '', label: text.all },
-                  ...useCases.map(useCase => ({
-                    value: useCase,
-                    label: formatTaxonomyLabel(useCase, taxonomy?.useCaseLabels, i18n.language),
-                    title: useCase,
-                    count: facetCounts.useCases[useCase] ?? 0,
-                  })),
-                ]}
-              />
-              <FilterRow
-                label="Tag"
-                value={tagFilter}
-                onChange={value => {
-                  setTagFilter(value);
-                  setPage(1);
-                }}
-                options={[
-                  { value: '', label: text.all },
-                  ...tags.map(tag => ({
-                    value: tag,
-                    label: formatTaxonomyLabel(tag, taxonomy?.tagLabels, i18n.language),
-                    title: tag,
-                    count: facetCounts.tags[tag] ?? 0,
-                  })),
-                ]}
-              />
-              <FilterRow
-                label={text.status}
-                value={stateFilter}
-                onChange={value => {
-                  setStateFilter(value);
-                  setPage(1);
-                }}
-                options={[
-                  { value: '', label: text.all },
-                  ...(['available', 'installed', 'partial', 'updateAvailable', 'incompatible'] as const).map(state => ({
-                    value: state,
-                    label: text.states[state],
-                    count: facetCounts.state[state] ?? 0,
-                  })),
-                ]}
-              />
+              {useCaseRow}
+              {tagRow}
+              {stateRow}
             </div>
           )}
 
@@ -709,6 +1107,9 @@ export default function HubPage() {
               className="absolute left-1/2 -top-px -translate-x-1/2 h-5 w-28 rounded-b-xl border border-t-0 border-slate-300 bg-slate-100 shadow-sm flex items-center justify-center gap-1 text-slate-500 hover:bg-white hover:text-slate-700 hover:border-slate-400"
             >
               <span className="text-[10px] leading-none">{text.moreFilters}</span>
+              {foldedFilterCount > 0 && (
+                <span data-testid="folded-filter-count" className="rounded-full bg-red-600 px-1 text-[10px] leading-3 text-white">{foldedFilterCount}</span>
+              )}
               <ChevronRight className={`w-3 h-3 transition-transform ${filtersOpen ? '-rotate-90' : 'rotate-90'}`} />
             </button>
             {activeFilterCount > 0 && (
@@ -721,6 +1122,7 @@ export default function HubPage() {
             )}
           </div>
         </div>
+        )}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-4 [scrollbar-gutter:stable] max-md:px-0">
@@ -729,18 +1131,100 @@ export default function HubPage() {
             {visibleCatalogError}
           </div>
         )}
-        {viewMode === 'table' ? (
-          <HubTable items={pagedItems} actionId={actionId} tagLabels={taxonomy?.tagLabels} language={i18n.language} text={text} onSelect={setSelected} onAction={runAction} />
+        {viewMode === 'table' && accessAdmin && checked.size > 0 && (
+          <BatchBar
+            picked={Array.from(checked.values())}
+            busy={actionId === 'batch'}
+            text={text}
+            eligible={batchEligible}
+            onRun={action => void runBatch(action)}
+            onAccess={setBatchAccessAction}
+            onClear={() => setChecked(new Map())}
+          />
+        )}
+        {viewMode === 'table' && accessOn ? (
+          <AccessHubTable
+            items={pagedItems}
+            actionId={actionId}
+            tagLabels={taxonomy?.tagLabels}
+            useCaseLabels={taxonomy?.useCaseLabels}
+            language={i18n.language}
+            text={text}
+            onSelect={entry => openEntry(entry)}
+            onAction={runAction}
+            access={{
+              admin: accessAdmin,
+              t: accessT,
+              checked,
+              onToggle: toggleChecked,
+              onTogglePage: togglePage,
+              sortKey,
+              sortOrder,
+              onSort: cycleSort,
+              onOpenAccess: entry => openEntry(entry, 'access'),
+              onUse: goUseEntry,
+              onRequest: setRequestTarget,
+            }}
+          />
+        ) : viewMode === 'table' ? (
+          <HubTable
+            items={pagedItems}
+            actionId={actionId}
+            tagLabels={taxonomy?.tagLabels}
+            language={i18n.language}
+            text={text}
+            onSelect={entry => openEntry(entry)}
+            onAction={runAction}
+          />
         ) : treeLoading && treeItems.length === 0 ? (
           <div className="flex min-h-[360px] items-center justify-center rounded-lg border border-gray-200 bg-white">
             <LoadingSpinner delayMs={HUB_LOADING_DELAY_MS} />
           </div>
         ) : (
-          <HubTree items={treeItems} actionId={actionId} text={text} onSelect={setSelected} onAction={runAction} />
+          <HubTree
+            items={treeItems}
+            actionId={actionId}
+            text={text}
+            onSelect={entry => openEntry(entry)}
+            onAction={runAction}
+            rowExtras={accessOn ? entry => (
+              <>
+                {entry.access && <OwnershipBadge t={accessT} summary={entry.access} />}
+                <StateBadge state={entry.state} text={text} guidedKind={entry.guidedInstall?.kind} />
+                {entry.access && (
+                  <PluginRowActions
+                    t={accessT}
+                    access={entry.access}
+                    admin={accessAdmin}
+                    installed={entry.state !== 'available'}
+                    hubActions={<ActionButtons item={entry} actionId={actionId} text={text} onAction={runAction} accessLook />}
+                    onOpenAccess={() => openEntry(entry, 'access')}
+                    onUse={() => goUseEntry(entry)}
+                    onRequest={() => setRequestTarget(entry)}
+                  />
+                )}
+              </>
+            ) : undefined}
+          />
+        )}
+        {viewMode === 'table' && accessOn && (
+          <AccessPaginationBar
+            total={totalItems}
+            page={currentPage}
+            pageSize={pageSize}
+            totalPages={totalPages}
+            text={text}
+            t={accessT}
+            onPageChange={setPage}
+            onPageSizeChange={nextPageSize => {
+              setPageSize(nextPageSize);
+              setPage(1);
+            }}
+          />
         )}
       </div>
 
-      {viewMode === 'table' && (
+      {viewMode === 'table' && !accessOn && (
         <PaginationBar
           total={totalItems}
           page={currentPage}
@@ -755,7 +1239,7 @@ export default function HubPage() {
         />
       )}
 
-      {selected && (
+      {selected && !accessOn && (
         <PluginDetail
           entry={selected}
           language={i18n.language}
@@ -763,6 +1247,65 @@ export default function HubPage() {
           onAction={runAction}
           actionId={actionId}
           text={text}
+        />
+      )}
+
+      {drawer && accessOn && (
+        <PluginDrawer
+          key={`${drawer.entry.type}:${drawer.entry.id}`}
+          target={{
+            type: drawer.entry.type,
+            id: drawer.entry.access?.runtimeId ?? drawer.entry.id,
+            name: getHubName(drawer.entry, i18n.language),
+            description: getHubDescription(drawer.entry, i18n.language),
+            typeLabel: formatPluginTypeLabel(drawer.entry.type, i18n.language),
+            entry: drawer.entry,
+          }}
+          initialTab={drawer.tab}
+          stateBadge={<StateBadge state={drawer.entry.state} text={text} guidedKind={drawer.entry.guidedInstall?.kind} />}
+          hubActions={<ActionButtons item={drawer.entry} actionId={actionId} text={text} onAction={runAction} accessLook />}
+          onClose={() => setDrawer(null)}
+          onChanged={reloadAfterAccessChange}
+        />
+      )}
+      {requestTarget && (
+        <RequestUseDialog
+          type={requestTarget.type}
+          id={requestTarget.access?.runtimeId ?? requestTarget.id}
+          name={getHubName(requestTarget, i18n.language)}
+          onClose={() => setRequestTarget(null)}
+          onSent={reloadAfterAccessChange}
+        />
+      )}
+      {batchAccessAction && (
+        <BatchAccessDialog
+          plugins={Array.from(checked.values()).map(entry => ({
+            type: entry.type,
+            id: entry.access?.runtimeId ?? entry.id,
+            name: getHubName(entry, i18n.language),
+            scope: entry.access?.scope,
+          }))}
+          action={batchAccessAction}
+          onClose={() => setBatchAccessAction(null)}
+          onDone={() => {
+            setChecked(new Map());
+            reloadAfterAccessChange();
+          }}
+        />
+      )}
+      {installAsk && (
+        <InstallScopeDialog
+          type={installAsk.entry.type}
+          name={installAsk.entry.name}
+          risk={installAsk.entry.risk}
+          onCancel={() => {
+            installAsk.resolve(null);
+            setInstallAsk(null);
+          }}
+          onConfirm={choice => {
+            installAsk.resolve(choice);
+            setInstallAsk(null);
+          }}
         />
       )}
 
@@ -777,21 +1320,126 @@ export default function HubPage() {
   );
 }
 
+/**
+ * The plugin rules' filter card (the v0.5 prototype's .hub-filter-card): 权限 and
+ * 状态 always shown, the rest folded under 更多筛选, 清空（N） on the right.
+ */
+function AccessFilterCard({ open, onToggle, foldedCount, activeCount, onClear, t, main, folded }: {
+  open: boolean;
+  onToggle: () => void;
+  foldedCount: number;
+  activeCount: number;
+  onClear: () => void;
+  t: TFunction;
+  main: React.ReactNode;
+  folded: React.ReactNode;
+}) {
+  return (
+    <div className="overflow-hidden rounded-xl border border-gray-200 bg-gradient-to-r from-slate-50 via-white to-white shadow-sm">
+      <div className="flex flex-col gap-2 px-3.5 pb-2 pt-3">{main}</div>
+      {open && <div className="flex flex-col gap-2 border-t border-dashed border-gray-200 px-3.5 pb-2.5 pt-[9px]">{folded}</div>}
+      <div className="relative flex h-[26px] items-center justify-center border-t border-gray-200 bg-gradient-to-r from-slate-50 via-white to-white">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={open}
+          className="-mt-[5px] inline-flex h-[22px] items-center gap-1 rounded-b-[10px] border border-t-0 border-gray-300 bg-slate-100 px-3.5 text-[11px] font-medium text-slate-600 transition-colors hover:bg-white hover:text-slate-900"
+        >
+          <span data-testid="folded-filter-count">
+            {open ? t('hub.lessFilters') : foldedCount > 0 ? t('hub.moreFiltersPicked', { count: foldedCount }) : t('hub.moreFilters')}
+          </span>
+          {open ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+        </button>
+        {activeCount > 0 && (
+          <button
+            type="button"
+            onClick={onClear}
+            className="absolute right-3.5 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-xs text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
+          >
+            {t('hub.clear', { count: activeCount })}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** The plugin rules' pagination (the prototype's .pagination-bar), under the table. */
+function AccessPaginationBar({ total, page, pageSize, totalPages, text, t, onPageChange, onPageSizeChange }: {
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  text: HubText;
+  t: TFunction;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (pageSize: number) => void;
+}) {
+  const start = total === 0 ? 0 : (page - 1) * pageSize + 1;
+  const end = Math.min(total, page * pageSize);
+  return (
+    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-gray-200 bg-white px-3.5 py-[11px] text-[12.5px] text-slate-600">
+      <div>{t('hub.showing', { start, end, total })}</div>
+      <div className="flex items-center gap-2 whitespace-nowrap">
+        <span>{text.perPage}</span>
+        <select
+          value={pageSize}
+          onChange={e => onPageSizeChange(Number(e.target.value))}
+          aria-label={text.perPage}
+          className={`${INPUT} !px-2 !py-[3px] !text-[12.5px]`}
+        >
+          {[25, 50, 100].map(size => <option key={size} value={size}>{size}</option>)}
+        </select>
+        <button type="button" onClick={() => onPageChange(Math.max(1, page - 1))} disabled={page <= 1} className={BTN_XS}>
+          {text.previous}
+        </button>
+        <span>{page} / {totalPages}</span>
+        <button type="button" onClick={() => onPageChange(Math.min(totalPages, page + 1))} disabled={page >= totalPages} className={BTN_XS}>
+          {text.next}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 interface FilterOptionItem {
   value: string;
   label: string;
   count?: number;
   title?: string;
+  /** The plugin rules' 授权对象 row: a shield for everyone and the roles, people for a group. */
+  icon?: React.ReactNode;
 }
 
-function FilterRow({ label, value, options, onChange }: {
+function FilterRow({ label, value, options, onChange, soft = false }: {
   label: string;
   value: string;
   options: FilterOptionItem[];
   onChange: (value: string) => void;
+  /** The plugin rules' look (v0.5 prototype): 全部 in grey when picked, any other value in red. */
+  soft?: boolean;
 }) {
   const renderOption = (option: FilterOptionItem) => {
     const active = value === option.value;
+    if (soft) {
+      const tone = !active
+        ? 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+        : option.value
+          ? 'border-red-200 bg-red-50 font-medium text-red-600'
+          : 'border-transparent bg-slate-200 font-medium text-slate-900';
+      return (
+        <button
+          key={option.value || 'all'}
+          title={option.title}
+          onClick={() => onChange(option.value)}
+          className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-[7px] border px-[9px] text-[12.5px] tabular-nums transition-colors ${tone}`}
+        >
+          {option.icon}
+          {option.label}
+          {option.count !== undefined && option.value && <span className="text-[11px] opacity-70">{option.count}</span>}
+        </button>
+      );
+    }
     return (
       <button
         key={option.value || 'all'}
@@ -814,8 +1462,10 @@ function FilterRow({ label, value, options, onChange }: {
 
   return (
     <div className="flex min-h-8 items-start gap-3 text-sm max-md:flex-col max-md:gap-1">
-      <div className="w-20 shrink-0 pt-1.5 max-md:w-auto max-md:pt-0">
-        <span className="inline-flex px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 text-xs font-medium">
+      <div className={`shrink-0 ${soft ? 'w-[76px] pt-1' : 'w-20 pt-1.5'} max-md:w-auto max-md:pt-0`}>
+        <span className={soft
+          ? 'inline-flex whitespace-nowrap rounded-full border border-gray-200 bg-slate-100 px-[9px] py-0.5 text-[11.5px] font-medium text-slate-600'
+          : 'inline-flex px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 text-xs font-medium'}>
           {label}
         </span>
       </div>
@@ -868,6 +1518,111 @@ function PaginationBar({ total, page, pageSize, totalPages, text, onPageChange, 
           className="px-2 py-1 border border-gray-200 rounded-md hover:bg-gray-50 disabled:opacity-40"
         >
           {text.next}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** What the table adds while the plugin rules are on. */
+interface HubTableAccess {
+  admin: boolean;
+  t: TFunction;
+  checked: Map<string, HubCatalogEntry>;
+  onToggle: (entry: HubCatalogEntry) => void;
+  onTogglePage: (all: boolean) => void;
+  sortKey: '' | 'state' | 'level';
+  sortOrder: 'asc' | 'desc';
+  onSort: (key: 'state' | 'level') => void;
+  /** 授权 / 共享: the drawer on its 访问授权 tab. */
+  onOpenAccess: (entry: HubCatalogEntry) => void;
+  onUse: (entry: HubCatalogEntry) => void;
+  onRequest: (entry: HubCatalogEntry) => void;
+}
+
+function SortHeader({ label, column, access }: {
+  label: string;
+  column: 'state' | 'level';
+  access: HubTableAccess;
+}) {
+  const active = access.sortKey === column;
+  const asc = active && access.sortOrder === 'asc';
+  const desc = active && access.sortOrder === 'desc';
+  const next = asc ? access.t('hub.sortDesc') : desc ? access.t('hub.sortNone') : access.t('hub.sortAsc');
+  // The prototype's two small triangles: the order in force is the red one.
+  return (
+    <button
+      type="button"
+      onClick={() => access.onSort(column)}
+      title={next}
+      aria-sort={active ? (asc ? 'ascending' : 'descending') : 'none'}
+      data-testid={`hub-sort-${column}`}
+      className={`-mx-1 -my-0.5 inline-flex items-center gap-[5px] rounded-[5px] px-1 py-0.5 transition-colors hover:bg-slate-100 hover:text-slate-900 ${active ? 'text-red-600' : ''}`}
+    >
+      <span>{label}</span>
+      <svg width="10" height="12" viewBox="0 0 10 12" fill="none" aria-hidden="true" className="shrink-0">
+        <polygon points="5,1 9,5 1,5" className={asc ? 'fill-red-600' : 'fill-slate-400'} opacity={asc ? 1 : 0.42} />
+        <polygon points="1,7.5 9,7.5 5,11.5" className={desc ? 'fill-red-600' : 'fill-slate-400'} opacity={desc ? 1 : 0.42} />
+      </svg>
+    </button>
+  );
+}
+
+/** One row's access: who may use it (to managers) or what the user may do. */
+function AccessCell({ item, access }: { item: HubCatalogEntry; access: HubTableAccess }) {
+  const summary = item.access;
+  if (!summary) return <span className="text-gray-300">-</span>;
+  // The prototype: admins see who it is opened to, members their own level and where it comes from.
+  return access.admin
+    ? <ScopeSummary t={access.t} scope={summary.scope ?? []} />
+    : <MyAccess t={access.t} summary={summary} />;
+}
+
+const XS_BUTTON = 'inline-flex items-center gap-1 whitespace-nowrap rounded-md border px-2 py-1 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50';
+
+/** The selection bar of the plugin rules' table (v0.5 prototype): what each batch step would touch. */
+function BatchBar({ picked, busy, text, eligible, onRun, onAccess, onClear }: {
+  picked: HubCatalogEntry[];
+  busy: boolean;
+  text: HubText;
+  eligible: (entry: HubCatalogEntry, action: 'install' | 'update' | 'uninstall') => boolean;
+  onRun: (action: 'install' | 'update' | 'uninstall') => void;
+  onAccess: (action: 'open' | 'revoke') => void;
+  onClear: () => void;
+}) {
+  const count = (action: 'install' | 'update' | 'uninstall') => picked.filter(entry => eligible(entry, action)).length;
+  const install = count('install');
+  const update = count('update');
+  const uninstall = count('uninstall');
+  return (
+    <div data-testid="hub-batch-bar" className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-blue-200 bg-blue-50 px-3.5 py-[9px] text-[13px] text-slate-900">
+      <span className="inline-flex items-center">
+        <span>
+          {text.access.selectedBefore ? `${text.access.selectedBefore} ` : ''}
+          <strong className="font-semibold">{picked.length}</strong> {text.access.selectedAfter}
+        </span>
+        {busy && <Loader2 className="ml-2 h-3.5 w-3.5 animate-spin text-slate-500" />}
+      </span>
+      <div className="flex flex-wrap items-center gap-1.5 max-md:w-full">
+        <button type="button" disabled={busy || !install} title={install ? undefined : text.access.batchNoneInstall} onClick={() => onRun('install')} className={BTN_XS}>
+          <Download className="h-3 w-3" />{text.access.batchCount(text.access.batchInstall, install)}
+        </button>
+        <button type="button" disabled={busy || !update} title={update ? undefined : text.access.batchNoneUpdate} onClick={() => onRun('update')} className={BTN_XS}>
+          <RefreshCw className="h-3 w-3" />{text.access.batchCount(text.access.batchUpdate, update)}
+        </button>
+        <button type="button" disabled={busy || !uninstall} title={uninstall ? undefined : text.access.batchNoneUninstall} onClick={() => onRun('uninstall')} className={BTN_XS_DANGER}>
+          <Trash2 className="h-3 w-3" />{text.access.batchCount(text.access.batchUninstall, uninstall)}
+        </button>
+        {/* On a phone the bar wraps and the divider would start the second line. */}
+        <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-blue-200 max-md:hidden" />
+        <button type="button" disabled={busy} onClick={() => onAccess('open')} className={BTN_XS_PRIMARY}>
+          {text.access.batchAccess}
+        </button>
+        <button type="button" disabled={busy} onClick={() => onAccess('revoke')} className={BTN_XS}>
+          {text.access.batchRevoke}
+        </button>
+        <button type="button" disabled={busy} onClick={onClear} className={BTN_XS_GHOST}>
+          {text.access.clearSelection}
         </button>
       </div>
     </div>
@@ -932,12 +1687,149 @@ function HubTable({ items, actionId, tagLabels, language, text, onSelect, onActi
   );
 }
 
-function HubTree({ items, actionId, text, onSelect, onAction }: {
+/**
+ * The table while the plugin rules are on, laid out like the v0.5 prototype:
+ * the plugin with its type, owner, use case and tags; the version; the state;
+ * who may use it (admins) or the user's own access; the buttons.
+ */
+function AccessHubTable({ items, actionId, tagLabels, useCaseLabels, language, text, onSelect, onAction, access }: {
+  items: HubCatalogEntry[];
+  actionId: string | null;
+  tagLabels?: Record<string, HubTaxonomyLabel>;
+  useCaseLabels?: Record<string, HubTaxonomyLabel>;
+  language: string;
+  text: HubText;
+  onSelect: (entry: HubCatalogEntry) => void;
+  onAction: (entry: HubCatalogEntry, action: 'install' | 'update' | 'uninstall') => void;
+  access: HubTableAccess;
+}) {
+  const selectable = access.admin;
+  const pageChecked = selectable && items.length > 0 && items.every(item => access.checked.has(`${item.type}:${item.id}`));
+  const someChecked = selectable && items.some(item => access.checked.has(`${item.type}:${item.id}`));
+  // As the prototype's table: every column fits the page; below 768px each row is a card (no heads, no checkbox).
+  const cell = 'border-b border-gray-200 px-3.5 py-3 align-middle max-md:block max-md:border-0 max-md:px-0 max-md:py-1';
+  const head = 'whitespace-nowrap border-b border-gray-200 bg-slate-50 px-3.5 py-2.5 text-left text-xs font-medium text-slate-500';
+  return (
+    <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
+      <table className="w-full table-fixed border-collapse text-[13.5px] max-md:block [&_tbody_tr:last-child_td]:border-b-0">
+        <colgroup>
+          {selectable && <col style={{ width: '36px' }} />}
+          <col />
+          <col style={{ width: '82px' }} />
+          <col style={{ width: '104px' }} />
+          <col style={{ width: '27%' }} />
+          <col style={{ width: '176px' }} />
+        </colgroup>
+        <thead className="max-md:hidden">
+          <tr>
+            {selectable && (
+              <th className={head}>
+                <input
+                  type="checkbox"
+                  aria-label={text.access.selectPage}
+                  title={text.access.selectPage}
+                  data-testid="hub-select-page"
+                  className="h-3.5 w-3.5 accent-red-600 align-middle"
+                  checked={pageChecked}
+                  ref={element => { if (element) element.indeterminate = someChecked && !pageChecked; }}
+                  onChange={event => access.onTogglePage(event.target.checked)}
+                />
+              </th>
+            )}
+            <th className={head}>{text.access.plugin}</th>
+            <th className={head}>{text.access.version}</th>
+            <th className={head}><SortHeader label={text.status} column="state" access={access} /></th>
+            <th className={head}>
+              <SortHeader label={access.admin ? access.t('hub.scopeColumn') : access.t('hub.myAccess')} column="level" access={access} />
+            </th>
+            <th className={`${head} text-right`}>{text.action}</th>
+          </tr>
+        </thead>
+        <tbody className="max-md:block">
+          {items.map(item => {
+            const key = `${item.type}:${item.id}`;
+            // A personal plugin found on disk has no version of its own (the model's 0.0.0 placeholder).
+            const version = item.installedVersion || (item.source === 'local' ? '' : item.version);
+            return (
+              <tr key={key} className="transition-colors hover:bg-slate-50 max-md:block max-md:border-b max-md:border-gray-200 max-md:px-3.5 max-md:py-3 max-md:last:border-b-0">
+                {selectable && (
+                  <td className={`${cell} max-md:hidden`}>
+                    <input
+                      type="checkbox"
+                      aria-label={`${text.access.select} ${getHubName(item, language)}`}
+                      className="h-3.5 w-3.5 accent-red-600 align-middle"
+                      checked={access.checked.has(key)}
+                      onChange={() => access.onToggle(item)}
+                    />
+                  </td>
+                )}
+                <td className={`max-w-0 ${cell} max-md:max-w-none`}>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onSelect(item)}
+                      className="min-w-0 text-left text-sm font-medium text-slate-900 [overflow-wrap:anywhere] hover:text-red-600 hover:underline"
+                    >
+                      {getHubName(item, language)}
+                    </button>
+                    <span className={`${SQUARE} ${NEUTRAL_SQUARE}`}>{formatPluginTypeLabel(item.type, language)}</span>
+                    {item.access && <OwnershipBadge t={access.t} summary={item.access} />}
+                  </div>
+                  <div className="mt-0.5 line-clamp-2 text-[12.5px] leading-[1.45] text-slate-500">{getHubDescription(item, language)}</div>
+                  {(item.useCases?.length > 0 || item.tags.length > 0) && (
+                    <div className="mt-[5px] flex flex-wrap gap-1">
+                      {item.useCases?.slice(0, 1).map(useCase => (
+                        <span key={useCase} title={useCase} className={`${SQUARE} ${NEUTRAL_SQUARE} max-w-[10rem]`}>
+                          <span className="truncate">{formatTaxonomyLabel(useCase, useCaseLabels, language)}</span>
+                        </span>
+                      ))}
+                      {item.tags.slice(0, 3).map(tag => (
+                        <span key={tag} title={tag} className={`${SQUARE} ${NEUTRAL_SQUARE} max-w-[10rem]`}>
+                          <span className="truncate">#{formatTaxonomyLabel(tag, tagLabels, language)}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </td>
+                <td className={`${cell} font-mono text-[12.5px] text-slate-600`}>{version ? `v${version}` : '-'}</td>
+                <td className={cell}><StateBadge state={item.state} text={text} guidedKind={item.guidedInstall?.kind} /></td>
+                <td className={`max-w-0 ${cell} max-md:max-w-none`}><AccessCell item={item} access={access} /></td>
+                <td className={`${cell} text-right`}>
+                  {item.access ? (
+                    <PluginRowActions
+                      t={access.t}
+                      access={item.access}
+                      admin={access.admin}
+                      installed={item.state !== 'available'}
+                      hubActions={<ActionButtons item={item} actionId={actionId} text={text} onAction={onAction} accessLook />}
+                      onOpenAccess={() => access.onOpenAccess(item)}
+                      onUse={() => access.onUse(item)}
+                      onRequest={() => access.onRequest(item)}
+                    />
+                  ) : (
+                    <ActionButtons item={item} actionId={actionId} text={text} onAction={onAction} accessLook />
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+          {items.length === 0 && (
+            <tr><td colSpan={selectable ? 6 : 5} className="px-4 py-9 text-center text-slate-500">{access.t('hub.empty')}</td></tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function HubTree({ items, actionId, text, onSelect, onAction, rowExtras }: {
   items: HubCatalogEntry[];
   actionId: string | null;
   text: HubText;
   onSelect: (entry: HubCatalogEntry) => void;
   onAction: (entry: HubCatalogEntry, action: 'install' | 'update' | 'uninstall') => void;
+  /** With the plugin rules on: the owner, the state and the row's buttons, in place of the compact install button. */
+  rowExtras?: (entry: HubCatalogEntry) => React.ReactNode;
 }) {
   const root = useMemo(() => {
     const rootNode: HubTreeNode = { name: 'flockshub', path: 'flockshub', children: [] };
@@ -955,7 +1847,10 @@ function HubTree({ items, actionId, text, onSelect, onAction }: {
     };
 
     items.forEach(item => {
-      const parts = item.manifestPath.split('/').filter(Boolean);
+      // A personal plugin has no manifest in the hub: it sits under plugins/<type>/ as in the prototype.
+      const parts = item.source === 'local'
+        ? ['plugins', `${item.type}s`, item.id]
+        : item.manifestPath.split('/').filter(Boolean);
       const packageParts = parts[parts.length - 1] === 'manifest.json' ? parts.slice(0, -1) : parts;
       let current = rootNode;
       packageParts.forEach(part => {
@@ -978,7 +1873,7 @@ function HubTree({ items, actionId, text, onSelect, onAction }: {
 
   return (
     <div className="min-h-full bg-white border border-gray-200 rounded-xl p-3">
-      <HubTreeNodeView node={root} depth={0} actionId={actionId} text={text} onSelect={onSelect} onAction={onAction} root />
+      <HubTreeNodeView node={root} depth={0} actionId={actionId} text={text} onSelect={onSelect} onAction={onAction} rowExtras={rowExtras} root />
     </div>
   );
 }
@@ -990,13 +1885,14 @@ interface HubTreeNode {
   entry?: HubCatalogEntry;
 }
 
-function HubTreeNodeView({ node, depth, actionId, text, onSelect, onAction, root = false }: {
+function HubTreeNodeView({ node, depth, actionId, text, onSelect, onAction, rowExtras, root = false }: {
   node: HubTreeNode;
   depth: number;
   actionId: string | null;
   text: HubText;
   onSelect: (entry: HubCatalogEntry) => void;
   onAction: (entry: HubCatalogEntry, action: 'install' | 'update' | 'uninstall') => void;
+  rowExtras?: (entry: HubCatalogEntry) => React.ReactNode;
   root?: boolean;
 }) {
   const [open, setOpen] = useState(depth < 2);
@@ -1031,8 +1927,9 @@ function HubTreeNodeView({ node, depth, actionId, text, onSelect, onAction, root
             <span className="ml-2 text-xs text-gray-400">({countPluginNodes(node)})</span>
           </button>
         )}
-        {node.entry && <StateBadge state={node.entry.state} text={text} guidedKind={node.entry.guidedInstall?.kind} />}
-        {node.entry && <ActionButtons item={node.entry} actionId={actionId} text={text} onAction={onAction} compact />}
+        {node.entry && rowExtras && rowExtras(node.entry)}
+        {node.entry && !rowExtras && <StateBadge state={node.entry.state} text={text} guidedKind={node.entry.guidedInstall?.kind} />}
+        {node.entry && !rowExtras && <ActionButtons item={node.entry} actionId={actionId} text={text} onAction={onAction} compact />}
       </div>
       {open && (
         <div>
@@ -1045,6 +1942,7 @@ function HubTreeNodeView({ node, depth, actionId, text, onSelect, onAction, root
               text={text}
               onSelect={onSelect}
               onAction={onAction}
+              rowExtras={rowExtras}
             />
           ))}
         </div>
@@ -1138,7 +2036,9 @@ function PluginDetail({ entry, language, onClose, onAction, actionId, text }: {
             </button>
           ))}
         </div>
-        <ActionButtons item={entry} actionId={actionId} text={text} onAction={onAction} />
+        <div className="flex flex-wrap items-center gap-2">
+          <ActionButtons item={entry} actionId={actionId} text={text} onAction={onAction} />
+        </div>
       </div>
       <div className="flex-1 overflow-hidden">
         {activeTab === 'overview' && (
@@ -1247,22 +2147,28 @@ function FileTree({ node, onOpen, root = false }: { node: HubFileNode; onOpen: (
   );
 }
 
-function ActionButtons({ item, actionId, text, onAction, compact = false }: {
+function ActionButtons({ item, actionId, text, onAction, compact = false, accessLook = false }: {
   item: HubCatalogEntry;
   actionId: string | null;
   text: HubText;
   compact?: boolean;
   onAction: (entry: HubCatalogEntry, action: 'install' | 'update' | 'uninstall') => void;
+  /** The plugin rules' screens: the prototype's .btn-xs, 卸载 in red. */
+  accessLook?: boolean;
 }) {
   const { user } = useAuth();
   const busy = actionId?.startsWith(`${item.type}:${item.id}:`);
-  const buttonClass = compact
-    ? 'p-1.5 rounded-md border border-gray-200 hover:bg-gray-50 disabled:opacity-50'
-    : 'inline-flex items-center gap-1 whitespace-nowrap px-2 py-1 rounded-md border border-gray-200 text-xs hover:bg-gray-50 disabled:opacity-50';
+  const buttonClass = accessLook
+    ? BTN_XS
+    : compact
+      ? 'p-1.5 rounded-md border border-gray-200 hover:bg-gray-50 disabled:opacity-50'
+      : 'inline-flex items-center gap-1 whitespace-nowrap px-2 py-1 rounded-md border border-gray-200 text-xs hover:bg-gray-50 disabled:opacity-50';
   if (busy) return <Loader2 className="w-4 h-4 animate-spin text-gray-400" />;
   // The REA plugin follows its own unified state; members may also use it once it is ready.
   if (item.guidedInstall?.kind === 'rea') return <ReaHubActions compact={compact} />;
   if (user?.role !== 'admin') return null;
+  // A colleague's plugin waiting for its share to be decided is only looked at (the server refuses too).
+  if (item.access && !item.access.canManage) return null;
   if (item.native && item.state === 'installed') return null;
   if (item.guidedInstall) {
     // Rex installs and verifies it in a conversation; there is no file copy to update or remove.
@@ -1277,8 +2183,9 @@ function ActionButtons({ item, actionId, text, onAction, compact = false }: {
   if (item.state === 'partial') return <button className={buttonClass} title={text.actions.repair} aria-label={text.actions.repair} onClick={() => onAction(item, 'install')}><Download className="w-3.5 h-3.5" />{!compact && text.actions.repair}</button>;
   if (item.state === 'updateAvailable') return <button className={buttonClass} onClick={() => onAction(item, 'update')}><RefreshCw className="w-3.5 h-3.5" />{!compact && text.actions.update}</button>;
   if (item.state === 'installed') {
+    const uninstallClass = accessLook ? BTN_XS_DANGER : buttonClass;
     return (
-      <button className={buttonClass} onClick={() => onAction(item, 'uninstall')}><Trash2 className="w-3.5 h-3.5" />{!compact && text.actions.uninstall}</button>
+      <button className={uninstallClass} onClick={() => onAction(item, 'uninstall')}><Trash2 className="w-3.5 h-3.5" />{!compact && text.actions.uninstall}</button>
     );
   }
   return null;
@@ -1296,7 +2203,7 @@ function StateBadge({ state, text, guidedKind }: { state: string; text: HubText;
 }
 
 function Badge({ children, title }: { children: React.ReactNode; title?: string }) {
-  return <span title={title} className="shrink-0 whitespace-nowrap px-1.5 py-0.5 bg-gray-100 text-gray-500 rounded text-[10px]">{children}</span>;
+  return <span title={title} className="max-w-full shrink-0 truncate whitespace-nowrap px-1.5 py-0.5 bg-gray-100 text-gray-500 rounded text-[10px]">{children}</span>;
 }
 
 function InfoBlock({ label, value }: { label: string; value: string }) {

@@ -141,4 +141,39 @@ describe('ServicesSection', () => {
     expect(await screen.findByRole('button', { name: '重启服务' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '停止服务' })).toBeInTheDocument();
   });
+
+  it('shows a service whose key is withheld next to one with its key', async () => {
+    const withKey = {
+      workflowId: 'wf-3',
+      workflowName: 'open_flow',
+      serviceUrl: 'http://127.0.0.1:19002',
+      invokeUrl: 'http://127.0.0.1:19002/invoke',
+      apiKey: 'abcdefghijklmnopqrstuvwxyz777777', // secret-guard: allow (made-up test key)
+      status: 'running' as const,
+      publishedAt: Date.now(),
+      driver: 'local' as const,
+    };
+    const withheld = {
+      workflowId: 'wf-4',
+      workflowName: 'waiting_flow',
+      serviceUrl: 'http://127.0.0.1:19003',
+      invokeUrl: 'http://127.0.0.1:19003/invoke',
+      apiKeyConfigured: true,
+      status: 'running' as const,
+      publishedAt: Date.now(),
+      driver: 'local' as const,
+    };
+
+    mocks.listServices.mockResolvedValue({ data: [withKey, withheld] });
+
+    render(<ServicesSection />);
+
+    expect(await screen.findByText('waiting_flow')).toBeInTheDocument();
+    expect(screen.getByText('open_flow')).toBeInTheDocument();
+    expect(screen.getByText('services.keyWithheld')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: `copy:${withKey.apiKey}` })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: '显示' })).toHaveLength(1);
+    expect(screen.queryByText(/undefined/)).not.toBeInTheDocument();
+    expect(screen.getAllByText('快速调用（curl）')).toHaveLength(1);
+  });
 });

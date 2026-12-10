@@ -93,6 +93,7 @@ import { useSceneSuiteUpdates } from '@/hooks/useSceneSuiteUpdates';
 import { sceneCategories } from '@/pages/SceneSuites/model';
 import { openSceneForUse } from '@/pages/SceneSuites/useScene';
 import { useTaskDashboard } from '@/hooks/useTasks';
+import { usePluginAccessStatus } from '@/hooks/usePluginAccessStatus';
 import { preloadI18nNamespaces } from '@/i18nResources';
 import { resolveWebUIContractPageIcon } from '@/utils/webuiContractPageIcons';
 import {
@@ -280,6 +281,8 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
   const { t, i18n } = useTranslation('nav');
   const { t: tAuth } = useTranslation('auth');
   const { productName, logoUrl, setPageTitle } = useProductName();
+  // Plugin access requests waiting for this user, asked again every minute for the bell.
+  const pluginAccess = usePluginAccessStatus(60_000);
   // A browser tab opened for one scene shows that scene on its own (utils/standaloneScene).
   const [standaloneSceneId] = useState(standaloneSceneOfTab);
 
@@ -991,7 +994,7 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
     id: 'settings',
     name: t('systemConfiguration'),
     items: settingsGroups.flatMap((group) => group.items)
-      .map((item) => ({ name: item.name, href: `/settings/${item.id}`, icon: item.icon })),
+      .map((item) => ({ name: item.name, href: `/settings/${item.id}`, icon: item.icon, count: item.count })),
   }), [settingsGroups, t]);
   const viewingConfiguration = routeNav.kind === 'settings';
   const showSessionHistory = !viewingConfiguration && currentWorkspace === AGENT_WORKSPACE;
@@ -1399,6 +1402,8 @@ export default function Layout({ contentRoutes = appContentRoutes }: LayoutProps
           if (notification.id.startsWith('whats-new-')) requestUpdate();
         }}
         taskCounts={taskCounts ? { running: taskCounts.running ?? 0, queued: taskCounts.queued ?? 0 } : null}
+        accessPending={pluginAccess?.enabled ? pluginAccess.pending : 0}
+        accessLinks={Boolean(pluginAccess?.enabled)}
         onOpenShortcuts={openShortcuts}
         onOpenMobileNav={() => setSidebarOpen(true)}
       />

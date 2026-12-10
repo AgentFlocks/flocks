@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Optional
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -1446,6 +1446,8 @@ from flocks.server.routes.workflow import router as workflow_router, webhook_rou
 # WebUI: Skill & Command routes
 from flocks.server.routes.skill import router as skill_router
 from flocks.server.routes.hub import router as hub_router
+from flocks.server.routes.plugin_access import router as plugin_access_router
+from flocks.plugin_access.guards import workflow_guard as plugin_access_workflow_guard
 from flocks.server.routes.hub_scenes import router as hub_scenes_router
 # REA reverse-analysis component install and session work
 from flocks.server.routes.rea import router as rea_router
@@ -1504,13 +1506,17 @@ app.include_router(lsp_router, prefix="/api/lsp", tags=["LSP"])
 # Note: MCP status endpoint must be at root level for TUI compatibility
 app.include_router(mcp_router, prefix="/api/mcp", tags=["MCP"])
 # WebUI: Workflow routes
-app.include_router(workflow_router, prefix="/api", tags=["Workflow"])
+# Each workflow route asks the plugin rules for the level it needs (view, use, edit).
+app.include_router(
+    workflow_router, prefix="/api", tags=["Workflow"], dependencies=[Depends(plugin_access_workflow_guard)],
+)
 app.include_router(workflow_webhook_router, tags=["WorkflowWebhook"])
 # WebUI: Skill & Command routes
 app.include_router(skill_router, prefix="/api", tags=["Skill"])
 # WebUI: Hub routes
 app.include_router(hub_router, prefix="/api", tags=["Hub"])
 app.include_router(hub_scenes_router, prefix="/api", tags=["Hub"])
+app.include_router(plugin_access_router, prefix="/api/plugin-access", tags=["PluginAccess"])
 app.include_router(rea_router, prefix="/api", tags=["REA"])
 # WebUI: Hook management routes
 app.include_router(hooks_router, prefix="/api/hooks", tags=["Hooks"])

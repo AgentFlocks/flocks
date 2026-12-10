@@ -1,0 +1,456 @@
+"""The pages' routes under the plugin rules (several accounts, the rules on).
+
+Case list (编号 | 场景):
+  R1 the skill list and detail leave out a colleague's personal skill; its
+     owner sees it, admins once it is shared
+  R2 a member creates a skill: it is theirs; a colleague it is shared with may
+     use but not change or delete it; the owner deletes it and its rule goes
+  R3 a member creates an agent: theirs, without the permission rules they
+     sent; built-in agents stay admin-only
+  R4 workflow routes ask the level the route needs (view, use, edit, manage)
+  R5 the hub catalog carries each row's access, lists personal plugins
+     (includeLocal) and narrows by level and ownership; a page counts the rows
+     at each level under every filter but the level one (the 权限 row); the
+     search finds a personal plugin by its owner's name (作者)
+  R6 sharing through /api/plugin-access: a member's share with everyone waits
+     in the approvals list until an admin approves it
+  R7 with the rules off (one-user install) nothing changes and the status
+     says so
+  R8 a plugin a member may not see is left out of the access summaries and
+     of the tool list, page and detail
+  R9 an admin does not see a colleague's skill shared with nobody (skill list
+     and detail, change and delete, sharing dialog, hub catalog, the
+     hand-over list names none of it); while its share to everyone waits the
+     admin reads it read-only and approves it, then manages it
+  R10 an admin's hub: the 权限 row files official plugins under 可使用 and
+     their own personal plugins under 可编辑; the 授权对象 row counts each
+     subject (roles included) and the plugins opened to nobody; picking the
+     member role narrows to the plugins it is named on, at its level; a batch
+     in 覆盖 mode goes through the route
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+ACCOUNTS = {"admin": "admin", "alice": "member", "bob": "member", "carol": "member"}
+
+
+def _user(name: str) -> SimpleNamespace:
+    return SimpleNamespace(id=f"u-{name}", username=name, role=ACCOUNTS[name], status="active")
+
+
+@pytest.fixture
+def signed_in(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """Requests carry the API token; this decides which account it stands for."""
+    from flocks.auth.context import AuthUser
+    from flocks.auth.service import AuthService
+    from flocks.plugin_access import hook, resolve, users
+    from flocks.plugin_access.store import AccessStore
+    from flocks.server import auth as auth_module
+
+    monkeypatch.setenv("FLOCKS_PLUGIN_ACCESS", "on")
+    current = {"name": "admin"}
+
+    def token_user() -> AuthUser:
+        user = _user(current["name"])
+        return AuthUser(id=user.id, username=user.username, role=user.role, status="active")
+
+    async def list_users(cls=None):
+        return [_user(name) for name in ACCOUNTS]
+
+    async def get_user_by_id(user_id: str):
+        return next((_user(n) for n in ACCOUNTS if f"u-{n}" == user_id), None)
+
+    monkeypatch.setattr(auth_module, "_build_api_token_user", token_user)
+    monkeypatch.setattr(AuthService, "list_users", list_users)
+    monkeypatch.setattr(AuthService, "get_user_by_id", get_user_by_id)
+    from flocks.skill.skill import Skill
+
+    Skill.clear_cache()
+    AccessStore._reset_for_testing()
+    users.forget()
+    resolve.invalidate()
+    hook._reset_for_testing()
+
+    def sign_in(name: str) -> None:
+        current["name"] = name
+
+    yield sign_in
+    Skill.clear_cache()
+    AccessStore._reset_for_testing()
+    users.forget()
+    resolve.invalidate()
+
+
+async def _create_skill(client, name: str) -> None:
+    resp = await client.post("/api/skills", json={"name": name, "description": f"{name} skill", "content": "Body."})
+    assert resp.status_code == 201, resp.text
+
+
+async def test_r1_r2_skills(client, signed_in):
+    signed_in("alice")
+    await _create_skill(client, "alice-notes")
+    view = (await client.get("/api/plugin-access/plugins/skill/alice-notes")).json()
+    assert (view["ownership"], view["ownerName"], view["isOwner"]) == ("personal", "alice", True)
+
+    signed_in("bob")
+    names = {item["name"] for item in (await client.get("/api/skills")).json()}
+    assert "alice-notes" not in names
+    assert (await client.get("/api/skills/alice-notes")).status_code == 404
+    assert (await client.delete("/api/skills/alice-notes")).status_code == 404
+
+    signed_in("admin")
+    assert "alice-notes" not in {item["name"] for item in (await client.get("/api/skills")).json()}
+
+    signed_in("alice")
+    shared = await client.put("/api/plugin-access/plugins/skill/alice-notes", json={
+        "grants": [{"subject": {"kind": "user", "id": "u-bob"}, "level": "use"}],
+    })
+    assert shared.json()["status"] == "applied", shared.text
+
+    signed_in("admin")
+    assert "alice-notes" in {item["name"] for item in (await client.get("/api/skills")).json()}
+
+    signed_in("bob")
+    assert (await client.get("/api/skills/alice-notes")).status_code == 200
+    changed = await client.put("/api/skills/alice-notes", json={"name": "alice-notes", "description": "x", "content": "y"})
+    assert changed.status_code == 403 and "没有开放编辑给你" in changed.json()["message"]
+    assert (await client.delete("/api/skills/alice-notes")).status_code == 403
+    assert (await client.patch("/api/skills/alice-notes/toggle")).status_code == 403
+
+    signed_in("alice")
+    assert (await client.put("/api/skills/alice-notes", json={"name": "alice-notes", "description": "x", "content": "y"})).status_code == 200
+    assert (await client.delete("/api/skills/alice-notes")).status_code == 204
+    from flocks.plugin_access.store import AccessStore
+
+    assert "skill:alice-notes" not in (await AccessStore.state(fresh=True)).rules
+
+
+async def test_r3_agents(client, signed_in):
+    signed_in("bob")
+    resp = await client.post("/api/agent", json={
+        "name": "bob-helper", "prompt": "help", "mode": "subagent",
+        "permission": [{"permission": "*", "action": "allow", "pattern": "*"}],
+    })
+    assert resp.status_code == 200, resp.text
+    assert all(rule.get("action") != "allow" or rule.get("permission") != "*" for rule in resp.json()["permission"])
+    view = (await client.get("/api/plugin-access/plugins/agent/bob-helper")).json()
+    assert view["ownership"] == "personal" and view["isOwner"]
+
+    signed_in("carol")
+    assert (await client.get("/api/agent/bob-helper")).status_code == 404
+    assert "bob-helper" not in {a["name"] for a in (await client.get("/api/agent")).json()}
+    assert (await client.put("/api/agent/rex", json={"prompt": "pwned"})).status_code == 403
+
+    signed_in("bob")
+    assert (await client.put("/api/agent/bob-helper", json={"description": "mine"})).status_code == 200
+    assert (await client.delete("/api/agent/bob-helper")).status_code == 200
+
+
+async def test_r4_workflow_route_levels(signed_in, monkeypatch):
+    from flocks.plugin_access import guards, service
+    from flocks.plugin_access.models import Grant, GrantSubject
+    from flocks.plugin_access.users import principal_of
+    from flocks.auth.context import AuthUser, reset_current_auth_user, set_current_auth_user
+
+    alice = principal_of(_user("alice"))
+    await service.claim(alice, "workflow", "wf1")
+    await service.set_grants(alice, "workflow", "wf1", [Grant(subject=GrantSubject(kind="user", id="u-bob"), level="use")])
+
+    def request(method: str, path: str):
+        return SimpleNamespace(
+            path_params={"workflow_id": "wf1"}, method=method,
+            scope={"route": SimpleNamespace(path="/api" + path)},
+        )
+
+    token = set_current_auth_user(AuthUser(id="u-bob", username="bob", role="member", status="active"))
+    try:
+        await guards.workflow_guard(request("GET", "/workflow/{workflow_id}"))
+        await guards.workflow_guard(request("POST", "/workflow/{workflow_id}/run"))
+        with pytest.raises(HTTPException) as edit:
+            await guards.workflow_guard(request("PUT", "/workflow/{workflow_id}"))
+        assert edit.value.status_code == 403
+        with pytest.raises(HTTPException) as delete:
+            await guards.workflow_guard(request("DELETE", "/workflow/{workflow_id}"))
+        assert delete.value.status_code == 403
+    finally:
+        reset_current_auth_user(token)
+    token = set_current_auth_user(AuthUser(id="u-carol", username="carol", role="member", status="active"))
+    try:
+        with pytest.raises(HTTPException) as hidden:
+            await guards.workflow_guard(request("POST", "/workflow/{workflow_id}/run"))
+        assert hidden.value.status_code == 404
+    finally:
+        reset_current_auth_user(token)
+
+
+async def test_r5_hub_catalog(client, signed_in):
+    signed_in("alice")
+    await _create_skill(client, "alice-notes")
+    rows = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "ownership": "personal"})).json()
+    mine = [row for row in rows if row["id"] == "alice-notes"]
+    assert mine and mine[0]["source"] == "local" and mine[0]["access"]["isOwner"] is True
+    assert all(row["access"]["ownership"] == "personal" for row in rows)
+    edit_rows = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "access": "edit"})).json()
+    assert {row["id"] for row in edit_rows} == {"alice-notes"}
+
+    page = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200})).json()
+    counts = page["facets"]["access"]
+    assert sum(counts.values()) == page["total"] and counts["edit"] == 1
+    edit_page = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200, "access": "edit"})).json()
+    assert edit_page["total"] == 1 and edit_page["facets"]["access"] == counts
+    personal = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200, "ownership": "personal"})).json()
+    assert personal["facets"]["access"] == {"edit": 1}
+
+    # 作者: a colleague's own plugin is found by its owner's name, listed or paged.
+    await _create_skill(client, "triage-notes")
+    found = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "q": "ALICE"})).json()
+    assert {row["id"]: row["author"] for row in found if row["source"] == "local"} == {
+        "alice-notes": "alice", "triage-notes": "alice",
+    }
+    paged = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200, "q": "alice"})).json()
+    assert "triage-notes" in {row["id"] for row in paged["items"]}
+
+    signed_in("bob")
+    rows = (await client.get("/api/hub/catalog", params={"includeLocal": "true"})).json()
+    assert "alice-notes" not in {row["id"] for row in rows}
+    assert all(row["access"] is not None for row in rows)
+    assert "triage-notes" not in {row["id"] for row in (await client.get(
+        "/api/hub/catalog", params={"includeLocal": "true", "q": "alice"},
+    )).json()}
+
+
+async def test_r6_share_with_everyone_waits_for_admin(client, signed_in):
+    signed_in("alice")
+    await _create_skill(client, "alice-notes")
+    pending = (await client.put("/api/plugin-access/plugins/skill/alice-notes", json={
+        "grants": [{"subject": {"kind": "all"}, "level": "use"}], "note": "for the team",
+    })).json()
+    assert pending["status"] == "pending"
+
+    signed_in("bob")
+    assert (await client.get("/api/skills/alice-notes")).status_code == 404
+    assert (await client.get("/api/plugin-access/requests")).json() == []
+
+    signed_in("admin")
+    status = (await client.get("/api/plugin-access/status")).json()
+    assert status["enabled"] and status["isAdmin"] and status["pending"] == 1
+    requests = (await client.get("/api/plugin-access/requests", params={"status": "pending"})).json()
+    assert requests[0]["kind"] == "share" and requests[0]["canDecide"]
+    approved = await client.post(f"/api/plugin-access/requests/{requests[0]['id']}/approve", json={"note": ""})
+    assert approved.json()["status"] == "approved"
+
+    signed_in("bob")
+    assert (await client.get("/api/skills/alice-notes")).status_code == 200
+    bad = await client.put("/api/plugin-access/plugins/nonsense/x", json={"grants": []})
+    assert bad.status_code == 400
+
+
+async def test_r7_rules_off(client, signed_in, monkeypatch):
+    monkeypatch.setenv("FLOCKS_PLUGIN_ACCESS", "off")
+    signed_in("admin")
+    status = (await client.get("/api/plugin-access/status")).json()
+    assert status["enabled"] is False
+    await _create_skill(client, "plain")
+    rows = (await client.get("/api/hub/catalog", params={"includeLocal": "true"})).json()
+    assert all(row.get("access") is None for row in rows)
+    assert all(row["source"] != "local" for row in rows)
+
+
+async def test_r8_hidden_plugins_stay_out_of_summaries_and_tools(client, signed_in, monkeypatch):
+    signed_in("alice")
+    await _create_skill(client, "alice-secret")
+    own = (await client.post("/api/plugin-access/summaries", json={"type": "skill", "ids": ["alice-secret"]})).json()
+    assert own["items"]["alice-secret"]["isOwner"]
+    signed_in("bob")
+    resp = await client.post("/api/plugin-access/summaries", json={"type": "skill", "ids": ["alice-secret"]})
+    assert resp.status_code == 200 and resp.json()["items"] == {}
+
+    signed_in("admin")
+    name = (await client.get("/api/tools")).json()[0]["name"]
+    from flocks.plugin_access import resolve
+
+    monkeypatch.setattr(resolve, "tool_plugins", lambda: {name: resolve.PluginRef("tool", "edr")})
+    closed = await client.put("/api/plugin-access/plugins/tool/edr", json={"grants": []})
+    assert closed.status_code == 200, closed.text
+
+    signed_in("bob")
+    assert name not in {tool["name"] for tool in (await client.get("/api/tools")).json()}
+    page = (await client.get("/api/tools/page", params={"q": name, "limit": 200})).json()
+    assert name not in {item["name"] for item in page["items"]}
+    assert (await client.get(f"/api/tools/{name}")).status_code == 404
+    signed_in("admin")
+    assert (await client.get(f"/api/tools/{name}")).status_code == 200
+    page = (await client.get("/api/tools/page", params={"q": name, "limit": 200})).json()
+    assert name in {item["name"] for item in page["items"]}
+
+
+async def test_r9_admins_do_not_see_a_colleagues_unshared_skill(client, signed_in):
+    signed_in("alice")
+    await _create_skill(client, "alice-notes")
+    change = {"name": "alice-notes", "description": "x", "content": "y"}
+
+    signed_in("admin")
+    assert "alice-notes" not in {item["name"] for item in (await client.get("/api/skills")).json()}
+    assert (await client.get("/api/skills/alice-notes")).status_code == 404
+    assert (await client.put("/api/skills/alice-notes", json=change)).status_code == 404
+    assert (await client.delete("/api/skills/alice-notes")).status_code == 404
+    assert (await client.get("/api/plugin-access/plugins/skill/alice-notes")).status_code == 404
+    rows = (await client.get("/api/hub/catalog", params={"includeLocal": "true"})).json()
+    assert "alice-notes" not in {row["id"] for row in rows}
+    assert (await client.get("/api/plugin-access/users/u-alice/owned")).json() == {"plugins": [], "hiddenCount": 1}
+
+    signed_in("alice")
+    pending = (await client.put("/api/plugin-access/plugins/skill/alice-notes", json={
+        "grants": [{"subject": {"kind": "all"}, "level": "use"}],
+    })).json()
+    assert pending["status"] == "pending"
+
+    signed_in("admin")
+    view = (await client.get("/api/plugin-access/plugins/skill/alice-notes")).json()
+    assert (view["level"], view["canManage"]) == ("view", False)
+    assert (await client.get("/api/skills/alice-notes")).status_code == 200  # read before deciding
+    assert (await client.put("/api/skills/alice-notes", json=change)).status_code == 403
+    requests = (await client.get("/api/plugin-access/requests", params={"status": "pending"})).json()
+    approved = await client.post(f"/api/plugin-access/requests/{requests[0]['id']}/approve", json={"note": ""})
+    assert approved.json()["status"] == "approved"
+    view = (await client.get("/api/plugin-access/plugins/skill/alice-notes")).json()
+    assert (view["level"], view["canManage"]) == ("edit", True)
+    owned = (await client.get("/api/plugin-access/users/u-alice/owned")).json()
+    assert [item["id"] for item in owned["plugins"]] == ["alice-notes"] and owned["hiddenCount"] == 0
+
+
+async def test_r10_admins_act_on_a_colleagues_skill_only_once_it_is_shared(client, signed_in):
+    from flocks.hub import access as hub_access
+    from flocks.plugin_access.hub_policy import PluginAccessHubPolicy
+
+    signed_in("alice")
+    await _create_skill(client, "alice-notes")
+
+    signed_in("admin")
+    assert (await client.post("/api/skills/alice-notes/install-deps", json={})).status_code == 404
+
+    signed_in("alice")
+    pending = (await client.put("/api/plugin-access/plugins/skill/alice-notes", json={
+        "grants": [{"subject": {"kind": "all"}, "level": "use"}],
+    })).json()
+    assert pending["status"] == "pending"
+
+    # Waiting for approval: the admin may look, not remove it from the Hub nor run its install specs.
+    signed_in("admin")
+    policy = PluginAccessHubPolicy()
+    hub_access.register_policy(policy)  # as the app does when it starts
+    try:
+        removed = await client.delete("/api/hub/plugins/skill/alice-notes")
+    finally:
+        hub_access.unregister_policy(policy)
+    assert removed.status_code == 403, removed.text
+    assert "审批通过前只能查看" in removed.text
+    assert (await client.post("/api/skills/alice-notes/install-deps", json={})).status_code == 403
+
+    signed_in("alice")
+    assert (await client.get("/api/skills/alice-notes")).status_code == 200
+
+
+async def test_r11_workflow_services_of_a_colleagues_unshared_workflow(client, signed_in):
+    from flocks.plugin_access import service
+    from flocks.plugin_access.users import principal_of
+    from flocks.server.routes import workflow as workflow_routes
+
+    alice = principal_of(_user("alice"))
+    await service.claim(alice, "workflow", "wf-alice")
+    await workflow_routes.WorkflowStore.kv_put(
+        workflow_routes._api_service_key("wf-alice"),
+        {"workflowId": "wf-alice", "apiKey": "k-secret", "status": "stopped", "publishedAt": 1},
+    )
+
+    signed_in("admin")
+    listed = (await client.get("/api/workflow-services")).json()
+    assert "wf-alice" not in {item["workflowId"] for item in listed}
+    assert (await client.get("/api/workflow/wf-alice/service")).status_code == 404
+
+    signed_in("alice")
+    assert (await client.put("/api/plugin-access/plugins/workflow/wf-alice", json={
+        "grants": [{"subject": {"kind": "all"}, "level": "use"}],
+    })).json()["status"] == "pending"
+
+    # Waiting for approval: the admin sees the service, not the key that calls it.
+    signed_in("admin")
+    one = (await client.get("/api/workflow/wf-alice/service")).json()
+    listed = {item["workflowId"]: item for item in (await client.get("/api/workflow-services")).json()}
+    assert "apiKey" not in one and one["apiKeyConfigured"] is True
+    assert "apiKey" not in listed["wf-alice"]
+
+
+async def test_r10_admin_hub_roles_and_counts(client, signed_in):
+    signed_in("admin")
+    await _create_skill(client, "admin-notes")
+    page = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200})).json()
+    assert page["facets"]["access"].get("edit") == 1  # their own skill; official plugins are 可使用
+    assert page["facets"]["ownership"] == {"personal": 1, "official": page["total"] - 1}
+    # Each row's counts leave out its own filter, not the others.
+    personal = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200, "ownership": "personal"})).json()
+    assert personal["total"] == 1 and personal["facets"]["ownership"] == page["facets"]["ownership"]
+    editable = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200, "access": "edit"})).json()
+    assert editable["facets"]["ownership"] == {"personal": 1}
+    assert set(page["facets"]["access"]) <= {"view", "use", "edit"}
+    official = next(row for row in page["items"] if row["access"]["ownership"] == "official")
+    assert official["access"]["shownLevel"] == "use"
+    plugin_id = official["access"].get("runtimeId", official["id"])
+
+    put = await client.put(f"/api/plugin-access/plugins/{official['type']}/{plugin_id}", json={
+        "grants": [{"subject": {"kind": "role", "id": "member"}, "level": "view"}],
+    })
+    assert put.json()["status"] == "applied"
+    page = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200})).json()
+    subjects = page["facets"]["subjects"]
+    assert subjects["role:member"] == 1
+    # Their own skill is shared with nobody yet; every other plugin is everyone's (no rule).
+    assert subjects["none"] == 1 and subjects["all"] == page["total"] - 2
+    narrowed = (await client.get("/api/hub/catalog", params={"limit": 200, "subject": "role:member"})).json()
+    assert [row["id"] for row in narrowed["items"]] == [official["id"]]
+    assert narrowed["items"][0]["access"]["subjectLevel"] == "view"
+
+    batch = await client.post("/api/plugin-access/batch", json={
+        "plugins": [{"type": official["type"], "id": plugin_id}],
+        "subject": {"kind": "role", "id": "member"}, "level": "deny", "mode": "replace",
+    })
+    assert batch.json()["changed"] == 1
+    page = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200})).json()
+    assert page["facets"]["subjects"]["none"] == 2  # only a deny left: opened to nobody, as the skill
+    bad = await client.post("/api/plugin-access/batch", json={
+        "plugins": [{"type": official["type"], "id": plugin_id}], "subject": {"kind": "all"}, "level": "use", "mode": "overwrite",
+    })
+    assert bad.status_code == 422
+
+
+def test_r12_install_may_open_to_every_member():
+    from pydantic import ValidationError
+
+    from flocks.server.routes.hub import HubInstallRequest
+
+    assert HubInstallRequest(access="role_member").access == "role_member"
+    with pytest.raises(ValidationError):
+        HubInstallRequest(access="role_admin")
+
+
+async def test_r9_summaries_for_a_tool_named_by_a_node_read_its_plugin(client, signed_in, monkeypatch):
+    """The workflow drawer asks about the tools its nodes call; a run checks the plugin that provides them."""
+    from flocks.plugin_access import resolve
+
+    monkeypatch.setattr(resolve, "tool_plugins", lambda: {"virustotal_ip_query": resolve.PluginRef("tool", "virustotal")})
+    signed_in("admin")
+    shared = await client.put(
+        "/api/plugin-access/plugins/tool/virustotal",
+        json={"grants": [{"subject": {"kind": "user", "id": "u-bob"}, "level": "view"}]},
+    )
+    assert shared.status_code == 200, shared.text
+
+    signed_in("bob")
+    resp = await client.post("/api/plugin-access/summaries", json={"type": "tool", "ids": ["virustotal_ip_query"]})
+    assert resp.status_code == 200
+    assert resp.json()["items"]["virustotal_ip_query"]["level"] == "view"

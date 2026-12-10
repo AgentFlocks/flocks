@@ -245,6 +245,13 @@ def _tool_summary_cache_current_key() -> tuple[Any, ...]:
 _INTERNAL_TOOL_NAMES = frozenset({"invalid", "_noop"})
 
 
+async def _hidden_tool_names() -> set[str]:
+    """Tools of plugins the signed-in user may not see (plugin rules; empty when they are off)."""
+    from flocks.plugin_access.guards import hidden_tool_names
+
+    return await hidden_tool_names()
+
+
 def _get_tool_summary_items() -> List[ToolListIndexItem]:
     """Return cached, lightweight tool summaries for list filtering."""
     global _tool_summary_cache_key, _tool_summary_cache_expires_at, _tool_summary_cache_items
@@ -810,8 +817,12 @@ async def _execute_with_http_context(
         refused = await _attach_session_sandbox(ctx, tool_name=tool_name, session_id=validated_session_id)
         if refused is not None:
             return refused
+    from flocks.plugin_access.hook import scoped as plugin_access_scoped
+
     try:
-        result = await ToolRegistry.execute(tool_name=tool_name, ctx=ctx, **params)
+        # A call made over HTTP is the caller's own: it borrows no agent's or workflow's plugins (S3).
+        with plugin_access_scoped({"direct": True}):
+            result = await ToolRegistry.execute(tool_name=tool_name, ctx=ctx, **params)
     except (DeniedError, PermissionError) as exc:
         raise _permission_denied_http_error(exc) from exc
     denied = ctx.extra.get(_HTTP_PERMISSION_DENIED_KEY) or {}
@@ -1061,7 +1072,12 @@ async def list_tools(
     
     tools = ToolRegistry.list_tools(category=cat_filter)
     services = _ServiceLookup()
-    result = [_build_tool_response(t, services=services) for t in tools if t.name not in _INTERNAL_TOOL_NAMES]
+    hidden = await _hidden_tool_names()
+    result = [
+        _build_tool_response(t, services=services)
+        for t in tools
+        if t.name not in _INTERNAL_TOOL_NAMES and t.name not in hidden
+    ]
     
     # Apply source filter if specified
     if source:
@@ -1110,6 +1126,9 @@ async def list_tools_page(
     query = (q or "").strip().lower()
 
     all_items = _get_tool_summary_items()
+    hidden = await _hidden_tool_names()
+    if hidden:
+        all_items = [item for item in all_items if item.name not in hidden]
 
     try:
         group_filter = normalize_tool_group(group)
@@ -1188,7 +1207,7 @@ async def get_tool(tool_name: str):
     ToolRegistry.init()
     
     tool = ToolRegistry.get(tool_name)
-    if not tool:
+    if not tool or tool_name in await _hidden_tool_names():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Tool not found: {tool_name}"

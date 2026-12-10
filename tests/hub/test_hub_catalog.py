@@ -302,6 +302,13 @@ def test_catalog_query_matches_description_cn():
     assert "web-hunter" in ids
 
 
+def test_catalog_query_matches_chinese_name_and_author():
+    # The hub search: 名称 is also the Chinese name the page shows; 作者 the manifest's author.
+    assert "stream_alert_triage" in {entry.id for entry in list_catalog(plugin_type="workflow", q="HTTP研判工作流")}
+    by_author = {entry.id: entry.author for entry in list_catalog(plugin_type="skill", q="MUKUL975")}
+    assert by_author.get("analyzing-uefi-bootkit-persistence") == "mukul975"
+
+
 def test_project_builtin_plugins_are_listed_as_installed():
     entries = list_catalog()
     by_key = {(entry.type, entry.id): entry for entry in entries}

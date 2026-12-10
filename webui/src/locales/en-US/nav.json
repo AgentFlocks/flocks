@@ -309,5 +309,12 @@
   "memory": "Memory",
   "socNeedsConfig": "Needs setup",
   "socCheckFailed": "Check failed",
-  "socUncategorized": "Uncategorized"
+  "socUncategorized": "Uncategorized",
+  "pluginAccess": "Access approvals",
+  "accountsAndGroups": "Accounts & groups",
+  "accountsAndGroupsTip": "Go to accounts, roles and user groups",
+  "pluginHub": "Plugin hub",
+  "backToHub": "Back to the plugin hub",
+  "accessTodos": "Notifications & to-dos ({{count}})",
+  "openAccessApprovals": "Open the approvals list"
 }

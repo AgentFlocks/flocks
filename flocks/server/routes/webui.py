@@ -31,7 +31,7 @@ from flocks.contracts.webui.models import (
 )
 from flocks.contracts.webui.store import WebUIPagesStore, webui_contract_page_route
 from flocks.hub import access as hub_access
-from flocks.hub.catalog import scene_suite_workspace_owners
+from flocks.hub.catalog import scene_suite_workspace_owner_lists, scene_suite_workspace_owners
 from flocks.hub.scenes import clock as scene_clock
 from flocks.server.routes.event import publish_event
 from flocks.utils.log import Log
@@ -241,35 +241,78 @@ async def _closed_scene_workspaces(workspace_ids: set[str], owners: Optional[dic
 
     The same conditions as using the scene (flocks.hub.scenes.service.runtime_block):
     checked configuration, switched on, complete, no operation in progress.
-    When a suite's state cannot be read its workspace stays closed.
+    When a suite's state cannot be read its workspace stays closed.  A scene
+    the current user may not use is closed to them (403).
+
+    The suite *owners* names for this user is asked first.  When it does not
+    serve the workspace, or names none while some suite is hidden from this
+    user, every suite that ships the workspace is: a hidden one is named in
+    none of their lists, and its workspace stays closed to them all the same;
+    a workspace two suites share serves while either is ready and theirs to use.
     """
+    from flocks.auth.context import get_current_auth_user
     from flocks.hub.scenes import service as scene_service
 
     closed: dict[str, tuple[int, str, str]] = {}
+    unknown = (503, "scene_state_unknown", "场景状态暂时无法核对，请稍后再试。")
     if owners is None:
         # Without the catalog no workspace can be tied to its suite, nor its suite's state checked:
         # scene workspaces stay closed until it answers again (workbench pages are not scenes).
-        unknown = (503, "scene_state_unknown", "场景状态暂时无法核对，请稍后再试。")
         try:
             scenes = {item.id for item in await asyncio.to_thread(_store.list_workspaces) if item.placement == "sceneWorkspace"}
         except Exception:
             scenes = set(workspace_ids)
         return {workspace_id: unknown for workspace_id in workspace_ids if workspace_id in scenes}
-    unowned: Optional[set[str]] = None
-    for workspace_id in workspace_ids:
-        suite_id = owners.get(workspace_id)
-        if not suite_id:
-            if unowned is None:
-                unowned = await _unowned_scene_workspaces(workspace_ids - set(owners))
-            if workspace_id in unowned:
-                closed[workspace_id] = (503, "scene_state_unknown", "场景状态暂时无法核对，请稍后再试。")
-            continue
+    user = get_current_auth_user()
+
+    async def gate(suite_id: str, workspace_id: str) -> Optional[tuple[int, str, str]]:
+        """Why *suite_id* does not serve the workspace to this user now; None when it does."""
         try:
             block = await scene_service.runtime_block(suite_id, workspace_id)
         except Exception as exc:
             log.warning("webui.workspaces.scene_state_unreadable", {"suiteId": suite_id, "error": str(exc)})
-            block = (503, "scene_state_unknown", "场景状态暂时无法核对，请稍后再试。")
-        if block is not None:
+            return unknown
+        if block is None:
+            # Using a scene's workspace is using the scene (立即使用 asks the same).
+            refusal = await hub_access.use_refusal("component", suite_id, user)
+            if refusal:
+                return 403, "scene_not_open_to_user", refusal
+        return block
+
+    pending: dict[str, Optional[tuple[int, str, str]]] = {}
+    for workspace_id in workspace_ids:
+        named = owners.get(workspace_id)
+        block = await gate(named, workspace_id) if named else None
+        if not named or block is not None:
+            pending[workspace_id] = block
+    if not pending:
+        return closed
+    shipped: dict[str, list[str]] = {}
+    hidden = {plugin_id for kind, plugin_id in await _hidden_for_reader() if kind == "component"}
+    if hidden or any(pending.values()):
+        try:
+            shipped = await asyncio.to_thread(scene_suite_workspace_owner_lists)
+        except Exception as exc:
+            log.warning("webui.workspaces.suite_lookup_failed", {"error": str(exc)})
+            return await _closed_scene_workspaces(workspace_ids, None)
+    unowned: Optional[set[str]] = None
+    for workspace_id, block in pending.items():
+        named = owners.get(workspace_id)
+        others = [suite_id for suite_id in shipped.get(workspace_id, ()) if suite_id != named]
+        if not named and not others:
+            if unowned is None:
+                unowned = await _unowned_scene_workspaces(
+                    {other for other in pending if not owners.get(other) and not shipped.get(other)}
+                )
+            if workspace_id in unowned:
+                closed[workspace_id] = unknown
+            continue
+        for suite_id in others:
+            found = await gate(suite_id, workspace_id)
+            if found is None:
+                break
+            block = block or found
+        else:
             closed[workspace_id] = block
     return closed
 
