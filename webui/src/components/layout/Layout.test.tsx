@@ -8,17 +8,18 @@ import registry from '@ext/registry';
 import { ThemeProvider } from '@/contexts/ThemeContext';
 
 const {
-  checkUpdate, getCurrentRelease, noteOlderBackend, enterpriseSituation, onboardingAPI, sessionApi,
+  checkUpdate, getCurrentRelease, noteOlderBackend, enterpriseSituation, enterpriseVersionInfo, onboardingAPI, sessionApi,
   getActiveNotifications, ackNotification, getNotificationAckStatus,
   productNameContextValue,
   useAuth, useWebUIContractPages, useSceneSuiteUpdates, useTaskDashboard,
-  confirmMock, changeLanguage, updateModalProps, notificationModal,
+  confirmMock, changeLanguage, updateModalProps, updateModalMounts, notificationModal,
 } = vi.hoisted(() => ({
   changeLanguage: vi.fn(),
   checkUpdate: vi.fn(),
   getCurrentRelease: vi.fn(),
   noteOlderBackend: vi.fn(),
   enterpriseSituation: vi.fn(),
+  enterpriseVersionInfo: vi.fn(),
   onboardingAPI: { getStatus: vi.fn() },
   sessionApi: { create: vi.fn() },
   getActiveNotifications: vi.fn(),
@@ -34,12 +35,15 @@ const {
   useTaskDashboard: vi.fn(() => ({ counts: { running: 1, queued: 2 } })),
   confirmMock: vi.fn(() => Promise.resolve(true)),
   updateModalProps: [] as Record<string, unknown>[],
+  // What each dialog started out with (a new one, not new props).
+  updateModalMounts: [] as Record<string, unknown>[],
   notificationModal: vi.fn(),
 }));
 
 vi.mock('@/api/update', () => ({ checkUpdate, getCurrentRelease, noteOlderBackend, DEFAULT_UPDATE_CHANNEL: 'default' }));
 vi.mock('@/api/enterpriseUpgrade', () => ({
   enterpriseUpgradeApi: { situation: enterpriseSituation },
+  enterpriseVersionInfo,
 }));
 vi.mock('@/api/onboarding', () => ({ onboardingAPI }));
 vi.mock('@/api/session', () => ({ sessionApi }));
@@ -71,6 +75,7 @@ vi.mock('./SessionHistoryPanel', () => ({ default: () => <div data-testid="histo
 vi.mock('@/components/common/UpdateModal', () => {
   function UpdateModalMock(props: Record<string, unknown>) {
     updateModalProps.push(props);
+    React.useEffect(() => { updateModalMounts.push({ initialInfo: props.initialInfo, enterprise: props.enterprise }); }, []);
     React.useEffect(() => { (props.onPresented as (() => void) | undefined)?.(); }, [props.onPresented]);
     return <div role="dialog" aria-label="update-modal" />;
   }
@@ -155,6 +160,7 @@ function pinnedSuites(workspaces: any[]) {
 beforeEach(() => {
   vi.clearAllMocks();
   updateModalProps.length = 0;
+  updateModalMounts.length = 0;
   localStorage.clear();
   sessionStorage.clear();
   openTabsHook.real = false;
@@ -1620,56 +1626,113 @@ describe('Layout chrome', () => {
   });
 
   describe('on a machine with an enterprise licence', () => {
-    const licensed = (lapsed: boolean) => ({
-      available: true,
-      previous: { license_id: 'lic-1', version: '2026.10.19', license_status: lapsed ? 'expired' : 'active', lapsed },
-      install_root: '/home/me/flockspro',
-      can_start: true,
-    });
-    const openRelease = { has_update: true, current_version: '2026.11.09', latest_version: '2026.12.08' };
+    const licensed = { available: true, previous: { license_id: 'lic-1', version: '2026.10.19' }, install_root: '/home/me/flockspro', can_start: true };
+    const offered = { has_update: true, current_version: '2026.10.30', latest_version: '2026.11.04.31', channel: 'enterprise' };
 
-    it('reminds of the open edition\'s releases, the licence lapsed or not: the enterprise edition has its own page', async () => {
-      for (const lapsed of [true, false]) {
-        vi.clearAllMocks();
-        updateModalProps.length = 0;
-        enterpriseSituation.mockResolvedValue(licensed(lapsed));
-        checkUpdate.mockResolvedValue(openRelease);
-        const { unmount } = renderAt('/');
-        await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
-        expect(checkUpdate).toHaveBeenCalledWith('zh-CN', undefined);
-        expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ initialInfo: openRelease }));
-        expect(updateModalProps.at(-1)).not.toHaveProperty('enterprise');
-        unmount();
-      }
-    });
-
-    it('checks the open edition\'s releases on a check by hand', async () => {
-      enterpriseSituation.mockResolvedValue(licensed(true));
-      checkUpdate.mockResolvedValue({ has_update: false, current_version: '2026.12.08', latest_version: '2026.12.08' });
+    it('asks about the new enterprise edition before the first-run guide, which comes back after', async () => {
+      enterpriseSituation.mockResolvedValue({ ...licensed, previous: { license_id: 'ubuntu-nn', version: '2026.10.19' } });
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      onboardingAPI.getStatus.mockResolvedValue({ data: { completed: false } });
       renderAt('/');
-      await waitFor(() => expect(checkUpdate).toHaveBeenCalledWith('zh-CN', undefined));
-      fireEvent.click(screen.getByRole('button', { name: 'accountAndGlobal:admin' }));
-      fireEvent.click(within(screen.getByRole('menu', { name: 'accountAndGlobal:admin' })).getByRole('menuitem', { name: 'checkUpdate' }));
+
       await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
-      // No answer of the background check carried over: the dialog asks again, by hand.
-      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ forceInitialCheck: true, initialInfo: null }));
-      expect(updateModalProps.at(-1)).not.toHaveProperty('enterprise');
-      expect(updateModalProps.at(-1)).not.toHaveProperty('channel');
+      expect(screen.queryByRole('dialog', { name: 'onboarding' })).not.toBeInTheDocument();
+
+      act(() => { (updateModalProps.at(-1)?.onClose as () => void)(); });
+      expect(await screen.findByRole('dialog', { name: 'onboarding' })).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: 'update-modal' })).not.toBeInTheDocument();
     });
 
-    it('does not hold the first-run guide back for the licence', async () => {
-      enterpriseSituation.mockResolvedValue(licensed(false));
-      checkUpdate.mockReturnValue(new Promise(() => {}));
+    it('holds the first-run guide back while Console is being asked, so nothing typed into it is lost', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      let answer: (info: unknown) => void = () => {};
+      enterpriseVersionInfo.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+      onboardingAPI.getStatus.mockResolvedValue({ data: { completed: false } });
+      renderAt('/');
+
+      await waitFor(() => expect(enterpriseVersionInfo).toHaveBeenCalled());
+      expect(onboardingAPI.getStatus).toHaveBeenCalled();
+      expect(screen.queryByRole('dialog', { name: 'onboarding' })).not.toBeInTheDocument();
+
+      await act(async () => { answer({ has_update: false, current_version: '2026.10.30', latest_version: null, error: 'Console 没有给' }); });
+      expect(await screen.findByRole('dialog', { name: 'onboarding' })).toBeInTheDocument();
+    });
+
+    it('leaves the first-run guide on screen when something is found later: the dialog waits for it', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue({ has_update: false, current_version: '2026.10.30', latest_version: null, error: null });
       onboardingAPI.getStatus.mockResolvedValue({ data: { completed: false } });
       renderAt('/');
       expect(await screen.findByRole('dialog', { name: 'onboarding' })).toBeInTheDocument();
+
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      fireEvent.click(screen.getByRole('button', { name: 'accountAndGlobal:admin' }));
+      fireEvent.click(within(screen.getByRole('menu', { name: 'accountAndGlobal:admin' })).getByRole('menuitem', { name: 'checkUpdate' }));
+      await waitFor(() => expect(enterpriseSituation).toHaveBeenCalledTimes(2));
+      expect(screen.getByRole('dialog', { name: 'onboarding' })).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: 'update-modal' })).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'close-onboarding' }));
+      expect(await screen.findByRole('dialog', { name: 'update-modal' })).toBeInTheDocument();
+    });
+
+    it('keeps the first-run guide when Console has nothing to offer', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue({ has_update: false, current_version: '2026.10.30', latest_version: null, error: '要先登录' });
+      onboardingAPI.getStatus.mockResolvedValue({ data: { completed: false } });
+      renderAt('/');
+
+      expect(await screen.findByRole('dialog', { name: 'onboarding' })).toBeInTheDocument();
+      await waitFor(() => expect(enterpriseVersionInfo).toHaveBeenCalled());
+      expect(screen.getByRole('dialog', { name: 'onboarding' })).toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: 'update-modal' })).not.toBeInTheDocument();
+    });
+
+    it('reminds of the new enterprise edition, from Console, and its dialog upgrades to it', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      renderAt('/');
+      await waitFor(() => expect(screen.getByText('newVersion')).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({
+        enterprise: { installRoot: '/home/me/flockspro', canStart: true },
+        initialInfo: offered,
+      }));
+      // Not this project's releases: `flocks update` is for those.
+      expect(checkUpdate).not.toHaveBeenCalled();
+    });
+
+    it('opens the same dialog on a check by hand, a Console that will not say being shown there', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue({ has_update: false, current_version: '2026.10.30', latest_version: null, error: '要先登录' });
+      renderAt('/');
+      await waitFor(() => expect(enterpriseVersionInfo).toHaveBeenCalled());
+      // Nothing to offer: no reminder, no dialog of its own accord, and no release check instead.
+      expect(screen.queryByText('newVersion')).not.toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: 'update-modal' })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'accountAndGlobal:admin' }));
+      fireEvent.click(within(screen.getByRole('menu', { name: 'accountAndGlobal:admin' })).getByRole('menuitem', { name: 'checkUpdate' }));
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ forceInitialCheck: true, enterprise: expect.any(Object) }));
+      expect(checkUpdate).not.toHaveBeenCalled();
+    });
+
+    it('holds to what it knew when the machine cannot be asked just now', async () => {
+      enterpriseSituation.mockResolvedValueOnce(licensed).mockRejectedValue(new Error('502'));
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      renderAt('/');
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      fireEvent.click(screen.getByRole('button', { name: 'accountAndGlobal:admin' }));
+      fireEvent.click(within(screen.getByRole('menu', { name: 'accountAndGlobal:admin' })).getByRole('menuitem', { name: 'checkUpdate' }));
+      await waitFor(() => expect(enterpriseSituation).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ forceInitialCheck: true })));
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: { installRoot: '/home/me/flockspro', canStart: true } }));
     });
 
     it('knows the older backend by its own 404 for the question', async () => {
       enterpriseSituation.mockRejectedValue({ response: { status: 404, data: { error: 'HTTPException', message: 'Not Found' } } });
       renderAt('/');
       await waitFor(() => expect(noteOlderBackend).toHaveBeenCalledTimes(1));
-      await waitFor(() => expect(checkUpdate).toHaveBeenCalled());
     });
 
     it('does not take a proxy answering 404 for a service that is restarting for the older backend', async () => {
@@ -1680,6 +1743,87 @@ describe('Layout chrome', () => {
       await waitFor(() => expect(enterpriseSituation).toHaveBeenCalled());
       await waitFor(() => expect(checkUpdate).toHaveBeenCalled());
       expect(noteOlderBackend).not.toHaveBeenCalled();
+    });
+
+    it('finds out again on a check by hand: a licence taken since counts', async () => {
+      enterpriseSituation.mockResolvedValueOnce({ available: true, previous: null, install_root: '/x', can_start: true });
+      renderAt('/');
+      await waitFor(() => expect(checkUpdate).toHaveBeenCalledWith('zh-CN', undefined));
+      enterpriseSituation.mockResolvedValue(licensed);
+      fireEvent.click(screen.getByRole('button', { name: 'accountAndGlobal:admin' }));
+      fireEvent.click(within(screen.getByRole('menu', { name: 'accountAndGlobal:admin' })).getByRole('menuitem', { name: 'checkUpdate' }));
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: { installRoot: '/home/me/flockspro', canStart: true } }));
+    });
+
+    it('checks this project\'s releases when the licence has lapsed: the reminder and a check by hand alike', async () => {
+      enterpriseSituation.mockResolvedValue({ ...licensed, previous: { license_id: 'lic-expired', version: '2026.10.19', license_status: 'expired', lapsed: true } });
+      checkUpdate.mockResolvedValue({ has_update: true, current_version: 'v2026.11.09', latest_version: 'v2026.12.08' });
+      renderAt('/');
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      expect(checkUpdate).toHaveBeenCalledWith('zh-CN', undefined);
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: null }));
+      fireEvent.click(screen.getByRole('button', { name: 'accountAndGlobal:admin' }));
+      fireEvent.click(within(screen.getByRole('menu', { name: 'accountAndGlobal:admin' })).getByRole('menuitem', { name: 'checkUpdate' }));
+      await waitFor(() => expect(enterpriseSituation).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ forceInitialCheck: true })));
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: null }));
+      expect(enterpriseVersionInfo).not.toHaveBeenCalled();
+    });
+
+    it('a reminder still open when the licence lapses is asked again of this project\'s releases', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        renderAt('/');
+        await waitFor(() => expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: expect.any(Object), initialInfo: offered })));
+        enterpriseSituation.mockResolvedValue({ ...licensed, previous: { ...licensed.previous, license_status: 'expired', lapsed: true } });
+        checkUpdate.mockResolvedValue({ has_update: true, current_version: 'v2026.11.09', latest_version: 'v2026.12.08' });
+        const mounted = updateModalMounts.length;
+        clock.mockReturnValue(now + 3_600_000);
+        act(() => { window.dispatchEvent(new Event('focus')); });
+        await waitFor(() => expect(checkUpdate).toHaveBeenCalled());
+        // The dialog showing Console's offer gives way to a new one, which starts from the open
+        // edition's answer or, before it has one, checks for itself.
+        await waitFor(() => expect(updateModalMounts.length).toBe(mounted + 1));
+        expect(updateModalMounts.at(-1)?.enterprise).toBeNull();
+        expect(updateModalMounts.at(-1)?.initialInfo).not.toEqual(offered);
+        await waitFor(() => expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({
+          enterprise: null,
+          initialInfo: expect.objectContaining({ latest_version: 'v2026.12.08' }),
+        })));
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('hands the dialog the question of the licence, for the checks it makes itself', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      renderAt('/');
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      const { resolveEnterprise } = updateModalProps.at(-1) as { resolveEnterprise: () => Promise<unknown> };
+      enterpriseSituation.mockResolvedValue({ ...licensed, previous: { ...licensed.previous, lapsed: true } });
+      await expect(resolveEnterprise()).resolves.toBeNull();
+    });
+
+    it('stays with this project\'s releases without a licence, with a lapsed one, or where the page cannot be asked', async () => {
+      for (const situation of [
+        () => Promise.resolve({ available: true, previous: { license_id: null, version: '2026.10.19' }, install_root: '/x', can_start: true }),
+        () => Promise.resolve({ available: true, previous: { license_id: 'lic-1', version: '2026.10.19', lapsed: true }, install_root: '/x', can_start: true }),
+        () => Promise.resolve({ available: false, previous: { license_id: 'lic-1' }, install_root: '/x', can_start: false }),
+        () => Promise.reject(new Error('404')),
+      ]) {
+        vi.clearAllMocks();
+        checkUpdate.mockResolvedValue({ has_update: false, current_version: '2026.9.1' });
+        enterpriseSituation.mockImplementation(situation);
+        const { unmount } = renderAt('/');
+        await waitFor(() => expect(checkUpdate).toHaveBeenCalledWith('zh-CN', undefined));
+        expect(enterpriseVersionInfo).not.toHaveBeenCalled();
+        unmount();
+      }
     });
   });
 

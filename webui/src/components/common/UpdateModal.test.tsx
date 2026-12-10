@@ -4,10 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import UpdateModal from './UpdateModal';
 
-const { applyUpdate, checkUpdate, checkRestartReadiness } = vi.hoisted(() => ({
+const { applyUpdate, checkUpdate, checkRestartReadiness, enterpriseStart, enterpriseSituation, enterpriseVersionInfo } = vi.hoisted(() => ({
   applyUpdate: vi.fn(),
   checkUpdate: vi.fn(),
   checkRestartReadiness: vi.fn(),
+  enterpriseStart: vi.fn(),
+  enterpriseSituation: vi.fn(),
+  enterpriseVersionInfo: vi.fn(),
 }));
 
 vi.mock('@/api/update', () => ({
@@ -19,6 +22,13 @@ vi.mock('@/api/update', () => ({
 }));
 
 vi.mock('@/utils/restartPolling', () => ({ checkRestartReadiness }));
+
+vi.mock('@/api/enterpriseUpgrade', () => ({
+  ENTERPRISE_UPGRADE_PAGE: '/settings/flockspro',
+  EnterpriseUpgradeRefused: class EnterpriseUpgradeRefused extends Error {},
+  enterpriseUpgradeApi: { start: enterpriseStart, situation: enterpriseSituation },
+  enterpriseVersionInfo,
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -547,6 +557,366 @@ describe('UpdateModal restart stage', () => {
 });
 
 const refused = (message: string) => Object.assign(new Error(message), { refused: true });
+
+describe('UpdateModal on a machine with an enterprise licence', () => {
+  const enterprise = { installRoot: '/home/me/flockspro', canStart: true };
+  const offered = { ...currentVersion, current_version: '2026.10.30', latest_version: '2026.11.04.31', has_update: true, channel: 'enterprise' };
+  const location = { reload: vi.fn(), assign: vi.fn() };
+  const realLocation = window.location;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    Object.defineProperty(window, 'location', { configurable: true, value: location });
+    enterpriseVersionInfo.mockResolvedValue(offered);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    Object.defineProperty(window, 'location', { configurable: true, value: realLocation });
+  });
+
+  const opened = async (props: Record<string, unknown> = {}) => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    render(<UpdateModal initialInfo={offered} enterprise={enterprise} onClose={vi.fn()} {...props} />);
+    return user;
+  };
+
+  it('asks again whether the licence still holds before a check: one lapsed since gets this project\'s releases', async () => {
+    const resolveEnterprise = vi.fn().mockResolvedValue(null);
+    checkUpdate.mockResolvedValue({ ...currentVersion, latest_version: '2026.12.08', has_update: true });
+    const user = await opened({ resolveEnterprise });
+    await user.click(screen.getByRole('button', { name: 'checkUpdate' }));
+    await waitFor(() => expect(checkUpdate).toHaveBeenCalledWith('zh-CN', 'default', true));
+    expect(resolveEnterprise).toHaveBeenCalledTimes(1);
+    expect(enterpriseVersionInfo).not.toHaveBeenCalled();
+  });
+
+  it('opened for a check by hand, asks the same before its first request', async () => {
+    const resolveEnterprise = vi.fn().mockResolvedValue(null);
+    checkUpdate.mockResolvedValue(currentVersion);
+    render(<UpdateModal forceInitialCheck enterprise={enterprise} resolveEnterprise={resolveEnterprise} onClose={vi.fn()} />);
+    await waitFor(() => expect(checkUpdate).toHaveBeenCalledWith('zh-CN', 'default', true));
+    expect(enterpriseVersionInfo).not.toHaveBeenCalled();
+  });
+
+  it('checks with Console, not this project\'s releases, and says where the program goes', async () => {
+    const user = await opened();
+    expect(screen.getByText('enterpriseDesc')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'checkUpdate' }));
+    await waitFor(() => expect(enterpriseVersionInfo).toHaveBeenCalledTimes(1));
+    expect(checkUpdate).not.toHaveBeenCalled();
+  });
+
+  it('shows the download, stays through the installer and reloads on what answers next', async () => {
+    let finishStart: (state: unknown) => void = () => {};
+    enterpriseStart.mockImplementation((onEvent: (event: unknown) => void) => new Promise((resolve) => {
+      onEvent({ stage: 'downloading', version: '2026.11.04.31' });
+      onEvent({ stage: 'downloading', received: 43, total: 100 });
+      finishStart = resolve;
+    }));
+    enterpriseSituation
+      .mockResolvedValueOnce({ available: true, upgrade: { phase: 'installing' } })
+      .mockRejectedValueOnce(new Error('out of reach'))
+      .mockRejectedValueOnce(new Error('still out of reach'))
+      .mockResolvedValue({ available: false, upgrade: null });
+    const user = await opened();
+
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '43');
+    expect(screen.getByText('enterpriseStageLabels.fetching')).toBeInTheDocument();
+    expect(applyUpdate).not.toHaveBeenCalled();
+
+    await act(async () => { finishStart({ phase: 'installing', version: '2026.11.04.31' }); });
+    expect(screen.getByText('enterpriseStageLabels.restarting')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '100');
+    expect(screen.getByText('enterpriseInstalling')).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(1_500); // this server still reports it
+    expect(enterpriseSituation).toHaveBeenCalledTimes(1);
+    expect(location.reload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000); // this server has stopped
+    await vi.advanceTimersByTimeAsync(2_000); // nothing answers yet
+    expect(location.reload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_000); // the enterprise edition answers
+    expect(location.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not take a server that answers badly for one thing or the other', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing' });
+    enterpriseSituation
+      .mockRejectedValueOnce({ response: { status: 502 } })
+      .mockResolvedValueOnce({ available: true, upgrade: { phase: 'installing' } })
+      .mockResolvedValue({ available: true, upgrade: { phase: 'installing' } });
+    checkRestartReadiness.mockResolvedValue({ ready: true });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(location.reload).not.toHaveBeenCalled();
+    expect(screen.getByText('enterpriseStageLabels.restarting')).toBeInTheDocument();
+  });
+
+  it('reloads when another build refuses the question and the service is up', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing' });
+    enterpriseSituation.mockRejectedValue({ response: { status: 404 } });
+    checkRestartReadiness.mockResolvedValue({ ready: true });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(location.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not take a refusal for the new edition before the service is up', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing' });
+    enterpriseSituation.mockRejectedValue({ response: { status: 404 } });
+    checkRestartReadiness.mockResolvedValue({ ready: false });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(location.reload).not.toHaveBeenCalled();
+    expect(screen.getByText('enterpriseStageLabels.restarting')).toBeInTheDocument();
+  });
+
+  it('says what failed when the installer reports it, the open edition being back, and the dialog can be closed', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing' });
+    enterpriseSituation
+      .mockRejectedValueOnce(new Error('stopped while it tried'))
+      .mockResolvedValue({ available: true, upgrade: { phase: 'failed', message: '安装没有完成' } });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await screen.findByText('安装没有完成')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'laterAction' })).toBeEnabled();
+    expect(location.reload).not.toHaveBeenCalled();
+  });
+
+  it('says where it stopped and why when the installer ended with no message of its own', async () => {
+    const log = '/home/me/.flocks/enterprise/install.log';
+    enterpriseStart.mockResolvedValue({ phase: 'installing', log });
+    enterpriseSituation.mockResolvedValue({
+      available: true,
+      upgrade: {
+        phase: 'failed',
+        failed_step: 'install',
+        exit_code: 1,
+        reason: 'the core did not come up',
+        recovery: 'restored',
+        log,
+        log_tail: ['== bash flockspro.run', 'install-managed: stopping the open edition', 'the core did not come up'],
+      },
+    });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('the core did not come up');
+    expect(screen.getByText('failure.stoppedAt')).toBeInTheDocument();
+    expect(screen.getByText('failure.exitCode')).toBeInTheDocument();
+    expect(screen.getByText('failure.recovery.restored')).toBeInTheDocument();
+    expect(screen.getByText(log)).toBeInTheDocument();
+    expect(screen.getByTestId('upgrade-failure-log')).toHaveTextContent('install-managed: stopping the open edition');
+    // The step it stopped at is no step that went through.
+    expect(screen.getByText('enterpriseStageLabels.restarting')).toHaveClass('text-red-600');
+    expect(screen.getByRole('button', { name: 'laterAction' })).toBeEnabled();
+    expect(location.reload).not.toHaveBeenCalled();
+  });
+
+  it('marks the download when that is where it stopped, and no later step', async () => {
+    enterpriseStart.mockImplementation((onEvent: (event: unknown) => void) => {
+      onEvent({ stage: 'started', attempt: 'a1' });
+      onEvent({ stage: 'downloading', received: 10, total: 100 });
+      return Promise.reject(refused('下载中断'));
+    });
+    enterpriseSituation.mockResolvedValue({ available: true, upgrade: { attempt: 'a1', phase: 'failed', failed_step: 'download', message: '下载中断', reason: '下载中断', recovery: 'unchanged' } });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('下载中断');
+    expect(screen.getByText('enterpriseStageLabels.fetching')).toHaveClass('text-red-600');
+    expect(screen.queryByText('enterpriseStageLabels.restarting')).not.toBeInTheDocument();
+    expect(screen.getByText('failure.recovery.unchanged')).toBeInTheDocument();
+  });
+
+  it('shows the failed install step even when it failed as it began', async () => {
+    enterpriseStart.mockImplementation((onEvent: (event: unknown) => void) => {
+      onEvent({ stage: 'started', attempt: 'a1' });
+      return Promise.reject(refused('安装包没有起来'));
+    });
+    enterpriseSituation.mockResolvedValue({ available: true, upgrade: { attempt: 'a1', phase: 'failed', failed_step: 'install', message: '安装包没有起来' } });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByText('enterpriseStageLabels.restarting')).toHaveClass('text-red-600');
+    expect(screen.getByTestId('upgrade-failure-reason')).toHaveTextContent('安装包没有起来');
+  });
+
+  it('says what the server said when it was refused before it began, and asks nothing else', async () => {
+    enterpriseStart.mockRejectedValue(refused('已经在升级了'));
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('已经在升级了');
+    expect(screen.getByText('upgradeFailed', { selector: 'span' })).toBeInTheDocument();
+    expect(enterpriseSituation).not.toHaveBeenCalled();
+  });
+
+  it('does not take the failure of an earlier attempt for this one', async () => {
+    enterpriseStart.mockImplementation((onEvent: (event: unknown) => void) => {
+      onEvent({ stage: 'started', attempt: 'a2' });
+      return Promise.reject(refused('请先完成云账号登录'));
+    });
+    enterpriseSituation.mockResolvedValue({
+      available: true,
+      upgrade: { attempt: 'a1', phase: 'failed', failed_step: 'install', exit_code: 1, reason: '上一次的原因', recovery: 'restored', log: '/x/install.log', log_tail: ['old'] },
+    });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('请先完成云账号登录');
+    expect(screen.queryByText('上一次的原因')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('upgrade-failure-log')).not.toBeInTheDocument();
+    expect(screen.getByText('failure.recovery.unchanged')).toBeInTheDocument();
+    expect(screen.getByText('failure.stoppedAt')).toBeInTheDocument();
+  });
+
+  it('follows the attempt when the stream goes and the install goes on', async () => {
+    enterpriseStart.mockImplementation((onEvent: (event: unknown) => void) => {
+      onEvent({ stage: 'started', attempt: 'a1' });
+      return Promise.reject(new Error('the upgrade stream ended early'));
+    });
+    enterpriseSituation
+      .mockResolvedValueOnce({ available: true, upgrade: { attempt: 'a1', phase: 'installing', log: '/x/install.log' } })
+      .mockResolvedValue({ available: false, upgrade: null });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByText('enterpriseStageLabels.restarting')).toBeInTheDocument();
+    expect(screen.queryByTestId('upgrade-failure')).not.toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(location.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks the download when the stream went during it and that is where it failed', async () => {
+    enterpriseStart.mockImplementation((onEvent: (event: unknown) => void) => {
+      onEvent({ stage: 'started', attempt: 'a1' });
+      onEvent({ stage: 'downloading', received: 10, total: 100 });
+      return Promise.reject(new Error('the upgrade stream ended early'));
+    });
+    enterpriseSituation
+      .mockResolvedValueOnce({ available: true, upgrade: { attempt: 'a1', phase: 'downloading', received: 10, total: 100 } })
+      .mockResolvedValue({ available: true, upgrade: { attempt: 'a1', phase: 'failed', failed_step: 'download', message: '下载中断', reason: '下载中断', recovery: 'unchanged' } });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByText('enterpriseStageLabels.fetching')).toBeInTheDocument();
+    expect(screen.queryByText('enterpriseStageLabels.restarting')).not.toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('下载中断');
+    expect(screen.getByText('enterpriseStageLabels.fetching')).toHaveClass('text-red-600');
+    expect(screen.queryByText('enterpriseStageLabels.restarting')).not.toBeInTheDocument();
+  });
+
+  it('cannot say how it ended when the stream goes and nothing answers', async () => {
+    enterpriseStart.mockImplementation((onEvent: (event: unknown) => void) => {
+      onEvent({ stage: 'started', attempt: 'a1' });
+      return Promise.reject(new Error('the upgrade stream ended early'));
+    });
+    enterpriseSituation.mockRejectedValue(new Error('no answer'));
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByText('failure.recovery.unknown')).toBeInTheDocument();
+    expect(screen.queryByText('failure.recovery.unchanged')).not.toBeInTheDocument();
+  });
+
+  it('does not take how another attempt ended for how this one did', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing', attempt: 'a1', log: '/x/install.log' });
+    enterpriseSituation.mockResolvedValue({ available: true, upgrade: { attempt: 'a2', phase: 'failed', failed_step: 'install', reason: '另一次的原因', recovery: 'restored' } });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('failure.superseded');
+    expect(screen.queryByText('另一次的原因')).not.toBeInTheDocument();
+    expect(screen.getByText('failure.recovery.unknown')).toBeInTheDocument();
+  });
+
+  it('does not take something else answering on the port for this server', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing', attempt: 'a1', log: '/x/install.log' });
+    enterpriseSituation
+      .mockResolvedValueOnce('hello')
+      .mockResolvedValue({ available: true, upgrade: { attempt: 'a1', phase: 'failed', failed_step: 'install', reason: 'something still listens', recovery: 'restored' } });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(location.reload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('something still listens');
+    expect(screen.getByText('failure.recovery.restored')).toBeInTheDocument();
+    expect(location.reload).not.toHaveBeenCalled();
+  });
+
+  it('says where the log is while it installs, and when nothing comes back says that and where to look', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing', attempt: 'a1', log: '/x/install.log' });
+    enterpriseSituation.mockRejectedValue(new Error('no answer'));
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(screen.getByText('failure.logPath/x/install.log')).toBeInTheDocument();
+    expect(screen.queryByTestId('upgrade-failure')).not.toBeInTheDocument();
+    vi.setSystemTime(Date.now() + 31 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(await screen.findByTestId('upgrade-failure-reason')).toHaveTextContent('restartTimeout');
+    expect(screen.getByText('/x/install.log')).toBeInTheDocument();
+    expect(screen.getByText('failure.recovery.unknown')).toBeInTheDocument();
+    expect(screen.getByText('enterpriseStageLabels.restarting')).toHaveClass('text-red-600');
+    expect(location.reload).not.toHaveBeenCalled();
+  });
+
+  it('does not say the machine was left alone when nothing says so', async () => {
+    enterpriseStart.mockResolvedValue({ phase: 'installing', log: '/x/install.log' });
+    enterpriseSituation.mockResolvedValue({ available: true, upgrade: { phase: 'failed', failed_step: 'install', log: '/x/install.log' } });
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await screen.findByTestId('upgrade-failure')).toBeInTheDocument();
+    expect(screen.queryByText('failure.recovery.unchanged')).not.toBeInTheDocument();
+  });
+
+  it('keeps to the way the shown version came when the machine changes under it', async () => {
+    // The dialog shows Console's version; a check that could not ask has taken the machine's kind away.
+    enterpriseStart.mockResolvedValue({ phase: 'installing' });
+    enterpriseSituation.mockResolvedValue({ available: true, upgrade: { phase: 'installing' } });
+    const user = await opened({ enterprise: null });
+    await user.click(screen.getByRole('button', { name: 'enterpriseOpenPage' }));
+    expect(applyUpdate).not.toHaveBeenCalled();
+    expect(location.assign).toHaveBeenCalledWith('/settings/flockspro');
+  });
+
+  it('says what stopped it before the installer ran', async () => {
+    enterpriseStart.mockRejectedValue(new Error('下载安装包失败'));
+    const user = await opened();
+    await user.click(screen.getByRole('button', { name: 'confirmAction' }));
+    expect(await screen.findByText('下载安装包失败')).toBeInTheDocument();
+    // Nothing is running to wait for.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(enterpriseSituation).not.toHaveBeenCalled();
+  });
+
+  it('leaves what root has to run to the Flocks Pro page', async () => {
+    const user = await opened({ enterprise: { installRoot: '/opt/flockspro', canStart: false } });
+    await user.click(screen.getByRole('button', { name: 'enterpriseOpenPage' }));
+    expect(location.assign).toHaveBeenCalledWith('/settings/flockspro');
+    expect(enterpriseStart).not.toHaveBeenCalled();
+
+    location.assign.mockClear();
+    enterpriseStart.mockResolvedValue({ phase: 'command', command: 'bash x.run' });
+    const started = await opened({ initialInfo: { ...offered }, enterprise });
+    await started.click(screen.getAllByRole('button', { name: 'confirmAction' }).at(-1)!);
+    await waitFor(() => expect(location.assign).toHaveBeenCalledWith('/settings/flockspro'));
+  });
+
+  it('shows a Console that will not say, and the way to the page that deals with it', async () => {
+    const failed = { ...offered, latest_version: null, has_update: false, error: 'Console 要先登录才给安装包' };
+    await opened({ initialInfo: failed });
+    expect(screen.getByText('Console 要先登录才给安装包')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'enterpriseOpenPage' })).toHaveAttribute('href', '/settings/flockspro');
+    expect(screen.queryByRole('button', { name: 'confirmAction' })).not.toBeInTheDocument();
+  });
+});
 
 describe('UpdateModal on a release its own core installs', () => {
   const managed = {

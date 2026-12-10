@@ -83,6 +83,13 @@
     "restarting": "Starting the service again; this page will say when it is done.",
     "restarted": "The service was restarted and data was not touched. The components this upgrade installed cannot be undone and may already be the new ones: check ~/.flocks/run/upgrade-result.json on the server, resolve the cause, then upgrade again."
   },
+  "enterpriseDesc": "The program will be installed in {{root}}, carrying over existing data and the licence. The open edition stops during the upgrade; the first start may need to initialize a database or migrate data, which can take a few minutes. Use the web address shown in the installation result.",
+  "enterpriseInstalling": "The open edition stops while the enterprise edition is installed and started. Database initialization or migration, if needed, can take a few minutes. The page refreshes automatically when the service is ready at the current address.",
+  "enterpriseStageLabels": {
+    "fetching": "Download the new enterprise installer",
+    "restarting": "Install the new enterprise edition"
+  },
+  "enterpriseOpenPage": "Open the Flocks Pro page",
   "failure": {
     "stoppedAt": "The upgrade stopped at: {{step}}",
     "reason": "Reason: ",
@@ -109,6 +116,7 @@
       "unpack": "Unpack the release bundle",
       "preflight": "Check the new release",
       "start": "Start the new release"
-    }
+    },
+    "superseded": "Another upgrade was started on this machine (from another window or the terminal), so this one is no longer followed. See the Flocks Pro page for the result."
   }
 }
