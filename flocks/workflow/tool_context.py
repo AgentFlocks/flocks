@@ -77,6 +77,8 @@ async def build_workflow_tool_context(
         if not effective_agent:
             effective_agent = str(getattr(parent_session, "agent", None) or "rex")
     else:
+        from flocks.plugin_access.hook import unattended_task_metadata
+
         parent_session = await Session.create(
             project_id=project_id,
             directory=workspace_dir,
@@ -88,6 +90,9 @@ async def build_workflow_tool_context(
                 "hideFromSessionManager": True,
                 "workflowId": workflow_id,
                 "workflowAction": action_name,
+                # A scheduled task's run nobody is recorded for: so are the
+                # sessions its workflow delegates to (plugin rules).
+                **(unattended_task_metadata() if action_name == "task" else {}),
             },
         )
         effective_session_id = parent_session.id
@@ -133,7 +138,9 @@ async def build_workflow_tool_context(
     }
     # Which stored workflow runs, and for whom (flocks.plugin_access.hook): the
     # user of the request that started it, or -- for a run no user started --
-    # nobody, so a personal workflow runs as its owner.
+    # nobody, so a personal workflow runs as its owner. A scheduled task's run
+    # (flocks.task.executor) is its person's, signed in for it; one nobody is
+    # recorded for is no one's (flocks.plugin_access.hook.UNATTENDED).
     from flocks.auth.context import get_current_auth_user
 
     requester = get_current_auth_user()
@@ -141,6 +148,7 @@ async def build_workflow_tool_context(
         "workflow_id": workflow_id,
         "user_id": requester.id if requester is not None else None,
         "background": requester is None and not str(session_id or "").strip(),
+        "unattended": requester is None and action_name == "task",
     }
     if isinstance(execution_context, Mapping):
         # Generic opaque context transport for nested workflow work.  No OSS

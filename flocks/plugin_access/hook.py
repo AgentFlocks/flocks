@@ -35,7 +35,7 @@ from flocks.hooks.pipeline import HookBase, HookContext
 from flocks.plugin_access import resolve, service
 from flocks.plugin_access.models import EDITABLE_BY_OTHERS, plugin_key
 from flocks.plugin_access.store import AccessStore
-from flocks.plugin_access.users import Principal, enabled, get_user, list_users
+from flocks.plugin_access.users import UNATTENDED_ID, Principal, enabled, get_user, list_users
 from flocks.utils.log import Log
 
 log = Log.create(service="plugin_access.hook")
@@ -93,10 +93,91 @@ async def principal_for_subject(subject_id: Optional[str], subject_type: Optiona
     return Principal(id=subject_id, name=subject_id, role="member", active=False)
 
 
+#: Whom a scheduled task's run is for when no person is recorded for it (a task
+#: set up before the runtime kept that record, or from the command line, an API
+#: call or a plugin's own definition): no one -- no account, so no account's
+#: grants (engine.match): a plugin without a rule, or opened to 全员, stays open
+#: to it, the rest are closed, and an official agent or workflow still brings
+#: its own tools along (S3).
+UNATTENDED = Principal(id=UNATTENDED_ID, name="没有设定人的定时任务", role="member")
+
+#: Session metadata marking the session of such a run (flocks.task.executor).
+UNATTENDED_TASK_KEY = "unattendedTask"
+
+
+def is_unattended(principal: Optional[Principal]) -> bool:
+    return principal is not None and principal.id == UNATTENDED.id
+
+
+def unattended_task_metadata() -> dict[str, Any]:
+    """Metadata for the session of a scheduled task's run, made while the run is set up.
+
+    The task runtime runs a task as the person recorded for it: their account
+    is signed in for the run, and the session is theirs. A run with nobody
+    recorded has no account signed in, and its session is marked so: the
+    sessions started from it (a delegated agent) are held to UNATTENDED too.
+    """
+    from flocks.auth.context import get_current_auth_user
+
+    return {} if get_current_auth_user() is not None else {UNATTENDED_TASK_KEY: True}
+
+
+async def mark_unattended_session(session_id: Optional[str]) -> None:
+    """Mark *session_id* for a run nobody is recorded for that goes on in it: a
+    held run resumed in its own session, made before sessions were marked."""
+    if not session_id or not unattended_task_metadata():
+        return
+    from flocks.session.session import Session
+
+    info = await Session.get_by_id_unfiltered(session_id)
+    if info is None or (getattr(info, "metadata", None) or {}).get(UNATTENDED_TASK_KEY):
+        return
+    await Session.mutate_metadata(info.project_id, session_id, lambda metadata: {**metadata, UNATTENDED_TASK_KEY: True})
+
+
+async def unattended_session(session_id: Optional[str]) -> bool:
+    """*session_id* works for a scheduled task's run nobody is recorded for.
+
+    It is, or was started from, a session marked by unattended_task_metadata,
+    and no account is signed in: someone who opens that session later and
+    goes on in it by hand is not the task's run.
+    """
+    from flocks.auth.context import get_current_auth_user
+
+    if not session_id or get_current_auth_user() is not None:
+        return False
+    from flocks.session.session import Session
+
+    seen: set[str] = set()
+    current: Optional[str] = str(session_id)
+    while current and current not in seen and len(seen) < 32:
+        seen.add(current)
+        info = await Session.get_by_id_unfiltered(current)
+        if info is None:
+            return False
+        if (getattr(info, "metadata", None) or {}).get(UNATTENDED_TASK_KEY):
+            return True
+        current = getattr(info, "parent_id", None)
+    return False
+
+
+async def principal_in_session(
+    subject_id: Optional[str], subject_type: Optional[str], session_id: Optional[str]
+) -> Optional[Principal]:
+    """The account a session's call runs for: its subject (the owner), unless the
+    session works for a task's run nobody is recorded for -- the service account's."""
+    if (not subject_id or (subject_type or "").lower() == "service") and await unattended_session(session_id):
+        return UNATTENDED
+    return await principal_for_subject(subject_id, subject_type)
+
+
 async def actor_of(execution: Mapping[str, Any]) -> Optional[Principal]:
     scope = current_scope()
     if scope and scope.get("user_id"):
         return await principal_for_subject(str(scope["user_id"]))
+    if scope and scope.get("unattended"):
+        # A scheduled task's workflow nobody is recorded for (flocks.workflow.tool_context).
+        return UNATTENDED
     if scope and scope.get("workflow_id") and scope.get("background"):
         # A run no user started (a trigger, a schedule): a personal workflow runs as its owner.
         state = await AccessStore.state()
@@ -107,9 +188,12 @@ async def actor_of(execution: Mapping[str, Any]) -> Optional[Principal]:
                 return owner
     actor = execution.get("actor") if isinstance(execution, Mapping) else None
     subject = actor.get("subject") if isinstance(actor, Mapping) else None
+    session = execution.get("session") if isinstance(execution, Mapping) else None
     if not isinstance(subject, Mapping):
-        return None
-    return await principal_for_subject(subject.get("id"), subject.get("type"))
+        subject = {}
+    return await principal_in_session(
+        subject.get("id"), subject.get("type"), session.get("id") if isinstance(session, Mapping) else None
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +561,11 @@ async def use_refusal(principal: Principal, plugin_type: str, plugin_id: str) ->
     verdict = await service.runtime_decision(principal, plugin_type, plugin_id)
     if verdict.usable:
         return None
+    if is_unattended(principal):
+        return (
+            f"{_label(plugin_type, plugin_id)}设了使用授权，这个定时任务没有记录设定人，不能用它。"
+            "告诉用户：由有权限的人改动任务内容并保存后，任务就按这个人的权限运行；不要换别的方法绕过。"
+        )
     if verdict.reason == "review":
         return f"{_label(plugin_type, plugin_id)}的{service.UNDER_REVIEW}。告诉用户到审批清单里处理；不要换别的方法绕过。"
     if verdict.visible:
@@ -567,6 +656,34 @@ async def subworkflow_refusal(ctx: Any, workflow_id: str) -> Optional[str]:
         if principal is None or await _workflow_exempts():
             return None
         return await use_refusal(principal, "workflow", workflow_id)
+
+
+async def task_workflow_refusal(workflow_id: str) -> Optional[str]:
+    """Before a scheduled task runs its stored workflow: why the run may not (None: it may).
+
+    Asked of the run's person -- the account signed in for it -- or, with
+    nobody recorded, of UNATTENDED, on every run, as a task's agent is on
+    every turn of its session (flocks.plugin_access.runtime.agent_refusal).
+    The workflow is started directly, without a tool call the gate would see;
+    what its nodes call is checked when they call it.
+    """
+    if not enabled():
+        return None
+    from flocks.auth.context import get_current_auth_user
+
+    user = get_current_auth_user()
+    principal = await principal_for_subject(str(user.id)) if user is not None else UNATTENDED
+    if principal is None:
+        return None
+    verdict = await service.runtime_decision(principal, "workflow", workflow_id)
+    if verdict.usable:
+        return None
+    if is_unattended(principal):
+        return (
+            f"这个定时任务没有记录设定人，不能运行设了使用授权的工作流「{workflow_id}」。"
+            "由有权限的人改动任务内容并保存后，任务就按这个人的权限运行。"
+        )
+    return f"定时任务的设定人 {principal.name} 现在不能使用工作流「{workflow_id}」（没有开放给设定人，或授权已收回），这次没有运行。"
 
 
 # ---------------------------------------------------------------------------

@@ -33,6 +33,11 @@ class Principal:
         return self.role == "admin"
 
 
+#: The id a scheduled task's run nobody is recorded for is judged by
+#: (flocks.plugin_access.hook.UNATTENDED): no account, so no account's grants.
+UNATTENDED_ID = "unattended-task"
+
+
 def enabled() -> bool:
     flag = os.environ.get("FLOCKS_PLUGIN_ACCESS", "").strip().lower()
     if flag in {"1", "on", "true", "yes"}:

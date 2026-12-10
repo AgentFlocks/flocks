@@ -31,12 +31,16 @@ log = Log.create(service="plugin_access.runtime")
 # ---------------------------------------------------------------------------
 
 
-async def actor_for_profile(profile: Optional[Mapping[str, Any]]) -> Optional[Principal]:
-    from flocks.plugin_access.hook import principal_for_subject
+async def actor_for_profile(
+    profile: Optional[Mapping[str, Any]], session_id: Optional[str] = None
+) -> Optional[Principal]:
+    """The user the session with *profile* runs for; *session_id* tells a scheduled
+    task's run nobody is recorded for (flocks.plugin_access.hook.UNATTENDED)."""
+    from flocks.plugin_access.hook import principal_in_session
     from flocks.session.caller import resolve_actor_subject
 
     subject_id, subject_type = resolve_actor_subject(dict(profile or {}))
-    return await principal_for_subject(subject_id, subject_type)
+    return await principal_in_session(subject_id, subject_type, session_id)
 
 
 async def actor_for_session(session_id: Optional[str]) -> Optional[Principal]:
@@ -48,23 +52,25 @@ async def actor_for_session(session_id: Optional[str]) -> Optional[Principal]:
         profile = await get_session_execution_profile(session_id)
     except Exception:
         profile = None
-    return await actor_for_profile(profile if isinstance(profile, Mapping) else None)
+    return await actor_for_profile(profile if isinstance(profile, Mapping) else None, session_id)
 
 
 async def actor_for_context(ctx: Any) -> Optional[Principal]:
     """The user a tool call runs for (as the hook sees it)."""
-    from flocks.plugin_access.hook import current_scope, principal_for_subject
+    from flocks.plugin_access.hook import UNATTENDED, current_scope, principal_for_subject
 
     scope = current_scope()
     if scope and scope.get("user_id"):
         return await principal_for_subject(str(scope["user_id"]))
+    if scope and scope.get("unattended"):
+        return UNATTENDED
     extra = getattr(ctx, "extra", None) or {}
     override = extra.get("actor_subject") if isinstance(extra, Mapping) else None
     if isinstance(override, Mapping) and str(override.get("id") or "").strip():
         return await principal_for_subject(str(override["id"]).strip(), str(override.get("type") or ""))
     profile = extra.get("session_execution_profile") if isinstance(extra, Mapping) else None
     if isinstance(profile, Mapping) and profile:
-        return await actor_for_profile(profile)
+        return await actor_for_profile(profile, getattr(ctx, "session_id", None))
     return await actor_for_session(getattr(ctx, "session_id", None))
 
 
@@ -89,6 +95,13 @@ async def agent_refusal(agent_name: Optional[str], session_id: Optional[str]) ->
     verdict = await service.runtime_decision(principal, "agent", agent_name)
     if verdict.usable:
         return None
+    from flocks.plugin_access.hook import is_unattended
+
+    if is_unattended(principal):
+        return (
+            f"这个定时任务没有记录设定人，不能用设了使用授权的智能体「{agent_name}」。"
+            "由有权限的人改动任务内容并保存后，任务就按这个人的权限运行。"
+        )
     if verdict.reason == "review":
         return f"智能体「{agent_name}」的{service.UNDER_REVIEW}，到审批清单里通过后就能继续对话。"
     if verdict.visible:
@@ -223,7 +236,9 @@ async def callable_tools_resolver(tool_infos: list, context: Mapping[str, Any]) 
     if not enabled():
         return tool_infos
     profile = context.get("session_execution_profile")
-    principal = await actor_for_profile(profile if isinstance(profile, Mapping) else None)
+    principal = await actor_for_profile(
+        profile if isinstance(profile, Mapping) else None, context.get("session_id") or None
+    )
     if principal is None:
         return tool_infos
     closed = await service.unusable(principal)
