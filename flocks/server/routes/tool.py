@@ -742,7 +742,10 @@ async def _attach_session_sandbox(ctx: ToolContext, *, tool_name: str, session_i
         sandbox_config = resolve_sandbox_config_for_agent(config_data, agent_id) if runtime.sandboxed else None
         allowed = not runtime.sandboxed or await may_act_as(agent_id, get_current_auth_user())
     except Exception as exc:
-        log.warn("tool.execute.sandbox_unresolved", {"tool": tool_name, "session": session_id, "error": str(exc)})
+        from flocks.sandbox.tool_context import sandbox_failure_log
+
+        # Not the message: a configuration error can quote configuration values.
+        log.warn("tool.execute.sandbox_unresolved", {"tool": tool_name, "session": session_id, **sandbox_failure_log(exc)})
         return refusal(
             "Whether this session runs in a sandbox could not be determined; the tool was not run. "
             f"({type(exc).__name__})"

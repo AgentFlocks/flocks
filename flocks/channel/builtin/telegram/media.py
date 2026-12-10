@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlparse
 
-import httpx
 
 from flocks.channel.media_filename import sanitize_filename
 
@@ -60,12 +59,9 @@ def _media_kind_from_filename(filename: str) -> TelegramOutboundMediaType:
 
 
 def _path_from_media_url(media_url: str) -> Path | None:
-    parsed = urlparse(media_url)
-    if parsed.scheme == "file":
-        return Path(unquote(parsed.path))
-    if parsed.scheme:
-        return None
-    return Path(media_url)
+    from flocks.channel.media_fetch import local_media_path
+
+    return local_media_path(media_url)
 
 
 def _read_local_file_limited(path: Path, max_bytes: int) -> bytes:
@@ -82,7 +78,9 @@ def _read_local_file_limited(path: Path, max_bytes: int) -> bytes:
 async def _fetch_http_file_limited(
     url: str, max_bytes: int,
 ) -> tuple[bytes, str]:
-    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+    from flocks.channel.media_fetch import media_http_client
+
+    async with media_http_client(timeout=60.0, follow_redirects=True) as client:
         async with client.stream("GET", url) as resp:
             resp.raise_for_status()
             content_length = resp.headers.get("content-length")

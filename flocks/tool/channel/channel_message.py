@@ -76,13 +76,23 @@ _SHAREABLE_RUNTIME_SUBDIRS = ("workspace", "projects")
 def _sensitive_media_error(media: str | None) -> str | None:
     """Refuse local paths that would leak credentials/keys to an IM channel.
 
-    ``media`` is either a URL (passed through) or a local file path handed to
-    the channel plugin as ``media_url``; private runtime state, ``~/.ssh`` and
-    well-known secret files must never be delivered.
+    ``media`` is either a URL (passed through) or a local file -- a path or a
+    ``file://`` URI, which the channel plugins read from disk alike
+    (``local_media_path``) -- handed to the channel plugin as ``media_url``;
+    private runtime state, ``~/.ssh`` and well-known secret files must never be
+    delivered. Anything else without ``scheme://`` counts as a path too: the
+    email channel opens a relative name such as ``keys:2026.pem`` as a file.
     """
-    if not media or _URL_SCHEME_RE.match(media):
+    from flocks.channel.media_fetch import local_media_path
+
+    if not media:
         return None
-    path = Path(media).expanduser()
+    local = local_media_path(media)
+    if local is None:
+        if _URL_SCHEME_RE.match(media):
+            return None
+        local = Path(media)
+    path = local.expanduser()
     try:
         resolved = path.resolve()
     except OSError:

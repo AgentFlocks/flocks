@@ -106,6 +106,8 @@ def test_plugin_refresh_accepts_later_unrelated_syntax_error(
 
         monkeypatch.chdir(project_dir)
         monkeypatch.setattr(PluginLoader, "_plugin_root", plugin_root)
+        # Script handlers are allowed under the plugin root only.
+        monkeypatch.setattr("flocks.tool.tool_loader.DEFAULT_PLUGIN_ROOT", plugin_root)
         monkeypatch.setattr(
             ToolRegistry,
             "_finalize_plugin_tools_load",
@@ -119,8 +121,19 @@ def test_plugin_refresh_accepts_later_unrelated_syntax_error(
             assert startup_errors == []
             ToolRegistry._plugin_load_errors = startup_errors
 
+            # A device tool whose handler breaks: the handler is loaded through
+            # its YAML (the plugin scan does not import ``*.handler.py``).
             (plugin_dir / "broken.handler.py").write_text(
                 "def broken(:\n",
+                encoding="utf-8",
+            )
+            (plugin_dir / "legacy_device.yaml").write_text(
+                "name: legacy_device\n"
+                "description: legacy device tool\n"
+                "handler:\n"
+                "  type: script\n"
+                "  script_file: broken.handler.py\n"
+                "  function: broken\n",
                 encoding="utf-8",
             )
 

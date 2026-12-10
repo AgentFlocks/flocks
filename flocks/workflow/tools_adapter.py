@@ -59,6 +59,7 @@ class FlocksToolAdapter:
         extra["sandbox"] = dict(sandbox)
         scoped = copy.copy(self)
         if self._ctx is None:
+            extra["workflow_no_session"] = True
             scoped._ctx = ToolContext(session_id="workflow", message_id="workflow", extra=extra)
         else:
             scoped._ctx = copy.copy(self._ctx)
@@ -75,7 +76,12 @@ class FlocksToolAdapter:
         """
         call_id = f"wf-{uuid.uuid4().hex}"
         if self._ctx is None:
-            return ToolContext(session_id="workflow", message_id="workflow", call_id=call_id)
+            # Run with no session at all (Kafka's no-session mode): the
+            # management tools must not take it for a local CLI call.
+            return ToolContext(
+                session_id="workflow", message_id="workflow", call_id=call_id,
+                extra={"workflow_no_session": True},
+            )
         existing = self._ctx.extra.get("execution_context")
         inherited = current_execution_context()
         extra = dict(self._ctx.extra)

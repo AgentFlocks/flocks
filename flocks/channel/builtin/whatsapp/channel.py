@@ -11,7 +11,6 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import unquote, urlparse
 
 import aiohttp
 
@@ -64,12 +63,9 @@ def _pid_exists(pid: int) -> bool:
 
 
 def _path_from_media_url(media_url: str) -> Optional[Path]:
-    parsed = urlparse(media_url)
-    if parsed.scheme == "file":
-        return Path(unquote(parsed.path))
-    if parsed.scheme in {"", None}:
-        return Path(media_url)
-    return None
+    from flocks.channel.media_fetch import local_media_path
+
+    return local_media_path(media_url)
 
 
 def _media_type_for_path(path: Path) -> str:

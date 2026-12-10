@@ -2436,6 +2436,8 @@ class ToolRegistry:
             recursive=True,
             max_depth=2,
             exclude_subdirs=frozenset({"mcp", "generated"}),
+            # Script handlers of YAML tools are loaded through their YAML.
+            skip_module_suffixes=(".handler.py",),
         ))
 
     @classmethod

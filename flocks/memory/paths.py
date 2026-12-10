@@ -106,6 +106,11 @@ def classify_memory_path(
         return None
 
     parts = relative.parts
+    # relative_to is lexical: ``<root>/../outside.md`` is "relative" to the
+    # root, yet names a file outside it (an ``extra_paths`` entry such as
+    # ``../../notes``). Only paths that stay below the root are Memory files.
+    if any(part in {"..", "."} for part in parts):
+        return None
     if len(parts) == 3 and parts[0] == "projects":
         project_id, filename = parts[1], parts[2]
         if is_registered_project_id(project_id) and filename.casefold() == GLOBAL_MEMORY_FILENAME.casefold():

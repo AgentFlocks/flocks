@@ -466,12 +466,13 @@ def _build_script_handler(cfg: dict, yaml_path: Path) -> ToolHandler:
 
     user_plugins_root = DEFAULT_PLUGIN_ROOT.resolve()
     project_plugins_root = (Path.cwd() / ".flocks" / "plugins").resolve()
-    script_str = str(script_path)
     allowed_prefixes = (
         str(user_plugins_root),
         str(project_plugins_root),
     )
-    if not any(script_str.startswith(prefix) for prefix in allowed_prefixes):
+    # Path containment, not a string prefix: ``<root>-evil/x.py`` starts with
+    # ``<root>`` as a string but lies outside it.
+    if not any(script_path.is_relative_to(root) for root in (user_plugins_root, project_plugins_root)):
         raise ValueError(
             f"Script path {script_path} is outside the allowed plugins directories. "
             f"For security, scripts must be under one of: {', '.join(allowed_prefixes)}."
@@ -767,6 +768,13 @@ def _find_yaml_file(name: str) -> Optional[Path]:
     if selected is not None and Path(selected).is_file():
         return Path(selected)
 
+    from flocks.utils.paths import is_safe_path_segment
+
+    # The name becomes a file name below the tool roots; one with a separator
+    # or ``..`` would name a file elsewhere.
+    if not is_safe_path_segment(name):
+        return None
+
     for tools_root in _yaml_tool_search_roots():
         if not tools_root.is_dir():
             continue
@@ -985,7 +993,12 @@ def update_yaml_tool(name: str, updates: Dict[str, Any]) -> bool:
 
 
 def delete_yaml_tool(name: str) -> bool:
-    """Delete a YAML plugin tool file and its handler script (if any).
+    """Delete a YAML plugin tool file; the handler script it names stays.
+
+    Several tools can share one handler, also through relative paths and
+    links, another tool naming it may be added meanwhile, and ``script_file``
+    can name a file anywhere. Which script no tool needs any more cannot be
+    told reliably, so deleting a tool deletes no script.
 
     Returns True on success, False if the YAML file was not found.
     """
@@ -996,12 +1009,8 @@ def delete_yaml_tool(name: str) -> bool:
     try:
         data = _read_yaml_raw(path)
         handler = data.get("handler", {})
-        if isinstance(handler, dict) and handler.get("type") == "script":
-            script_file = handler.get("script_file")
-            if script_file:
-                script_path = path.parent / script_file
-                if script_path.is_file():
-                    script_path.unlink()
+        if isinstance(handler, dict) and handler.get("type") == "script" and handler.get("script_file"):
+            log.info("tool.yaml.delete_handler_kept", {"name": name, "script_file": str(handler["script_file"])})
 
         path.unlink()
         log.info("tool.yaml.deleted", {"name": name, "path": str(path)})
@@ -1249,8 +1258,17 @@ _MCP_SUBDIR = _TOOLS_SUBDIR / TOOL_TYPE_MCP
 
 
 def _mcp_filename(name: str) -> str:
-    """Normalise an MCP server name to a safe filename stem."""
-    return name.replace("-", "_")
+    """The file name stem an MCP server's YAML is kept under.
+
+    A name that is not one safe file name -- ``../x``, ``a/b``, or on Windows
+    ``github:copilot``, where a colon names an NTFS stream -- gets a stable
+    stand-in (``mcp_<hash>``) inside the MCP config directory instead of
+    addressing a file elsewhere. The server's name is kept in the YAML itself
+    (``list_mcp_configs`` reads it from there), so nothing else changes.
+    """
+    from flocks.utils.paths import safe_path_segment
+
+    return safe_path_segment(name, prefix="mcp").replace("-", "_")
 
 
 def save_mcp_config(
@@ -1308,10 +1326,13 @@ def save_mcp_config(
 
 def find_mcp_config(name: str) -> Optional[Path]:
     """Find an MCP config YAML under ``~/.flocks/plugins/tools/mcp/``."""
+    from flocks.utils.paths import is_safe_path_segment
+
     if not _MCP_SUBDIR.is_dir():
         return None
     filename = _mcp_filename(name)
-    for variant in (filename, name):
+    variants = (filename, name) if is_safe_path_segment(name) else (filename,)
+    for variant in variants:
         for suffix in (".yaml", ".yml"):
             candidate = _MCP_SUBDIR / f"{variant}{suffix}"
             if candidate.is_file():

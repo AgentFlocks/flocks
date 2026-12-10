@@ -42,12 +42,24 @@ def ensure_state_dir(data_dir: Optional[str] = None) -> Path:
     return path
 
 
+def _account_file(root: Path, account_id: str, suffix: str) -> Path:
+    """``<root>/<account_id><suffix>``, never outside *root*.
+
+    The account id names a file of the state directory; one carrying path
+    characters (``../x``, ``/abs``) is replaced by a stable stand-in name
+    instead of addressing a file elsewhere.
+    """
+    from flocks.utils.paths import safe_path_segment
+
+    return root / f"{safe_path_segment(str(account_id), prefix='account')}{suffix}"
+
+
 # ---------------------------------------------------------------------------
 # Sync-buf cursor (long-poll position)
 # ---------------------------------------------------------------------------
 
 def load_sync_buf(account_id: str, data_dir: Optional[str] = None) -> str:
-    path = state_dir(data_dir) / f"{account_id}.sync.json"
+    path = _account_file(state_dir(data_dir), account_id, ".sync.json")
     if not path.exists():
         return ""
     try:
@@ -58,7 +70,7 @@ def load_sync_buf(account_id: str, data_dir: Optional[str] = None) -> str:
 
 def save_sync_buf(account_id: str, sync_buf: str, data_dir: Optional[str] = None) -> None:
     try:
-        path = ensure_state_dir(data_dir) / f"{account_id}.sync.json"
+        path = _account_file(ensure_state_dir(data_dir), account_id, ".sync.json")
         path.write_text(json.dumps({"get_updates_buf": sync_buf}), encoding="utf-8")
     except Exception as exc:
         log.warning("weixin.sync_buf.save_error", {"error": str(exc)})
@@ -76,7 +88,7 @@ class ContextTokenStore:
         self._cache: dict[str, str] = {}
 
     def _path(self, account_id: str) -> Path:
-        return self._root / f"{account_id}.context-tokens.json"
+        return _account_file(self._root, account_id, ".context-tokens.json")
 
     @staticmethod
     def _key(account_id: str, user_id: str) -> str:

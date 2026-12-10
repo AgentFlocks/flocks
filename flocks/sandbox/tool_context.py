@@ -38,6 +38,83 @@ SANDBOX_CONTEXT_TOOLS = frozenset({
 })
 
 
+def sandbox_policy_unknown_error(detail: Optional[str] = None) -> str:
+    """The error a tool gets when whether sandbox mode applies cannot be told."""
+    message = (
+        "Whether this agent must run in the sandbox could not be determined; "
+        "the tool was not run on the host."
+    )
+    detail = (detail or "").strip()
+    return f"{message} ({detail})" if detail else message
+
+
+def sandbox_failure_log(exc: BaseException) -> Dict[str, Any]:
+    """What a log line may say about a sandbox failure.
+
+    Only fields that carry no configuration value are kept: a failed docker
+    command by its subcommand, exit code and a fixed reason
+    (``daemon_unreachable``, ``image_missing`` ...) -- its stderr and command
+    line can carry environment values and the setup command; a missing image
+    by that reason, not the image name; an ``OSError`` by its errno and
+    message, not the path; an unsupported sandbox setting by its message,
+    which names the setting only. Anything else, such as a validation error
+    quoting configuration values (secrets resolved into them included), is
+    logged by type only.
+    """
+    from flocks.sandbox.config import SandboxConfigError
+    from flocks.sandbox.docker import DockerCommandError, SandboxImageNotFound
+
+    info: Dict[str, Any] = {"error_type": type(exc).__name__}
+    if isinstance(exc, DockerCommandError):
+        info.update(exc.log_fields())
+    elif isinstance(exc, SandboxImageNotFound):
+        info["reason"] = "image_missing"
+    elif isinstance(exc, OSError):
+        if exc.errno is not None:
+            info["errno"] = exc.errno
+        if exc.strerror:
+            info["strerror"] = str(exc.strerror)[:200]
+    elif isinstance(exc, SandboxConfigError):
+        info["error"] = str(exc)[:300]
+    else:
+        # Classified only: the message itself is never kept.
+        from flocks.sandbox.docker import docker_failure_reason
+
+        reason = docker_failure_reason(str(exc))
+        if reason:
+            info["reason"] = reason
+    return info
+
+
+# What a tool's error says for each fixed failure reason: text of our own,
+# never docker's output.
+_FAILURE_REASON_TEXT = {
+    "daemon_unreachable": "Cannot connect to the Docker daemon",
+    "image_missing": "the sandbox image is not on this machine",
+    "pull_denied": "pulling the sandbox image was denied",
+    "name_conflict": "the container name is already in use",
+    "container_missing": "the container does not exist",
+    "permission_denied": "permission denied",
+    "timeout": "timed out",
+}
+
+
+def sandbox_failure_detail(exc: BaseException) -> str:
+    """What a tool's error may say about a sandbox failure: the logged fields, in words."""
+    fields = sandbox_failure_log(exc)
+    kind = str(fields["error_type"])
+    if "operation" in fields:
+        reason = _FAILURE_REASON_TEXT.get(fields["reason"]) or f"exit {fields['exit_code']}"
+        return f"{kind}: docker {fields['operation']} failed ({reason})"
+    if "reason" in fields:
+        return f"{kind}: {_FAILURE_REASON_TEXT.get(fields['reason'], fields['reason'])}"
+    if "strerror" in fields:
+        return f"{kind}: {fields['strerror']}"
+    if "error" in fields:
+        return f"{kind}: {fields['error']}"
+    return kind
+
+
 async def tool_sandbox_meta(
     tool_name: str,
     *,
@@ -72,12 +149,14 @@ async def tool_sandbox_meta(
         sandbox_ctx = await sandbox_context()
         failure = None if sandbox_ctx else "no sandbox was prepared"
     except Exception as e:
-        log.warn("sandbox.unavailable", {"tool": tool_name, "error": str(e)})
+        # Neither docker's output nor the exception's message is logged or
+        # reported: either can carry configuration values (environment values,
+        # the setup command, paths).
+        log.warn("sandbox.unavailable", {"tool": tool_name, **sandbox_failure_log(e)})
         sandbox_ctx = None
         from flocks.sandbox.context import SandboxWorkspaceUnsafe
-        from flocks.sandbox.engine import docker_reason
 
-        failure = str(e) if isinstance(e, SandboxWorkspaceUnsafe) else (docker_reason(str(e)) or type(e).__name__)
+        failure = str(e) if isinstance(e, SandboxWorkspaceUnsafe) else sandbox_failure_detail(e)
     if not sandbox_ctx:
         result["blocked"] = True
         result["error"] = (

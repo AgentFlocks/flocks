@@ -41,13 +41,17 @@ class DownloadedInboundMedia:
 
 
 def _media_storage_dir(account_id: str) -> Path:
+    from flocks.utils.paths import safe_path_segment
+
+    # The configured account id names one directory under the WeCom media
+    # root; one holding path characters gets a stable stand-in name.
     return (
         Path.home()
         / ".flocks"
         / "data"
         / "channel_media"
         / "wecom"
-        / account_id
+        / safe_path_segment(str(account_id), prefix="account")
         / datetime.date.today().isoformat()
     )
 
