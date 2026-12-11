@@ -1,4 +1,4 @@
-import { useContext, type ReactNode } from 'react';
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ThemeContext, type ThemeMode } from '@/contexts/ThemeContext';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -41,7 +41,10 @@ interface WorkspaceHeaderProps {
   hasUnseenSuites: boolean;
   /** A scene opened in a browser tab of its own: neither the module tabs nor what follows them. */
   modulesHidden?: boolean;
-  /** Shown right after the module tabs (the scene pin menu). */
+  /**
+   * Shown right after the module tabs (the scene pin menu). Words in it marked
+   * `group-data-[crowded]/modules:hidden` give way to the tabs when both do not fit.
+   */
   moduleActions?: ReactNode;
   notifications: UserNotification[];
   onOpenNotification: (notification: UserNotification) => void;
@@ -64,6 +67,41 @@ const PILL_CLASS =
 
 const ICON_BUTTON_CLASS =
   'relative flex h-8 w-8 shrink-0 sm:h-9 sm:w-9 items-center justify-center rounded-lg text-ui-secondary transition-colors hover:bg-ui-hover hover:text-ui-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ui-focus [&_svg]:stroke-[1.75]';
+
+/**
+ * Whether the module tabs and the actions after them, words included, are wider
+ * than the room they share. The actions' full width is read only while their
+ * words show, so hiding the words cannot turn this back off.
+ */
+function useModulesCrowded(enabled: boolean) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const fullActionsWidth = useRef(0);
+  const crowdedRef = useRef(false);
+  const [crowded, setCrowded] = useState(false);
+
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    const actions = actionsRef.current;
+    // The row of tabs inside the nav: as wide as the tabs even when the nav clips them,
+    // so pinning or reordering a tab resizes it whatever room the nav has left.
+    const tabs = box?.querySelector<HTMLElement>('[data-module-tabs]');
+    if (!enabled || !box || !actions || !tabs) return undefined;
+    const measure = () => {
+      if (!crowdedRef.current) fullActionsWidth.current = actions.getBoundingClientRect().width;
+      const next = tabs.getBoundingClientRect().width + fullActionsWidth.current > box.getBoundingClientRect().width;
+      crowdedRef.current = next;
+      setCrowded(next);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measure);
+    [box, tabs, actions].forEach((element) => observer.observe(element));
+    return () => observer.disconnect();
+  }, [enabled]);
+
+  return { boxRef, actionsRef, crowded: enabled && crowded };
+}
 
 /**
  * The bar above sidebar and content: product name, module navigation,
@@ -101,6 +139,7 @@ export default function WorkspaceHeader({
   // The prototype's .notif-dot: how many to-dos and notifications wait, on the bell.
   const todoCount = accessLinks ? accessPending + notifications.length : 0;
   const brandInitial = (productName.trim().charAt(0) || 'F').toUpperCase();
+  const modules = useModulesCrowded(!modulesHidden);
 
   return (
     <header
@@ -133,8 +172,8 @@ export default function WorkspaceHeader({
 
       {!modulesHidden && <div className="h-6 shrink-0 border-l border-ui-border" aria-hidden="true" />}
 
-      {/* The tabs scroll when they do not fit; what follows them stays in view, next to them. */}
-      <div className="flex h-full min-w-0 flex-1 items-center">
+      {/* The tabs scroll when they do not fit; what follows them stays in view, next to them, and drops its words. */}
+      <div ref={modules.boxRef} data-crowded={modules.crowded || undefined} className="group/modules flex h-full min-w-0 flex-1 items-center">
         {!modulesHidden && (
           <>
             <WorkspaceModuleNav
@@ -144,7 +183,7 @@ export default function WorkspaceHeader({
               hasUnseenSuites={hasUnseenSuites}
             />
             {/* Never squeezed: on a phone a shrunk menu wrapper let its button slide under the controls on the right. */}
-            <div className="flex shrink-0 items-center">{moduleActions}</div>
+            <div ref={modules.actionsRef} className="flex shrink-0 items-center">{moduleActions}</div>
           </>
         )}
       </div>
