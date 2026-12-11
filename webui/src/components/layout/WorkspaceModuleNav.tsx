@@ -128,6 +128,8 @@ export default function WorkspaceModuleNav({
     <nav aria-label={t('modules')} className="flex h-full min-w-0 items-stretch overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <span id={hintId} className="sr-only">{t('reorderModulesHint')}</span>
       <span role="status" className="sr-only">{announcement}</span>
+      {/* As wide as the tabs even while the nav clips them: the header watches it to know when they crowd. */}
+      <div data-module-tabs className="flex h-full shrink-0 items-stretch">
       {entries.map((entry, index) => {
         const isScenes = entry.id === SCENE_MANAGEMENT;
         const selected = entry.id === currentWorkspace;
@@ -156,6 +158,7 @@ export default function WorkspaceModuleNav({
           </button>
         );
       })}
+      </div>
     </nav>
   );
 }

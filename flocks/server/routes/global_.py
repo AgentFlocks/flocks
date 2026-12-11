@@ -63,7 +63,7 @@ async def get_global_events(request: Request):
     })
     
     return StreamingResponse(
-        sse_generator(queue, request),
+        sse_generator(queue, request, user=user),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

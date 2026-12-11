@@ -27,7 +27,14 @@ Case list (编号 | 场景):
      subject (roles included) and the plugins opened to nobody; picking the
      member role narrows to the plugins it is named on, at its level; a batch
      in 覆盖 mode goes through the route
-  R13 the hub lists what was made locally before the rules came on (no owner,
+  R13 every change made through /api/plugin-access leaves a plugin_access.*
+     audit event naming who did it and what it touched (settings, user groups,
+     grants and batches, use / share / transfer requests and their decisions,
+     cancels, hand-overs) and what holds after it, not what the request sent
+     (a batch's 可编辑 lowered to 可使用, an owner's change keeping an admin's
+     deny, a pending share's proposal, a group's fields that did change); a
+     refused change leaves none; a failing audit sink does not undo the change
+  R14 the hub lists what was made locally before the rules came on (no owner,
      no rule): a skill and an agent made on the pages, a workflow, a tool and
      a device on disk (.yaml, .yml; not a tool's .handler.py), an imported
      skill, the project's legacy and draft-only workflows (not a template-only
@@ -37,6 +44,7 @@ Case list (编号 | 场景):
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -462,7 +470,221 @@ async def test_r9_summaries_for_a_tool_named_by_a_node_read_its_plugin(client, s
     assert resp.json()["items"]["virustotal_ip_query"]["level"] == "view"
 
 
-async def test_r13_hub_lists_plugins_made_before_the_rules(client, signed_in, monkeypatch, tmp_path):
+@pytest.fixture
+def audit_sink():
+    """Swap the registered audit sink (what Pro registers) for the test's; the default comes back after."""
+    from flocks import audit
+
+    before = audit.get_sink()
+
+    def use(emit) -> None:
+        audit.register_sink(type("TestSink", (), {"emit": classmethod(lambda cls, event_type, payload: emit(event_type, payload))}))
+
+    yield use
+    audit.register_sink(before)
+
+
+@pytest.fixture
+def audit_events(audit_sink):
+    """The audit events the routes emit, as (event_type, payload)."""
+    events: list[tuple[str, dict]] = []
+
+    async def emit(event_type: str, payload: dict) -> None:
+        events.append((event_type, payload))
+
+    audit_sink(emit)
+    return events
+
+
+def _of(events, action: str) -> list[dict]:
+    return [payload for event_type, payload in events if event_type == f"plugin_access.{action}"]
+
+
+async def test_r13_changes_leave_audit_events(client, signed_in, audit_events):
+    signed_in("admin")
+    group = (await client.post("/api/plugin-access/groups", json={"name": "soc", "members": ["u-bob"]})).json()
+    created = _of(audit_events, "group_create")
+    assert len(created) == 1 and created[0]["resource"] == {"type": "user_group", "id": group["id"]}
+    assert (created[0]["actor_id"], created[0]["actor_name"], created[0]["members"]) == ("u-admin", "admin", ["u-bob"])
+
+    await client.put(f"/api/plugin-access/groups/{group['id']}", json={"members": ["u-carol"], "disabled": True})
+    updated = _of(audit_events, "group_update")[0]
+    assert (updated["members_added"], updated["members_removed"]) == (["u-carol"], ["u-bob"])
+    assert updated["changes"] == {"disabled": {"from": False, "to": True}}
+    # The page sends the name and the members back unchanged: only the description changed.
+    await client.put(f"/api/plugin-access/groups/{group['id']}", json={
+        "name": "soc", "description": "SOC 值班", "members": ["u-carol"],
+    })
+    described = _of(audit_events, "group_update")[1]
+    assert described["changes"] == {"description": {"from": "", "to": "SOC 值班"}}
+    assert "members_added" not in described and "members_removed" not in described
+
+    settings = await client.put("/api/plugin-access/settings", json={"new_plugin_default": "none", "members_can_discover": True})
+    assert settings.status_code == 200, settings.text
+    assert _of(audit_events, "settings_update")[0]["settings"]["new_plugin_default"] == "none"
+
+    # Grants: an owner's change applies, keeping the deny an admin set; a share with everyone waits.
+    signed_in("alice")
+    await _create_skill(client, "alice-notes")
+    await client.put("/api/plugin-access/plugins/skill/alice-notes", json={
+        "grants": [{"subject": {"kind": "user", "id": "u-bob"}, "level": "view"}],
+    })
+    signed_in("admin")
+    blocked = (await client.post("/api/plugin-access/groups", json={"name": "blocked"})).json()
+    bob_view = {"subject": {"kind": "user", "id": "u-bob"}, "level": "view"}
+    blocked_deny = {"subject": {"kind": "group", "id": blocked["id"]}, "level": "deny"}
+    await client.put("/api/plugin-access/plugins/skill/alice-notes", json={"grants": [bob_view, blocked_deny]})
+    signed_in("alice")
+    kept = await client.put("/api/plugin-access/plugins/skill/alice-notes", json={"grants": [bob_view]})
+    assert kept.json()["status"] == "applied", kept.text
+    shared = await client.put("/api/plugin-access/plugins/skill/alice-notes", json={
+        "grants": [{"subject": {"kind": "all"}, "level": "view"}], "note": "team",
+    })
+    grants = _of(audit_events, "grants_update")
+    assert [(g["outcome"], g["resource"]["id"], g["actor_id"]) for g in grants] == [
+        ("applied", "skill:alice-notes", "u-alice"), ("applied", "skill:alice-notes", "u-admin"),
+        ("applied", "skill:alice-notes", "u-alice"), ("pending", "skill:alice-notes", "u-alice"),
+    ]
+    assert (grants[2]["requested_grants"], grants[2]["grants"]) == ([bob_view], [bob_view, blocked_deny])
+    assert grants[3]["request_id"] == shared.json()["request"]["id"]
+    assert "grants" not in grants[3]  # nothing changed yet: the proposal is what waits
+    assert grants[3]["proposed_grants"] == [{"subject": {"kind": "all", "id": ""}, "level": "view"}, blocked_deny]
+
+    signed_in("admin")
+    share_id = shared.json()["request"]["id"]
+    await client.post(f"/api/plugin-access/requests/{share_id}/approve", json={"note": "ok"})
+    approved = _of(audit_events, "request_approve")[0]
+    assert (approved["request_id"], approved["request_kind"], approved["request_status"]) == (share_id, "share", "approved")
+    assert (approved["requester_id"], approved["plugin"], approved["actor_id"]) == ("u-alice", "skill:alice-notes", "u-admin")
+
+    # A use request, approved; another rejected; a third cancelled by its requester.
+    signed_in("bob")
+    asked = (await client.post("/api/plugin-access/plugins/skill/alice-notes/request-use", json={"note": "pls"})).json()
+    assert _of(audit_events, "request_use")[0]["request_id"] == asked["id"]
+    signed_in("admin")
+    await client.post(f"/api/plugin-access/requests/{asked['id']}/approve", json={})
+    assert [e["request_status"] for e in _of(audit_events, "request_approve")] == ["approved", "approved"]
+
+    signed_in("carol")
+    asked = (await client.post("/api/plugin-access/plugins/skill/alice-notes/request-use", json={})).json()
+    signed_in("admin")
+    await client.post(f"/api/plugin-access/requests/{asked['id']}/reject", json={"note": "no"})
+    rejected = _of(audit_events, "request_reject")[0]
+    assert (rejected["request_status"], rejected["decision_note"], rejected["requester_id"]) == ("rejected", "no", "u-carol")
+    signed_in("carol")
+    asked = (await client.post("/api/plugin-access/plugins/skill/alice-notes/request-use", json={})).json()
+    await client.post(f"/api/plugin-access/requests/{asked['id']}/cancel")
+    assert _of(audit_events, "request_cancel")[0]["request_status"] == "cancelled"
+
+    # Ownership: a transfer offered, a batch grant, a hand-over.
+    signed_in("alice")
+    offer = (await client.post("/api/plugin-access/plugins/skill/alice-notes/transfer", json={"to": "u-bob"})).json()
+    transfer = _of(audit_events, "request_transfer")[0]
+    assert (transfer["request_id"], transfer["target_user_id"]) == (offer["id"], "u-bob")
+
+    signed_in("admin")
+    batch = await client.post("/api/plugin-access/batch", json={
+        "plugins": [{"type": "skill", "id": "alice-notes"}], "subject": {"kind": "user", "id": "u-carol"}, "level": "use",
+    })
+    assert batch.status_code == 200, batch.text
+    assert set(batch.json()) == {"changed", "skipped"}  # the response stays as it was
+    batched = _of(audit_events, "grants_batch")[0]
+    assert batched["applied"] == [{"plugin": "skill:alice-notes", "level": "use"}]
+    assert batched["grant_subject"] == {"kind": "user", "id": "u-carol"}
+    assert "subject" not in batched  # the trail reads that key as who acted
+    # 可编辑 on an official plugin is lowered to 可使用: the trail says 可使用.
+    await client.post("/api/plugin-access/batch", json={
+        "plugins": [{"type": "workflow", "id": "wf-official"}], "subject": {"kind": "user", "id": "u-bob"}, "level": "edit",
+    })
+    lowered = _of(audit_events, "grants_batch")[1]
+    assert (lowered["requested_level"], lowered["applied"]) == ("edit", [{"plugin": "workflow:wf-official", "level": "use"}])
+
+    moved = (await client.post("/api/plugin-access/users/u-alice/handoff", json={"to": "u-carol"})).json()
+    handoff = _of(audit_events, "handoff")[0]
+    assert handoff["resource"] == {"type": "user", "id": "u-alice"}
+    assert (handoff["to_user_id"], handoff["moved"]) == ("u-carol", moved["moved"])
+
+    await client.delete(f"/api/plugin-access/groups/{group['id']}")
+    deleted = _of(audit_events, "group_delete")[0]
+    assert (deleted["group_name"], deleted["resource"]["id"]) == ("soc", group["id"])
+    assert all(payload["ip"] for _, payload in audit_events)
+
+
+async def test_r13_a_big_batch_stays_whole_and_skipped_plugins_tell_no_grants(client, signed_in, audit_events):
+    """Flocks Pro's audit bridge cuts one detail value past 4096 characters: a long list is split."""
+    signed_in("alice")
+    await _create_skill(client, "alice-private")  # shared with nobody: the admin may not manage it
+    signed_in("admin")
+    ids = [f"triage-skill-{index:03d}" for index in range(100)]
+    batch = await client.post("/api/plugin-access/batch", json={
+        "plugins": [{"type": "skill", "id": plugin_id} for plugin_id in ids + ["alice-private"]],
+        "subject": {"kind": "user", "id": "u-carol"}, "level": "use",
+    })
+    assert batch.status_code == 200 and batch.json()["changed"] == 100, batch.text
+    event = _of(audit_events, "grants_batch")[0]
+    parts = sorted((key for key in event if key == "applied" or key.startswith("applied_")), key=lambda k: (len(k), k))
+    assert len(parts) > 1
+    assert all(len(json.dumps(event[key], ensure_ascii=False)) <= 4096 for key in event)
+    applied = [item for key in parts for item in event[key]]
+    assert applied == [{"plugin": f"skill:{plugin_id}", "level": "use"} for plugin_id in ids]
+    assert [item["id"] for item in event["skipped"]] == ["alice-private"]
+
+
+async def test_r13_an_unreadable_store_after_the_change_keeps_it(client, signed_in, audit_events, monkeypatch):
+    """The audit reads the rules again after a change: if that fails, the change still stands."""
+    from flocks.plugin_access.store import AccessStore
+
+    signed_in("admin")
+    mutate, state = AccessStore.mutate.__func__, AccessStore.state.__func__
+    changed = {"done": False}
+
+    async def mutate_then_break(cls, change):
+        result = await mutate(cls, change)
+        changed["done"] = True
+        return result
+
+    async def state_after(cls, *, fresh: bool = False):
+        if changed["done"] and fresh:
+            raise RuntimeError("storage gone")
+        return await state(cls, fresh=fresh)
+
+    monkeypatch.setattr(AccessStore, "mutate", classmethod(mutate_then_break))
+    monkeypatch.setattr(AccessStore, "state", classmethod(state_after))
+    single = await client.put("/api/plugin-access/plugins/skill/solo", json={
+        "grants": [{"subject": {"kind": "user", "id": "u-bob"}, "level": "use"}],
+    })
+    assert single.status_code == 200 and single.json()["status"] == "applied", single.text
+    changed["done"] = False
+    batch = await client.post("/api/plugin-access/batch", json={
+        "plugins": [{"type": "skill", "id": "solo-2"}], "subject": {"kind": "user", "id": "u-bob"}, "level": "use",
+    })
+    assert batch.status_code == 200 and batch.json()["changed"] == 1, batch.text
+    single_event, = _of(audit_events, "grants_update")
+    batch_event, = _of(audit_events, "grants_batch")
+    assert "grants" not in single_event and single_event["requested_grants"]
+    assert "applied" not in batch_event and batch_event["changed"] == 1
+
+
+async def test_r13_refusals_leave_none_and_a_failing_sink_keeps_the_change(client, signed_in, audit_sink):
+    events: list[str] = []
+
+    async def failing(event_type: str, payload: dict) -> None:
+        events.append(event_type)
+        raise RuntimeError("audit store down")
+
+    audit_sink(failing)
+    signed_in("bob")
+    refused = await client.post("/api/plugin-access/groups", json={"name": "mine"})
+    assert refused.status_code == 403 and events == []
+
+    signed_in("admin")
+    created = await client.post("/api/plugin-access/groups", json={"name": "soc"})
+    assert created.status_code == 200, created.text
+    assert events == ["plugin_access.group_create"]
+    assert any(group["name"] == "soc" for group in (await client.get("/api/plugin-access/groups")).json())
+
+
+async def test_r14_hub_lists_plugins_made_before_the_rules(client, signed_in, monkeypatch, tmp_path):
     from flocks.plugin_access import resolve
 
     project = tmp_path / "project"

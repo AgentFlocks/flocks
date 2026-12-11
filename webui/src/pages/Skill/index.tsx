@@ -24,7 +24,7 @@ import {
   usePersonalCreateLabel,
   usePluginEditBlock,
 } from '@/components/pluginAccess/PluginAccessSummaries';
-import { usePluginAccessStatus } from '@/hooks/usePluginAccessStatus';
+import { notifyPluginAccessChanged, usePluginAccessStatus } from '@/hooks/usePluginAccessStatus';
 import PageHeader from '@/components/common/PageHeader';
 import LoadingSpinner from '@/components/common/LoadingSpinner';
 import EmptyState from '@/components/common/EmptyState';
@@ -245,6 +245,8 @@ export default function SkillPage() {
     if (refreshing) return;
     try {
       setRefreshing(true);
+      // The cards' access too: a request decided elsewhere shows once the page is refreshed.
+      notifyPluginAccessChanged();
       // Ensure a minimum spin duration so the animation is clearly visible
       const [ok] = await Promise.all([
         refreshSkillsAndFetch({ silent: true, invalidateOnError: true, force: true }),

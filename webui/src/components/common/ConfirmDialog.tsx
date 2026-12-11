@@ -13,13 +13,14 @@ interface ConfirmOptions {
 }
 
 interface ConfirmContextType {
-  confirm: (options: ConfirmOptions) => Promise<boolean>;
+  /** `signal`: abort it to withdraw the question (the dialog closes, the answer is false). */
+  confirm: (options: ConfirmOptions, signal?: AbortSignal) => Promise<boolean>;
 }
 
 const ConfirmContext = createContext<ConfirmContextType | null>(null);
 
 // The mounted provider, so plain helpers outside React can use the product dialog too.
-let activeConfirm: ((options: ConfirmOptions) => Promise<boolean>) | null = null;
+let activeConfirm: ((options: ConfirmOptions, signal?: AbortSignal) => Promise<boolean>) | null = null;
 
 export function useConfirm() {
   const ctx = useContext(ConfirmContext);
@@ -27,9 +28,14 @@ export function useConfirm() {
   return ctx.confirm;
 }
 
-/** Ask through the mounted product dialog; without a ConfirmProvider fall back to the browser prompt. */
-export function requestConfirm(options: ConfirmOptions): Promise<boolean> {
-  if (activeConfirm) return activeConfirm(options);
+/**
+ * Ask through the mounted product dialog; without a ConfirmProvider fall back to the browser prompt.
+ * `signal`: abort it to withdraw the question (a page that asked and is gone): the dialog closes
+ * and the answer is false.
+ */
+export function requestConfirm(options: ConfirmOptions, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (activeConfirm) return activeConfirm(options, signal);
   return Promise.resolve(window.confirm([options.title, options.description].filter(Boolean).join('\n')));
 }
 
@@ -45,12 +51,32 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 
   const { t } = useTranslation('common');
 
-  const confirm = useCallback((options: ConfirmOptions): Promise<boolean> => {
+  const confirm = useCallback((options: ConfirmOptions, signal?: AbortSignal): Promise<boolean> => {
     return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve(false);
+        return;
+      }
+      // Answered once: the first of an answer and a withdrawal wins.
+      let settled = false;
+      const settle = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', withdraw);
+        resolve(value);
+      };
+      // Withdrawn by the asker: answered false at once (even with no provider left to
+      // update), and this question closes (not one asked after it).
+      function withdraw() {
+        settle(false);
+        setState((current) => (current === entry ? null : current));
+      }
+      const entry = { options, resolve: settle };
+      signal?.addEventListener('abort', withdraw, { once: true });
       setState((current) => {
         // A newer request replaces an unanswered one; the older caller gets "cancel".
         current?.resolve(false);
-        return { options, resolve };
+        return entry;
       });
     });
   }, []);

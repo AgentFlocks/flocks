@@ -23,6 +23,7 @@ from fastapi.responses import StreamingResponse
 
 from flocks.auth.context import API_TOKEN_SERVICE_USER_ID, get_current_auth_user
 from flocks.server.auth import require_user
+from flocks.server.session_watch import SessionWatch, identity_of, session_to_watch
 from flocks.utils.log import Log
 from flocks.utils.id import Identifier
 
@@ -673,11 +674,16 @@ async def publish_runtime_event(runtime_type: str, properties: dict = None, dire
     await broadcaster.publish(create_runtime_event(runtime_type, properties))
 
 
+#: Seconds without an event before the stream sends a heartbeat.
+HEARTBEAT_SECONDS = 30.0
+
+
 async def sse_generator(
     queue: EventQueue,
     request: Request,
     directory: str = None,
     *,
+    user: Optional["AuthUser"],
     text_delta: bool = False,
 ) -> AsyncGenerator[str, None]:
     """
@@ -692,29 +698,52 @@ async def sse_generator(
     ``text_delta`` sends streamed text as appends (see ``TextDeltaEncoder``);
     only clients that ask for it get that shape.
     """
+    # A stream opened with a browser session ends with it (signed out, replaced,
+    # timed out) or once the account is no longer what it subscribed as: ``user``
+    # is who the queue was subscribed for (its events are chosen by that), so
+    # every entry passes it. The page then asks who is signed in.
+    session_id = session_to_watch(request, user)
+    watch = SessionWatch(session_id, identity=identity_of(user)) if session_id else None
+    ended = f"data: {json.dumps(create_event('server.session_ended', {}))}\n\n"
+    loop = asyncio.get_running_loop()
     encoder = TextDeltaEncoder() if text_delta else None
     try:
         # Send initial connection event in direct Event format
         init_event = create_event("server.connected", {})
         yield f"data: {json.dumps(init_event)}\n\n"
-        
+        heartbeat_at = loop.time() + HEARTBEAT_SECONDS
+
         while True:
             # Check if client disconnected
             if await request.is_disconnected():
                 break
-            
+            if watch is not None and await watch.ended():
+                yield ended
+                break
+
+            # Wait for an event, no longer than the heartbeat or the next check is due.
+            wait = heartbeat_at - loop.time()
+            if watch is not None:
+                wait = min(wait, watch.due_in())
             try:
-                # Wait for event with timeout
                 # Events from publish_event are already in direct Event format
-                event = await asyncio.wait_for(queue.get(), timeout=30.0)
-                payload = encoder.encode(event) if encoder is not None else event
-                yield f"data: {json.dumps(payload)}\n\n"
-                if event.get("type") == "server.shutting_down":
-                    break
+                event = await asyncio.wait_for(queue.get(), timeout=max(wait, 0.01))
             except asyncio.TimeoutError:
-                # Send heartbeat in direct Event format (matches Flocks)
-                heartbeat = create_event("server.heartbeat", {})
-                yield f"data: {json.dumps(heartbeat)}\n\n"
+                if loop.time() >= heartbeat_at:
+                    # Send heartbeat in direct Event format (matches Flocks)
+                    heartbeat = create_event("server.heartbeat", {})
+                    yield f"data: {json.dumps(heartbeat)}\n\n"
+                    heartbeat_at = loop.time() + HEARTBEAT_SECONDS
+                continue
+            # A check that fell due while waiting comes before the event.
+            if watch is not None and await watch.ended():
+                yield ended
+                break
+            payload = encoder.encode(event) if encoder is not None else event
+            yield f"data: {json.dumps(payload)}\n\n"
+            heartbeat_at = loop.time() + HEARTBEAT_SECONDS
+            if event.get("type") == "server.shutting_down":
+                break
     except asyncio.CancelledError:
         pass
     finally:
@@ -743,7 +772,7 @@ async def subscribe_events(request: Request):
     })
     
     return StreamingResponse(
-        sse_generator(queue, request, text_delta=text_delta),
+        sse_generator(queue, request, user=user, text_delta=text_delta),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

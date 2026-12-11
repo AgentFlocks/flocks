@@ -1026,7 +1026,7 @@ export default function HubPage() {
     />
   );
   const foldedFilterCount = (accessOn
-    ? [ownershipFilter, typeFilter, useCaseFilter, tagFilter, accessAdmin ? subjectFilter : '']
+    ? [ownershipFilter, typeFilter, useCaseFilter, tagFilter]
     : [useCaseFilter, tagFilter, stateFilter]
   ).filter(Boolean).length;
 
@@ -1082,8 +1082,9 @@ export default function HubPage() {
             activeCount={activeFilterCount}
             onClear={resetFacetFilters}
             t={accessT}
-            main={<>{levelRow}{stateRow}</>}
-            folded={<>{ownershipRow}{typeRow}{useCaseRow}{tagRow}{accessAdmin && subjectRow}</>}
+            // Who may do what stays in sight (权限, 状态, and to admins 授权对象); what the plugins are folds.
+            main={<>{levelRow}{stateRow}{accessAdmin && subjectRow}</>}
+            folded={<>{ownershipRow}{typeRow}{useCaseRow}{tagRow}</>}
           />
         ) : (
         <div className="rounded-xl border border-gray-200 bg-gradient-to-r from-slate-50 via-white to-white shadow-sm overflow-hidden">
@@ -1321,8 +1322,8 @@ export default function HubPage() {
 }
 
 /**
- * The plugin rules' filter card (the v0.5 prototype's .hub-filter-card): 权限 and
- * 状态 always shown, the rest folded under 更多筛选, 清空（N） on the right.
+ * The plugin rules' filter card (the v0.5 prototype's .hub-filter-card): 权限, 状态 and
+ * (to admins) 授权对象 always shown, the rest folded under 更多筛选, 清空（N） on the right.
  */
 function AccessFilterCard({ open, onToggle, foldedCount, activeCount, onClear, t, main, folded }: {
   open: boolean;

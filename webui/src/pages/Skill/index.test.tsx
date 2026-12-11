@@ -96,12 +96,14 @@ vi.mock('./SkillSheet', () => ({ default: () => <div data-testid="skill-sheet" /
 
 // The plugin rules: off unless a test turns them on (their summaries have tests of their own).
 const access = vi.hoisted(() => ({ current: { enabled: false, isAdmin: true, pending: 0 } }));
+const summariesMock = vi.hoisted(() => vi.fn(async () => ({ data: { enabled: true, items: {} } })));
 vi.mock('@/hooks/usePluginAccessStatus', () => ({
   PLUGIN_ACCESS_CHANGED_EVENT: 'flocks:plugin-access-changed',
+  notifyPluginAccessChanged: () => window.dispatchEvent(new Event('flocks:plugin-access-changed')),
   usePluginAccessStatus: () => access.current,
 }));
 vi.mock('@/api/pluginAccess', () => ({
-  pluginAccessAPI: { summaries: vi.fn(async () => ({ data: { enabled: true, items: {} } })) },
+  pluginAccessAPI: { summaries: summariesMock },
 }));
 
 describe('SkillPage', () => {
@@ -280,6 +282,18 @@ describe('SkillPage', () => {
     render(<MemoryRouter><SkillPage /></MemoryRouter>);
     await screen.findByText('ndr-alert-analysis');
     expect(screen.getAllByRole('columnheader').length).toBeGreaterThan(0);
+  });
+
+  it("re-reads the cards' access with the list when the page is refreshed (a request decided meanwhile shows)", async () => {
+    access.current = { enabled: true, isAdmin: false, pending: 0 };
+    statusMock.mockResolvedValue({ data: [makeSkill('ndr-alert-analysis')] });
+    render(<MemoryRouter><SkillPage /></MemoryRouter>);
+    expect(await screen.findByTestId('skill-card-ndr-alert-analysis')).toBeInTheDocument();
+    await waitFor(() => expect(summariesMock).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: 'refresh' }));
+    await waitFor(() => expect(summariesMock).toHaveBeenCalledTimes(2));
+    expect(summariesMock).toHaveBeenLastCalledWith('skill', ['ndr-alert-analysis']);
+    await waitFor(() => expect(refreshMock).toHaveBeenCalledTimes(1));
   });
 
   it('shows the state top-right and switches it from the card action bar', async () => {

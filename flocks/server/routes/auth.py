@@ -15,6 +15,9 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
+from flocks.auth.context import LoginContext, reset_current_login_context, set_current_login_context
+from flocks.auth.errors import LoginLocked, SessionLimitReached
+from flocks.server.client_address import request_client_ip
 from flocks.auth.service import AuthService, TEMP_PASSWORD_TTL_HOURS
 from flocks.console.login import ConsoleLoginService
 from flocks.utils.log import Log
@@ -180,14 +183,33 @@ _login_rate_limiter = _LoginRateLimiter()
 
 
 def _request_ip(request: Request) -> str | None:
-    return getattr(getattr(request, "client", None), "host", None)
+    # Behind a trusted proxy (FLOCKS_TRUSTED_PROXIES), the forwarded client address.
+    return request_client_ip(request)
 
 
-def _raise_login_rate_limited(retry_after: int) -> None:
+def _raise_login_rate_limited(retry_after: int, message: str | None = None) -> None:
     raise HTTPException(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        detail="登录失败次数过多，请稍后再试",
+        detail=message or "登录失败次数过多，请稍后再试",
         headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _backend_counts_attempts() -> bool:
+    """Whether the account backend counts failed sign-ins itself (across machines, by its own policy).
+
+    It then refuses with ``LoginLocked``; this process's limiter stands aside
+    rather than lock by numbers the backend's policy does not use.
+    """
+    get_backend = getattr(AuthService, "get_backend", None)
+    backend = get_backend() if callable(get_backend) else AuthService
+    return bool(getattr(backend, "manages_login_attempts", False))
+
+
+def _raise_session_limit(message: str, sessions_to_end: int = 1) -> None:
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"code": SessionLimitReached.code, "message": message, "sessions_to_end": sessions_to_end},
     )
 
 
@@ -247,6 +269,11 @@ class BootstrapAdminRequest(BaseModel):
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=128)
+    #: The person agreed to end the account's oldest session (the account was at its session limit).
+    replace_oldest_session: bool = False
+    #: How many of the oldest sessions the person agreed to end (the number the 409 named; 0: one).
+    #: As large as a backend may name (an account with many sessions when its limit was lowered).
+    sessions_to_end: int = Field(0, ge=0, le=2**31 - 1)
 
 
 class MeResponse(BaseModel):
@@ -255,18 +282,27 @@ class MeResponse(BaseModel):
     role: str
     status: str
     must_reset_password: bool
+    #: Why the password must be changed first: temporary, first_login, expired
+    #: (an account backend's word; None when it gives none).
+    password_change_reason: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
     last_login_at: str | None = None
 
 
-def _to_me_response(user) -> MeResponse:
+def _to_me_response(user, signed_in=None) -> MeResponse:
+    """The account; with ``signed_in`` (who the request's session signs in),
+    what that session must do first as well: a password policy may ask a
+    session to change the password where the account itself does not."""
+    must_reset = bool(user.must_reset_password or getattr(signed_in, "must_reset_password", False))
+    reason = getattr(signed_in, "password_change_reason", None) or getattr(user, "password_change_reason", None)
     return MeResponse(
         id=user.id,
         username=user.username,
         role=user.role,
         status=user.status,
-        must_reset_password=user.must_reset_password,
+        must_reset_password=must_reset,
+        password_change_reason=reason if must_reset else None,
         created_at=getattr(user, "created_at", None),
         updated_at=getattr(user, "updated_at", None),
         last_login_at=getattr(user, "last_login_at", None),
@@ -392,25 +428,59 @@ async def bootstrap_admin(payload: BootstrapAdminRequest, response: Response, re
 @router.post("/login", response_model=MeResponse, summary="登录本地账号")
 async def login(payload: LoginRequest, response: Response, request: Request) -> MeResponse:
     ip = _request_ip(request)
-    retry_after = _login_rate_limiter.check(username=payload.username, ip=ip)
-    if retry_after is not None:
+    limited_here = not _backend_counts_attempts()
+    if limited_here:
+        retry_after = _login_rate_limiter.check(username=payload.username, ip=ip)
+        if retry_after is not None:
+            await _emit_auth_audit(
+                "account.login_rate_limited",
+                {
+                    "username": payload.username,
+                    "ip": ip,
+                    "retry_after": retry_after,
+                },
+            )
+            _raise_login_rate_limited(retry_after)
+
+    try:
+        # The context is the backend's to read during this call only (not the audit's after it).
+        token = set_current_login_context(
+            LoginContext(
+                client_ip=ip,
+                replace_oldest_session=payload.replace_oldest_session,
+                sessions_to_end=payload.sessions_to_end,
+            ),
+        )
+        try:
+            user, session_id = await AuthService.login(
+                payload.username,
+                payload.password,
+            )
+        finally:
+            reset_current_login_context(token)
+    except LoginLocked as exc:
         await _emit_auth_audit(
             "account.login_rate_limited",
             {
                 "username": payload.username,
                 "ip": ip,
-                "retry_after": retry_after,
+                "retry_after": exc.retry_after,
             },
         )
-        _raise_login_rate_limited(retry_after)
-
-    try:
-        user, session_id = await AuthService.login(
-            payload.username,
-            payload.password,
+        _raise_login_rate_limited(exc.retry_after, str(exc))
+    except SessionLimitReached as exc:
+        await _emit_auth_audit(
+            "account.login_failed",
+            {
+                "username": payload.username,
+                "reason": exc.code,
+                "ip": ip,
+                "status": status.HTTP_409_CONFLICT,
+            },
         )
+        _raise_session_limit(str(exc), exc.sessions_to_end)
     except ValueError as exc:
-        retry_after = _login_rate_limiter.record_failure(username=payload.username, ip=ip)
+        retry_after = _login_rate_limiter.record_failure(username=payload.username, ip=ip) if limited_here else None
         await _emit_auth_audit(
             "account.login_failed",
             {
@@ -423,7 +493,8 @@ async def login(payload: LoginRequest, response: Response, request: Request) -> 
             _raise_login_rate_limited(retry_after)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    _login_rate_limiter.record_success(username=payload.username, ip=ip)
+    if limited_here:
+        _login_rate_limiter.record_success(username=payload.username, ip=ip)
     if user.role == "admin":
         await _adopt_legacy_sessions(user.id)
     set_session_cookie(response, session_id, secure=should_use_secure_cookie(request))
@@ -458,6 +529,23 @@ async def console_login_start(request: Request, return_to: str | None = None) ->
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=_CONSOLE_UPSTREAM_ERROR) from exc
 
 
+@router.post("/activity", status_code=status.HTTP_204_NO_CONTENT, summary="记录会话在用")
+async def record_activity(request: Request) -> Response:
+    """The person did something on the page: an account backend with an idle
+    timeout counts from here (not from requests a page sends by itself)."""
+    require_user(request)
+    session_id = (request.cookies.get("flocks_session") or "").strip()
+    get_backend = getattr(AuthService, "get_backend", None)
+    backend = get_backend() if callable(get_backend) else AuthService
+    record = getattr(backend, "record_activity", None)
+    if session_id and callable(record):
+        try:
+            await record(session_id)
+        except Exception as exc:  # noqa: BLE001 - a missed beat is not the page's problem
+            log.warn("auth.activity.failed", {"error": str(exc)})
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.post("/logout", summary="退出登录")
 async def logout(response: Response, request: Request) -> dict:
     user = require_user(request)
@@ -485,7 +573,7 @@ async def logout(response: Response, request: Request) -> dict:
 async def me(request: Request) -> MeResponse:
     user = require_user(request)
     full_user = await AuthService.get_user_by_id(user.id)
-    return _to_me_response(full_user or user)
+    return _to_me_response(full_user or user, signed_in=user)
 
 
 @router.post("/console-login/finish", response_model=ConsoleLoginFinishResponse, summary="完成 console 云账号登录 exchange")
@@ -563,6 +651,36 @@ async def console_login_logout(request: Request) -> dict:
     return {"success": True}
 
 
+class PasswordRulesResponse(BaseModel):
+    """What a new password must be. Without an account backend that says
+    more, the runtime's own rule: eight characters at least."""
+
+    #: Within what a new password can be (ChangePasswordRequest takes 8 to 128):
+    #: a backend's answer outside that falls back to the runtime's own rule.
+    min_length: int = Field(8, ge=8, le=128)
+    require_lower: bool = False
+    require_digit: bool = False
+    require_upper: bool = False
+    require_special: bool = False
+
+
+@router.get("/password-rules", response_model=PasswordRulesResponse, summary="新密码的要求")
+async def password_rules(request: Request) -> PasswordRulesResponse:
+    """For the forced-change page and the password forms (a session that must
+    change its password may ask too)."""
+    require_user(request)
+    get_backend = getattr(AuthService, "get_backend", None)
+    backend = get_backend() if callable(get_backend) else AuthService
+    rules = getattr(backend, "password_rules", None)
+    if not callable(rules):
+        return PasswordRulesResponse()
+    try:
+        return PasswordRulesResponse(**(await rules()))
+    except Exception as exc:  # noqa: BLE001 - the backend still checks every password it is given
+        log.warn("auth.password_rules.failed", {"error": str(exc)})
+        return PasswordRulesResponse()
+
+
 @router.post("/change-password", summary="修改当前用户密码")
 async def change_password(payload: ChangePasswordRequest, response: Response, request: Request) -> dict:
     user = require_user(request)
@@ -583,20 +701,34 @@ async def change_password(payload: ChangePasswordRequest, response: Response, re
 
 
 async def require_current_password(request: Request, current_password: str) -> None:
-    """Reauthenticate the acting local account, sharing limits across reset routes."""
+    """Reauthenticate the acting local account, sharing limits across reset routes.
+
+    Counted as a sign-in is: an account backend that counts failed sign-ins
+    itself checks the password under its own lockout (the request's address
+    in the login context) and refuses with ``LoginLocked``; this process's
+    limiter then stands aside.
+    """
     user = require_user(request)
     ip = _request_ip(request)
-    retry_after = _login_rate_limiter.check(username=user.username, ip=ip)
-    if retry_after is not None:
-        _raise_login_rate_limited(retry_after)
+    limited_here = not _backend_counts_attempts()
+    if limited_here:
+        retry_after = _login_rate_limiter.check(username=user.username, ip=ip)
+        if retry_after is not None:
+            _raise_login_rate_limited(retry_after)
+    token = set_current_login_context(LoginContext(client_ip=ip))
     try:
         await AuthService.verify_current_password(user, current_password=current_password)
+    except LoginLocked as exc:
+        _raise_login_rate_limited(exc.retry_after, str(exc))
     except ValueError as exc:
-        retry_after = _login_rate_limiter.record_failure(username=user.username, ip=ip)
+        retry_after = _login_rate_limiter.record_failure(username=user.username, ip=ip) if limited_here else None
         if retry_after is not None:
             _raise_login_rate_limited(retry_after)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    _login_rate_limiter.record_success(username=user.username, ip=ip)
+    finally:
+        reset_current_login_context(token)
+    if limited_here:
+        _login_rate_limiter.record_success(username=user.username, ip=ip)
 
 
 @router.post("/reset-password", response_model=ResetOwnPasswordResponse, summary="重置当前用户密码")

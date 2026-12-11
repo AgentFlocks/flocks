@@ -1,3 +1,5 @@
+import type { LocalUser } from '@/api/auth';
+import type { LoginOptions } from '@/contexts/authState';
 import type { ReleaseUpdateSource } from '@/utils/releaseUpdate';
 import type { ComponentType } from 'react';
 import type { MessagePart } from '@/types';
@@ -177,11 +179,73 @@ export interface ExtensionI18nResources {
   [language: string]: { [namespace: string]: ExtensionI18nResource };
 }
 
+interface ExtensionLoginMethodBase {
+  /** One id among all the login methods, of either kind. */
+  id: string;
+  /** Tab or button label, in namespace `ns` (default `auth`). */
+  labelKey: string;
+  ns?: string;
+  order?: number;
+  /** Offered while this resolves true (asked once when the page opens; a rejection counts as false). */
+  available: () => Promise<boolean>;
+}
+
+/**
+ * A way of signing in beside the local account, with an account name and a
+ * password: the login page offers it as a tab. `login` signs in and resolves
+ * to the account, its session cookie set by the server; a rejection carries
+ * the message to show, as the local sign-in's does. A 409 whose message is
+ * `{ code: 'session_limit', message, sessions_to_end }` makes the page ask the
+ * person whether to end the account's oldest sessions (`sessions_to_end` of
+ * them), and sign in again with `options.replaceOldestSession` and
+ * `options.sessionsToEnd` (that number) when they agree; a method sends both
+ * on, and a backend that would now have to end more answers 409 again.
+ */
+export interface ExtensionFormLoginMethod extends ExtensionLoginMethodBase {
+  kind?: 'form';
+  /** The account field's label and placeholder; the local ones when unset. */
+  usernameLabelKey?: string;
+  usernamePlaceholderKey?: string;
+  /** A line under the form, such as where to get an account. */
+  hintKey?: string;
+  login: (username: string, password: string, options?: LoginOptions) => Promise<LocalUser>;
+}
+
+/**
+ * A way of signing in on another site: the login page offers it as a button
+ * under the form, which sends the browser to `redirectUrl(returnTo)` (a page
+ * of this site's to go to once signed in). The backend sends the browser
+ * back: signed in (its session cookie set), to that page; otherwise to the
+ * login page with `login_method=<id>` and either
+ * - `login_error=<code>`: the page shows `<errorKeyPrefix><code>` (namespace
+ *   `ns`, given `method`: the method's name), or a general message when it has
+ *   none for the code;
+ * - `login_pending=session_limit&sessions_to_end=<n>`: the account is at its
+ *   session limit. The page asks the person, as for a tab's sign-in, and calls
+ *   `resume({ replaceOldestSession: true, sessionsToEnd })` when they agree:
+ *   it resolves to the account or rejects as `login` does (a 409
+ *   `session_limit` asks again).
+ */
+export interface ExtensionRedirectLoginMethod extends ExtensionLoginMethodBase {
+  kind: 'redirect';
+  /** The method's name in messages (such as the platform's); the label when unset. */
+  nameKey?: string;
+  /** Drawn before the label. */
+  icon?: ComponentType<{ className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }>;
+  redirectUrl: (returnTo: string) => string;
+  errorKeyPrefix?: string;
+  resume?: (options: LoginOptions) => Promise<LocalUser>;
+}
+
+export type ExtensionLoginMethod = ExtensionFormLoginMethod | ExtensionRedirectLoginMethod;
+
 export interface WebUIExtensionRegistry {
   routes: ExtensionRoute[];
   navItems: ExtensionNavItem[];
   settingsSections: ExtensionSettingsSection[];
   slots: ExtensionSlotComponent[];
+  /** Ways of signing in beside the local account (login page tabs, and buttons for another site's sign-in). */
+  loginMethods?: ExtensionLoginMethod[];
   /** Cards chat conversations draw for this extension's tools. */
   chatToolCards?: ExtensionChatToolCard[];
   /**
@@ -244,6 +308,7 @@ const registry: WebUIExtensionRegistry = {
     },
   ],
   slots: [],
+  loginMethods: [],
   i18n: {
     // The labels are drawn before any page chunk loads: plain objects into `nav`.
     'en-US': {
