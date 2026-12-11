@@ -45,7 +45,12 @@ vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ user: { id: 'u-1', 
 vi.mock('@/components/common/Toast', () => ({ useToast: () => ({ error: vi.fn(), success: vi.fn() }) }));
 vi.mock('@/components/common/LoadingSpinner', () => ({ default: () => <div>loading</div> }));
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ i18n: { language: 'en-US' }, t: (key: string) => key, ready: true }),
+  // A count shows after the key (更多筛选（已选 N）, 清空（N）): the counts can be checked.
+  useTranslation: () => ({
+    i18n: { language: 'en-US' },
+    t: (key: string, options?: { count?: number }) => (options?.count === undefined ? key : `${key} ${options.count}`),
+    ready: true,
+  }),
 }));
 // The drawer and dialogs have their own specs; here only what the page hands them.
 vi.mock('@/components/pluginAccess/PluginDrawer', () => ({
@@ -186,7 +191,7 @@ describe('HubPage with plugin access rules', () => {
     expect(screen.getByRole('button', { name: 'Can edit 1' })).toHaveClass('text-red-600');
   });
 
-  it('folds 归属, type, use case, tag and 授权对象 under 更多筛选 and counts what is picked there', async () => {
+  it('shows 授权对象 beside 权限 and 状态, folds 归属, type, use case and tag under 更多筛选 and counts what is picked there', async () => {
     hubAPI.catalogPage.mockResolvedValue({
       data: {
         items: [managed], total: 1, offset: 0, limit: 25,
@@ -196,24 +201,36 @@ describe('HubPage with plugin access rules', () => {
     renderHub();
     await screen.findByText('Alpha');
 
+    // 授权对象 is one of the permission rows: shown without opening 更多筛选.
     expect(screen.getByTestId('folded-filter-count')).toHaveTextContent('hub.moreFilters');
     expect(screen.queryByRole('button', { name: /hub.official/ })).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /hub.moreFilters/ }));
-    expect(screen.getByTestId('folded-filter-count')).toHaveTextContent('hub.lessFilters');
-    expect(screen.getByRole('button', { name: 'hub.personal 2' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'roles.short.all 3' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'roles.member 0' })).toBeInTheDocument();
     expect(await screen.findByRole('button', { name: 'Analysts 1' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'hub.notOpened 4' })).toBeInTheDocument();
-
-    await userEvent.click(screen.getByRole('button', { name: 'hub.personal 2' }));
-    await waitFor(() => expect(hubAPI.catalogPage).toHaveBeenLastCalledWith(expect.objectContaining({ ownership: 'personal' })));
     await userEvent.click(screen.getByRole('button', { name: 'Analysts 1' }));
     await waitFor(() => expect(hubAPI.catalogPage).toHaveBeenLastCalledWith(expect.objectContaining({ subject: 'group:g1' })));
-    await userEvent.click(screen.getByRole('button', { name: /hub.lessFilters/ }));
-    expect(screen.getByTestId('folded-filter-count')).toHaveTextContent('hub.moreFiltersPicked');
+    // Picked in sight: not counted as folded, but cleared with the rest.
+    expect(screen.getByTestId('folded-filter-count')).toHaveTextContent(/^hub\.moreFilters$/);
+    expect(screen.getByRole('button', { name: 'hub.clear 1' })).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: 'hub.clear' }));
+    await userEvent.click(screen.getByRole('button', { name: /hub.moreFilters/ }));
+    expect(screen.getByTestId('folded-filter-count')).toHaveTextContent('hub.lessFilters');
+    expect(screen.getByRole('button', { name: 'hub.personal 2' })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'hub.personal 2' }));
+    await waitFor(() => expect(hubAPI.catalogPage).toHaveBeenLastCalledWith(expect.objectContaining({ ownership: 'personal', subject: 'group:g1' })));
+    await userEvent.click(screen.getByRole('button', { name: /hub.lessFilters/ }));
+    // Only 归属 counts as picked under 更多筛选; 清空 counts both.
+    expect(screen.getByTestId('folded-filter-count')).toHaveTextContent(/^hub\.moreFiltersPicked 1$/);
+    expect(screen.getByRole('button', { name: 'hub.clear 2' })).toBeInTheDocument();
+    // The rows in sight, top to bottom: 权限, 状态, 授权对象; the folded ones are gone.
+    expect(screen.queryByRole('button', { name: 'hub.personal 2' })).not.toBeInTheDocument();
+    // The first of each in the page is the filter card's row label (the table below has a Status column too).
+    const rows = ['Access', 'Status', 'Granted to'].map((label) => screen.getAllByText(label, { exact: true })[0]);
+    expect(rows[0].compareDocumentPosition(rows[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(rows[1].compareDocumentPosition(rows[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    await userEvent.click(screen.getByRole('button', { name: 'hub.clear 2' }));
     await waitFor(() => expect(hubAPI.catalogPage).toHaveBeenLastCalledWith(expect.objectContaining({ ownership: undefined, subject: undefined })));
     expect(screen.getByTestId('folded-filter-count')).toHaveTextContent('hub.moreFilters');
   });
