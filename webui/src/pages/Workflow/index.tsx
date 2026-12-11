@@ -36,6 +36,7 @@ import GroupNav, { useGroupDrag, type GroupDrag } from '@/components/plugin-grou
 import { deriveGroupNav, matchesGroup, saveGroupItems, type GroupSelection, groupNoun } from '@/components/plugin-groups/groupView';
 import PluginViewToggle from '@/components/plugin-groups/PluginViewToggle';
 import { usePluginViewMode, type PluginViewMode } from '@/hooks/usePluginViewMode';
+import { notifyPluginAccessChanged } from '@/hooks/usePluginAccessStatus';
 import { workflowAPI } from '@/api/workflow';
 import { useFittingStatusCount } from './statusFit';
 
@@ -156,6 +157,8 @@ export default function WorkflowPage() {
     if (refreshing) return;
     try {
       setRefreshing(true);
+      // The cards' access too: a request decided elsewhere shows once the page is refreshed.
+      notifyPluginAccessChanged();
       await Promise.all([
         reloadGroups(),
         new Promise((r) => setTimeout(r, 600)),

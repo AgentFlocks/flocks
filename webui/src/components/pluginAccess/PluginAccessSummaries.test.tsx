@@ -96,6 +96,61 @@ describe('PluginAccessSummaries', () => {
     expect(screen.getByTestId('edit-shared')).toHaveTextContent('editable');
   });
 
+  it('reads the access again when the user comes back to the page, at most once a second', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    try {
+      renderPage();
+      await waitFor(() => expect(summaries).toHaveBeenCalledTimes(1));
+      window.dispatchEvent(new Event('focus'));
+      expect(summaries).toHaveBeenCalledTimes(1); // the first answer is not a second old
+      now.mockReturnValue(11_500);
+      // An admin approved the request meanwhile: the card now says the user may use it.
+      summaries.mockResolvedValueOnce({ data: { enabled: true, items: {
+        shared: { level: 'use', ownership: 'official', isOwner: false, canManage: false, canEdit: false, hasCode: false },
+      } } });
+      window.dispatchEvent(new Event('focus'));
+      await waitFor(() => expect(summaries).toHaveBeenCalledTimes(2));
+      now.mockReturnValue(13_000);
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(summaries).toHaveBeenCalledTimes(2);
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(summaries).toHaveBeenCalledTimes(3));
+    } finally {
+      now.mockRestore();
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    }
+  });
+
+  it('keeps the latest answer when an earlier one comes back after it', async () => {
+    let answerFirst: (value: unknown) => void = () => {};
+    summaries
+      .mockReturnValueOnce(new Promise((resolve) => { answerFirst = resolve; }))
+      .mockResolvedValueOnce({ data: { enabled: true, items: {
+        shared: { level: 'use', ownership: 'personal', ownerName: 'Now', isOwner: false, canManage: false, canEdit: false, hasCode: false },
+      } } });
+    renderPage();
+    window.dispatchEvent(new Event('flocks:plugin-access-changed'));
+    await waitFor(() => expect(screen.getByTestId('tags-shared')).toHaveTextContent('Now'));
+    answerFirst({ data: { enabled: true, items: {
+      shared: { level: 'view', ownership: 'personal', ownerName: 'Before', isOwner: false, canManage: false, canEdit: false, hasCode: false },
+    } } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByTestId('tags-shared')).toHaveTextContent('Now');
+  });
+
+  it('keeps what the cards said when a later reload fails', async () => {
+    renderPage();
+    await waitFor(() => expect(screen.getByTestId('edit-shared')).toHaveTextContent('chip.noEdit'));
+    summaries.mockRejectedValueOnce(new Error('500'));
+    window.dispatchEvent(new Event('flocks:plugin-access-changed'));
+    await waitFor(() => expect(summaries).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.getByTestId('edit-shared')).toHaveTextContent('chip.noEdit');
+    expect(screen.getByTestId('tags-shared')).toHaveTextContent('Bo');
+  });
+
   it('keeps everything editable when the summaries cannot be read', async () => {
     summaries.mockRejectedValue(new Error('500'));
     renderPage();

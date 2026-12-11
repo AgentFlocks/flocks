@@ -45,17 +45,36 @@ export function PluginAccessSummaries({ type, ids, children }: { type: string; i
       return undefined;
     }
     let cancelled = false;
+    // Only the latest answer counts: an earlier reload may come back after a later one.
+    let asked = 0;
+    let askedAt = 0;
+    let answered = false;
     const wanted = idsKey.split('\n');
     const load = () => {
+      const mine = ++asked;
+      askedAt = Date.now();
       pluginAccessAPI.summaries(type, wanted)
-        .then((res) => { if (!cancelled) setItems(res.data.enabled ? res.data.items : {}); })
-        .catch(() => { if (!cancelled) setItems({}); });
+        .then((res) => {
+          if (cancelled || mine !== asked) return;
+          answered = true;
+          setItems(res.data.enabled ? res.data.items : {});
+        })
+        // A reload that fails keeps what the cards last said (and what they keep read-only).
+        .catch(() => { if (!cancelled && mine === asked && !answered) setItems({}); });
     };
+    // Back on the page (from another tab or window, as the page's own list reloads): an admin
+    // may have decided a request meanwhile, and the cards say what the user may do now.
+    const onReturn = () => { if (Date.now() - askedAt >= 1000) load(); };
+    const onVisible = () => { if (document.visibilityState === 'visible') onReturn(); };
     load();
     window.addEventListener(PLUGIN_ACCESS_CHANGED_EVENT, load);
+    window.addEventListener('focus', onReturn);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       cancelled = true;
       window.removeEventListener(PLUGIN_ACCESS_CHANGED_EVENT, load);
+      window.removeEventListener('focus', onReturn);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [idsKey, type]);
 

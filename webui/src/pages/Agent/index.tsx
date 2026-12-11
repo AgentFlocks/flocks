@@ -27,6 +27,7 @@ import GroupNav, { useGroupDrag, type GroupDrag } from '@/components/plugin-grou
 import { deriveGroupNav, matchesGroup, saveGroupItems, type GroupSelection, groupNoun } from '@/components/plugin-groups/groupView';
 import PluginViewToggle from '@/components/plugin-groups/PluginViewToggle';
 import { usePluginViewMode, type PluginViewMode } from '@/hooks/usePluginViewMode';
+import { notifyPluginAccessChanged } from '@/hooks/usePluginAccessStatus';
 import { extractErrorMessage } from '@/utils/error';
 
 // ============================================================================
@@ -81,6 +82,8 @@ export default function AgentPage() {
     if (refreshing) return;
     try {
       setRefreshing(true);
+      // The cards' access too: a request decided elsewhere shows once the page is refreshed.
+      notifyPluginAccessChanged();
       await Promise.all([
         agentAPI.refresh().then(() => refetch(false)),
         new Promise((r) => setTimeout(r, 600)),
