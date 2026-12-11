@@ -4,17 +4,19 @@ Each row carries what the signed-in user may do with the plugin (``access``:
 the user's level, ownership, owner and, to those who manage it, who may use
 it).  The catalog narrows to levels, to an ownership and (admins) to one
 subject -- everyone, a group, or plugins opened to nobody -- and sorts by
-state or by level.  Personal plugins (created on the pages or through Rex,
-never installed from the hub) are rows too, with ``source`` ``local``.
+state or by level.  Plugins made locally (created on the pages or through
+Rex, imported, or from before the rules were on; never installed from the hub)
+are rows too, with ``source`` ``local``.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from flocks.hub.models import HubCatalogEntry
 from flocks.plugin_access import resolve, service
-from flocks.plugin_access.engine import active_groups_of, match, subject_level
+from flocks.plugin_access.engine import active_groups_of, match, ownership_of, subject_level
 from flocks.plugin_access.models import ROLE_IDS, EDITABLE_BY_OTHERS, AccessState, GrantSubject, PluginRule, plugin_key
 from flocks.plugin_access.store import AccessStore
 from flocks.plugin_access.users import Principal, enabled, list_users
@@ -98,15 +100,27 @@ async def _has_code(entry: HubCatalogEntry, runtime_id: str) -> bool:
     return (await resolve.describe(entry.type, runtime_id)).has_code
 
 
-async def _exists(rule: PluginRule) -> Optional[resolve.PluginInfo]:
-    info = await resolve.describe(rule.type, rule.id)
-    if rule.type == "skill":
-        return info if rule.id in await resolve.skill_index() else None
-    if rule.type == "agent":
-        if rule.id in resolve.agent_index() or rule.id in await resolve.storage_agent_names():
-            return info
-        return None
+async def _exists(
+    plugin_type: str, plugin_id: str, directory: Optional[Path], storage_agents: set[str],
+) -> Optional[resolve.PluginInfo]:
+    """What the plugin is, None when it is gone; *directory*: where it was found, if it was."""
+    info = await resolve.describe(plugin_type, plugin_id)
+    if plugin_type == "skill":
+        return info if plugin_id in await resolve.skill_index() else None
+    if plugin_type == "agent":
+        return info if plugin_id in resolve.agent_index() or plugin_id in storage_agents else None
+    if not info.path and directory is not None and directory.exists():
+        info.path = str(directory)  # found where its own page looks (a project's legacy workflow directory)
     return info if info.path else None
+
+
+def _resolved(path: Optional[str | Path]) -> Optional[Path]:
+    if not path:
+        return None
+    try:
+        return Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
 
 
 async def _description(plugin_type: str, plugin_id: str) -> str:
@@ -127,32 +141,48 @@ async def _description(plugin_type: str, plugin_id: str) -> str:
 
 
 async def local_entries(principal: Optional[Principal], catalog: Iterable[HubCatalogEntry]) -> list[HubCatalogEntry]:
-    """The personal plugins *principal* may see that the catalog does not list already."""
+    """The plugins made locally that *principal* may see and the catalog does not list already.
+
+    What is there, not only what has an owner: a plugin made before the rules
+    were on, imported, or copied in by hand has no rule and is listed too
+    (open to everyone, as every plugin without a rule).
+    """
     if not enabled() or principal is None:
         return []
     state = await AccessStore.state()
     owner_active = await service.owner_active_fn()
     users = await list_users()
+    catalog = list(catalog)
     listed = {(entry.type, entry.id) for entry in catalog}
+    listed_paths = {path for entry in catalog if (path := _resolved(entry.installPath))}
     hidden = await service.hidden(principal)
-    out: list[HubCatalogEntry] = []
+    candidates: dict[tuple[str, str], Optional[Path]] = {}
+    for ref, directory in await resolve.local_plugins():
+        candidates.setdefault((ref.type, ref.id), directory)
     for rule in state.rules.values():
-        if rule.type not in _LOCAL_TYPES or not rule.owner_id or not owner_active(rule.owner_id):
+        if rule.type in _LOCAL_TYPES and rule.owner_id:
+            candidates.setdefault((rule.type, rule.id), None)
+    storage_agents = await resolve.storage_agent_names()
+    out: list[HubCatalogEntry] = []
+    for (plugin_type, plugin_id), directory in candidates.items():
+        rule = state.rules.get(plugin_key(plugin_type, plugin_id))
+        if (plugin_type, plugin_id) in listed or (rule and rule.hub_id and (plugin_type, rule.hub_id) in listed):
             continue
-        if (rule.type, rule.id) in listed or (rule.hub_id and (rule.type, rule.hub_id) in listed):
+        if directory is not None and _resolved(directory) in listed_paths:
+            continue  # a hub plugin, known here by another name
+        if (plugin_type, plugin_id) in hidden:
             continue
-        if (rule.type, rule.id) in hidden:
-            continue
-        info = await _exists(rule)
+        info = await _exists(plugin_type, plugin_id, directory, storage_agents)
         if info is None:
             continue  # deleted behind the pages' back: nothing to show
+        _ownership, owner_id = ownership_of(rule, owner_active=owner_active)
         out.append(HubCatalogEntry(
-            id=rule.id,
-            type=rule.type,
+            id=plugin_id,
+            type=plugin_type,
             name=info.name,
-            description=await _description(rule.type, rule.id),
+            description=await _description(plugin_type, plugin_id),
             # Its owner is its author: a colleague's name finds what they made.
-            author=owner.name if (owner := users.get(rule.owner_id)) else None,
+            author=owner.name if owner_id and (owner := users.get(owner_id)) else None,
             category="personal",
             trust="local",
             riskLevel=info.risk,

@@ -568,7 +568,9 @@ def _tool_directory(plugin_type: str, plugin_id: str) -> tuple[Optional[Path], b
         groups = ("device",) if plugin_type == "device" else ("api", "mcp", "generated", "python", "")
         for group in groups:
             parent = base / group if group else base
-            for candidate in (parent / plugin_id, parent / f"{plugin_id}.yaml", parent / f"{plugin_id}.py"):
+            for candidate in (
+                parent / plugin_id, parent / f"{plugin_id}.yaml", parent / f"{plugin_id}.yml", parent / f"{plugin_id}.py",
+            ):
                 if candidate.exists():
                     return candidate, shipped
     return None, False
@@ -629,6 +631,81 @@ async def describe(plugin_type: str, plugin_id: str, *, hub_entry: Any = None) -
     return PluginInfo(
         plugin_type, plugin_id, plugin_id, has_code=True, risk=_hub_risk(hub_entry),
     )
+
+
+def _entry_id(entry: Path) -> Optional[str]:
+    """A plugin's id from its entry under ``tools/`` (a directory, or a .yaml/.py file), as plugin_for_path names it."""
+    if entry.name.startswith((".", "_")) or entry.name.endswith(".handler.py"):
+        return None  # a .handler.py is a YAML tool's script, not a tool (the loader skips it too)
+    if entry.is_dir():
+        return entry.name
+    if entry.is_file() and entry.suffix in {".yaml", ".yml", ".py"}:
+        return entry.stem
+    return None
+
+
+def _children(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir()) if directory.is_dir() else []
+    except OSError:
+        return []
+
+
+def _listed_workflows() -> dict[str, Path]:
+    """The workflows the workflow page lists (its directories and rules), by id, with their directory."""
+    from flocks.workflow.fs_store import is_managed_workflow, read_workflow_dir, workflow_scan_dirs
+    from flocks.workflow.visibility import is_hidden_workflow_data
+
+    listed: dict[str, Path] = {}
+    # Lowest priority first: a later root's definition wins; a directory without one (a leftover
+    # config.json) or with a hidden one leaves an earlier definition listed, as on the page.
+    for root, source in workflow_scan_dirs():
+        for entry in _children(root):
+            if not entry.is_dir() or is_managed_workflow(entry.name):
+                continue  # the deployment's own copy replaces a local one
+            try:
+                data = read_workflow_dir(entry, entry.name, source)
+            except Exception:
+                data = None
+            if data is not None and not is_hidden_workflow_data(data):
+                listed[entry.name] = entry
+    return listed
+
+
+async def local_plugins() -> list[tuple[PluginRef, Optional[Path]]]:
+    """Every skill, agent, workflow, tool and device made locally that Flocks has, with its directory.
+
+    Made locally: not shipped with the deployment, not installed from the hub -- created on the pages
+    or through Rex, imported, or copied in by hand, whether or not a rule names an owner (plugins
+    made before the rules were on have none).  Agents created on the agents page have no directory.
+    """
+    found: list[tuple[PluginRef, Optional[Path]]] = []
+    for located in (await skill_index()).values():
+        if not located.official:
+            found.append((PluginRef("skill", located.name), located.directory))
+    for located in agent_index().values():
+        if not located.official:
+            found.append((PluginRef("agent", located.name), located.directory))
+    found.extend((PluginRef("agent", name), None) for name in sorted(await storage_agent_names()))
+    hub = hub_installed()
+    found.extend(
+        (PluginRef("workflow", workflow_id), directory)
+        for workflow_id, directory in _listed_workflows().items()
+        if ("workflow", workflow_id) not in hub
+    )
+    for root, shipped in plugin_roots():
+        if shipped:
+            continue
+        tools = root / "tools"
+        for entry in _children(tools):
+            groups = [entry] if entry.name in _TOOL_GROUPS else []
+            entries = [child for group in groups for child in _children(group)] if groups else [entry]
+            kind = "device" if entry.name == "device" else "tool"
+            for item in entries:
+                plugin_id = _entry_id(item)
+                if plugin_id and (kind, plugin_id) not in hub:
+                    found.append((PluginRef(kind, plugin_id), item))
+    return found
 
 
 def is_code_file(path: Path) -> bool:

@@ -172,6 +172,21 @@ describe('HubPage with plugin access rules', () => {
     expect(within(row('Gamma')).queryByRole('button', { name: /Uninstall/ })).not.toBeInTheDocument();
   });
 
+  it('gives an admin 授权 but no uninstall on a plugin made before the rules, which nobody owns', async () => {
+    const legacy = entry('old-notes', 'Old notes', {
+      type: 'skill', source: 'local', version: '',
+      access: { level: 'edit', ownership: 'official', isOwner: false, canManage: true, canEdit: true, hasCode: false, scope: [] },
+    });
+    hubAPI.catalogPage.mockResolvedValue(page([managed, legacy]));
+    renderHub();
+
+    expect(await screen.findByText('Old notes')).toBeInTheDocument();
+    expect(within(row('Old notes')).getByRole('button', { name: /actions.grant/ })).toBeInTheDocument();
+    // Its own page manages it: the hub's uninstall would delete what a user made.
+    expect(within(row('Alpha')).getByRole('button', { name: /Uninstall/ })).toBeInTheDocument();
+    expect(within(row('Old notes')).queryByRole('button', { name: /Uninstall/ })).not.toBeInTheDocument();
+  });
+
   it('counts the rows at each level in the 权限 filter row', async () => {
     hubAPI.catalogPage.mockResolvedValue({
       data: { items: [managed, visibleOnly], total: 2, offset: 0, limit: 25, facets: { ...facets, access: { view: 1, edit: 1 } } },
