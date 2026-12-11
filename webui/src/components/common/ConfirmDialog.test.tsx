@@ -36,6 +36,60 @@ function NativeEditor({ onAsk }: { onAsk: () => void }) {
 }
 
 describe('ConfirmProvider', () => {
+  it('closes a question its asker withdraws, answering it false, and leaves a later one open', async () => {
+    render(<ConfirmProvider><div /></ConfirmProvider>);
+    const asker = new AbortController();
+    let answer: Promise<boolean> | undefined;
+    act(() => {
+      answer = requestConfirm({ title: 'first', description: 'withdrawn' }, asker.signal);
+    });
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('withdrawn');
+    act(() => asker.abort());
+    await expect(answer).resolves.toBe(false);
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+
+    // Withdrawing an old question does not close a newer one.
+    const old = new AbortController();
+    let later: Promise<boolean> | undefined;
+    act(() => {
+      void requestConfirm({ description: 'old' }, old.signal);
+      later = requestConfirm({ description: 'newer' });
+    });
+    act(() => old.abort());
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('newer');
+    fireEvent.click(screen.getByRole('button', { name: 'button.confirm' }));
+    await expect(later).resolves.toBe(true);
+    await expect(requestConfirm({ description: 'never shown' }, old.signal)).resolves.toBe(false);
+  });
+
+  it('answers a withdrawn question false at once, even if its button is pressed in the same moment', async () => {
+    render(<ConfirmProvider><div /></ConfirmProvider>);
+    const asker = new AbortController();
+    let answer: Promise<boolean> | undefined;
+    act(() => {
+      answer = requestConfirm({ description: 'raced' }, asker.signal);
+    });
+    const button = await screen.findByRole('button', { name: 'button.confirm' });
+    act(() => {
+      asker.abort();
+      fireEvent.click(button);
+    });
+    await expect(answer).resolves.toBe(false);
+  });
+
+  it('settles a withdrawn question even when the provider is gone', async () => {
+    const { unmount } = render(<ConfirmProvider><div /></ConfirmProvider>);
+    const asker = new AbortController();
+    let answer: Promise<boolean> | undefined;
+    act(() => {
+      answer = requestConfirm({ description: 'orphaned' }, asker.signal);
+    });
+    await screen.findByRole('alertdialog');
+    unmount();
+    asker.abort();
+    await expect(answer).resolves.toBe(false);
+  });
+
   it('opens as a native modal dialog above another modal dialog and answers once', async () => {
     let answer: Promise<boolean> | undefined;
     render(

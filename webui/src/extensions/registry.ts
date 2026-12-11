@@ -1,3 +1,5 @@
+import type { LocalUser } from '@/api/auth';
+import type { LoginOptions } from '@/contexts/authState';
 import type { ReleaseUpdateSource } from '@/utils/releaseUpdate';
 import type { ComponentType } from 'react';
 import type { MessagePart } from '@/types';
@@ -177,11 +179,40 @@ export interface ExtensionI18nResources {
   [language: string]: { [namespace: string]: ExtensionI18nResource };
 }
 
+/**
+ * A way of signing in beside the local account. The login page offers it as a
+ * tab while `available()` resolves true (asked once when the page opens; a
+ * rejection counts as false). `login` signs in and resolves to the account,
+ * its session cookie set by the server; a rejection carries the message to
+ * show, as the local sign-in's does. A 409 whose message is
+ * `{ code: 'session_limit', message, sessions_to_end }` makes the page ask the
+ * person whether to end the account's oldest sessions (`sessions_to_end` of
+ * them), and sign in again with `options.replaceOldestSession` and
+ * `options.sessionsToEnd` (that number) when they agree; a method sends both
+ * on, and a backend that would now have to end more answers 409 again.
+ */
+export interface ExtensionLoginMethod {
+  id: string;
+  /** Tab label, in namespace `ns` (default `auth`). */
+  labelKey: string;
+  ns?: string;
+  order?: number;
+  /** The account field's label and placeholder; the local ones when unset. */
+  usernameLabelKey?: string;
+  usernamePlaceholderKey?: string;
+  /** A line under the form, such as where to get an account. */
+  hintKey?: string;
+  available: () => Promise<boolean>;
+  login: (username: string, password: string, options?: LoginOptions) => Promise<LocalUser>;
+}
+
 export interface WebUIExtensionRegistry {
   routes: ExtensionRoute[];
   navItems: ExtensionNavItem[];
   settingsSections: ExtensionSettingsSection[];
   slots: ExtensionSlotComponent[];
+  /** Ways of signing in beside the local account (login page tabs). */
+  loginMethods?: ExtensionLoginMethod[];
   /** Cards chat conversations draw for this extension's tools. */
   chatToolCards?: ExtensionChatToolCard[];
   /**
@@ -244,6 +275,7 @@ const registry: WebUIExtensionRegistry = {
     },
   ],
   slots: [],
+  loginMethods: [],
   i18n: {
     // The labels are drawn before any page chunk loads: plain objects into `nav`.
     'en-US': {

@@ -1,5 +1,12 @@
 import axios from 'axios';
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    /** A 401 on this request is the caller's to handle: the page is not signed out for it. */
+    quietAuth?: boolean;
+  }
+}
+
 export const DEFAULT_API_TIMEOUT_MS = 30000;
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -114,6 +121,11 @@ apiClient.interceptors.response.use(
       status === 404 && typeof url === 'string' && url.includes('/api/default-model/resolved');
 
     if (isExpectedMissingDefaultModel) {
+      return Promise.reject(error);
+    }
+
+    // A quiet request's 401, or one it withdrew itself: expected, its caller's to handle.
+    if (error.config?.quietAuth && (status === 401 || axios.isCancel(error))) {
       return Promise.reject(error);
     }
 

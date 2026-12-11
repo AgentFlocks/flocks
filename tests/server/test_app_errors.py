@@ -1,5 +1,5 @@
 import json
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from starlette.exceptions import HTTPException
@@ -101,7 +101,35 @@ async def test_validation_error_with_raw_bytes_input_stays_422():
     assert response.status_code == 422
     assert body["error"] == "ValidationError"
     assert body["details"][0]["type"] == "json_invalid"
-    assert body["details"][0]["input"] == "username=admin"
+    assert "input" not in body["details"][0]
+
+
+@pytest.mark.asyncio
+async def test_validation_error_never_echoes_the_submitted_value():
+    """A password too long for its field is refused without the password in
+    the answer or the log (the browser console shows the answer)."""
+    from fastapi.exceptions import RequestValidationError
+
+    secret = "s3cret-" + "x" * 200  # secret-guard: allow 误报：测试用的假口令
+    exc = RequestValidationError(
+        [
+            {
+                "type": "string_too_long",
+                "loc": ("body", "password"),
+                "msg": "String should have at most 128 characters",
+                "input": secret,
+                "ctx": {"max_length": 128},
+            }
+        ]
+    )
+    with patch.object(app_module.log, "warning") as warning:
+        response = await app_module.validation_exception_handler(_request("/api/auth/login"), exc)
+    body = json.loads(response.body)
+
+    assert response.status_code == 422
+    assert body["details"][0]["loc"] == ["body", "password"]
+    assert secret not in response.body.decode()
+    assert secret not in repr(warning.call_args)
 
 
 @pytest.mark.asyncio
