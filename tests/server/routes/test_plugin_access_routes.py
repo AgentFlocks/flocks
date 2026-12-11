@@ -34,6 +34,12 @@ Case list (编号 | 场景):
      (a batch's 可编辑 lowered to 可使用, an owner's change keeping an admin's
      deny, a pending share's proposal, a group's fields that did change); a
      refused change leaves none; a failing audit sink does not undo the change
+  R14 the hub lists what was made locally before the rules came on (no owner,
+     no rule): a skill and an agent made on the pages, a workflow, a tool and
+     a device on disk (.yaml, .yml; not a tool's .handler.py), an imported
+     skill, the project's legacy and draft-only workflows (not a template-only
+     one) -- once each, everyone's to use, with no hub install or remove; a hub
+     plugin made locally is not listed twice
 """
 
 from __future__ import annotations
@@ -676,3 +682,99 @@ async def test_r13_refusals_leave_none_and_a_failing_sink_keeps_the_change(clien
     assert created.status_code == 200, created.text
     assert events == ["plugin_access.group_create"]
     assert any(group["name"] == "soc" for group in (await client.get("/api/plugin-access/groups")).json())
+
+
+async def test_r14_hub_lists_plugins_made_before_the_rules(client, signed_in, monkeypatch, tmp_path):
+    from flocks.plugin_access import resolve
+
+    project = tmp_path / "project"
+    (project / ".flocks").mkdir(parents=True)
+    monkeypatch.chdir(project)  # the workflow page also reads the project's workflow directories
+    # One account, the rules off: what the admin made then has no owner.
+    monkeypatch.setenv("FLOCKS_PLUGIN_ACCESS", "off")
+    signed_in("admin")
+    await _create_skill(client, "old-notes")
+    made = await client.post("/api/agent", json={"name": "old-helper", "prompt": "help", "mode": "subagent"})
+    assert made.status_code == 200, made.text
+    source = tmp_path / "imported" / "old-imported"
+    source.mkdir(parents=True)
+    (source / "SKILL.md").write_text("---\nname: old-imported\ndescription: imported skill\n---\nBody.\n", encoding="utf-8")
+    imported = await client.post("/api/skills/install", json={"source": str(source)})
+    assert imported.status_code == 200 and imported.json()["skill_name"] == "old-imported", imported.text
+    plugins = resolve.user_plugins_root()
+    workflow = plugins / "workflows" / "old-flow"
+    workflow.mkdir(parents=True)
+    (workflow / "workflow.json").write_text('{"id": "old-flow", "name": "Old flow", "nodes": [], "edges": []}', encoding="utf-8")
+    (plugins / "tools" / "api" / "old_api").mkdir(parents=True)
+    (plugins / "tools" / "api" / "old_api" / "old_api.yaml").write_text("name: old_api_lookup\n", encoding="utf-8")
+    (plugins / "tools" / "device" / "old_dev_v1").mkdir(parents=True)
+    (plugins / "tools" / "device" / "old_dev_v1" / "old_dev.yaml").write_text("name: old_dev_query\n", encoding="utf-8")
+    (plugins / "tools" / "mcp").mkdir(parents=True)
+    (plugins / "tools" / "mcp" / "old_mcp.yaml").write_text("name: old_mcp\n", encoding="utf-8")
+    (plugins / "tools" / "mcp" / "README.md").write_text("not a plugin\n", encoding="utf-8")
+    (plugins / "tools" / "api" / "old-tool.yml").write_text("name: old_tool_lookup\n", encoding="utf-8")
+    (plugins / "tools" / "api" / "old-tool.handler.py").write_text("def handle(**kw):\n    return kw\n", encoding="utf-8")
+    # The project's directories, as the workflow page reads them: a legacy one, and a draft only.
+    legacy = project / ".flocks" / "workflow" / "legacy-proj"
+    legacy.mkdir(parents=True)
+    (legacy / "workflow.json").write_text('{"id": "legacy-proj", "name": "Legacy", "nodes": [], "edges": []}', encoding="utf-8")
+    draft = project / ".flocks" / "plugins" / "workflows" / "draft-proj"
+    draft.mkdir(parents=True)
+    (draft / "workflow.edit.md").write_text("# Draft\n", encoding="utf-8")
+    # A workflow in the legacy global directory, a leftover config.json under its id in the new one:
+    # the page reads the legacy definition, so does the hub.
+    from flocks.config.config import get_flocks_root
+
+    kept = get_flocks_root() / "workflow" / "legacy-glob"
+    kept.mkdir(parents=True)
+    (kept / "workflow.json").write_text('{"id": "legacy-glob", "name": "Kept", "nodes": [], "edges": []}', encoding="utf-8")
+    (plugins / "workflows" / "legacy-glob").mkdir(parents=True)
+    (plugins / "workflows" / "legacy-glob" / "config.json").write_text("{}", encoding="utf-8")
+    hidden = plugins / "workflows" / "template-only"
+    hidden.mkdir(parents=True)
+    (hidden / "workflow.json").write_text(
+        '{"id": "template-only", "name": "T", "nodes": [], "edges": [], "metadata": {"templateOnly": true}}', encoding="utf-8",
+    )
+    # A hub plugin made locally (copied in by hand) is the hub's row, not a second one.
+    hub_row = next(
+        row for row in (await client.get("/api/hub/catalog")).json()
+        if row["type"] == "workflow" and row["state"] == "available"
+    )
+    copied = plugins / "workflows" / hub_row["id"]
+    copied.mkdir(parents=True)
+    (copied / "workflow.json").write_text('{"id": "x", "name": "x", "nodes": [], "edges": []}', encoding="utf-8")
+    resolve.invalidate()
+
+    # Several accounts now: the rules come on.
+    monkeypatch.setenv("FLOCKS_PLUGIN_ACCESS", "on")
+    expected = {
+        ("skill", "old-notes"), ("skill", "old-imported"), ("agent", "old-helper"), ("workflow", "old-flow"),
+        ("tool", "old_api"), ("device", "old_dev_v1"), ("tool", "old_mcp"), ("tool", "old-tool"),
+        ("workflow", "legacy-proj"), ("workflow", "draft-proj"), ("workflow", "legacy-glob"),
+    }
+    listed_on_page = {item["id"] for item in (await client.get("/api/workflow")).json()}
+    assert {"old-flow", "legacy-proj", "draft-proj", "legacy-glob"} <= listed_on_page and "template-only" not in listed_on_page
+    for name in ("admin", "bob"):
+        signed_in(name)
+        rows = (await client.get("/api/hub/catalog", params={"includeLocal": "true"})).json()
+        keys = [(row["type"], row["id"]) for row in rows]
+        assert len(keys) == len(set(keys)), "a plugin is listed twice"
+        local = {(row["type"], row["id"]): row for row in rows if row["source"] == "local"}
+        assert set(local) == expected, (name, sorted(local))
+        for row in local.values():
+            # No owner: everyone may use it, as every plugin without a rule; no one's name as author.
+            assert row["author"] is None and row["state"] == "installed"
+            assert row["access"]["ownership"] == "official" and row["access"]["isOwner"] is False
+            assert row["access"]["level"] == ("edit" if name == "admin" else "use")
+        for term in ("old", "proj", "glob"):
+            page = (await client.get("/api/hub/catalog", params={"includeLocal": "true", "limit": 200, "q": term})).json()
+            assert {key for key in expected if term in key[1]} <= {(row["type"], row["id"]) for row in page["items"]}
+
+    # A personal plugin made now is still its owner's, and only theirs to see.
+    signed_in("alice")
+    await _create_skill(client, "alice-notes")
+    mine = {row["id"]: row for row in (await client.get("/api/hub/catalog", params={"includeLocal": "true"})).json()}
+    assert mine["alice-notes"]["author"] == "alice" and mine["alice-notes"]["access"]["isOwner"] is True
+    assert "old-notes" in mine
+    signed_in("bob")
+    assert "alice-notes" not in {row["id"] for row in (await client.get("/api/hub/catalog", params={"includeLocal": "true"})).json()}

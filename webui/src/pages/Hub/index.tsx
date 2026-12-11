@@ -2165,6 +2165,8 @@ function ActionButtons({ item, actionId, text, onAction, compact = false, access
       ? 'p-1.5 rounded-md border border-gray-200 hover:bg-gray-50 disabled:opacity-50'
       : 'inline-flex items-center gap-1 whitespace-nowrap px-2 py-1 rounded-md border border-gray-200 text-xs hover:bg-gray-50 disabled:opacity-50';
   if (busy) return <Loader2 className="w-4 h-4 animate-spin text-gray-400" />;
+  // A plugin made locally is not the hub's to install or remove: its own page manages it.
+  if (item.source === 'local') return null;
   // The REA plugin follows its own unified state; members may also use it once it is ready.
   if (item.guidedInstall?.kind === 'rea') return <ReaHubActions compact={compact} />;
   if (user?.role !== 'admin') return null;
