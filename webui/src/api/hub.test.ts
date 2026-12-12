@@ -70,6 +70,18 @@ describe('hubAPI.installStream', () => {
     await expect(hubAPI.installStream('component', 'pro-scene', vi.fn())).rejects.toThrow(expected);
   });
 
+  it('keeps the code of a structured refusal before streaming (scene_busy)', async () => {
+    const busy = '该场景正在安装、更新或卸载，请等这次操作结束后再试。';
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ error: 'HTTPException', message: { code: 'scene_busy', message: busy } }),
+    }));
+    const { hubAPI } = await import('./hub');
+    const error = await hubAPI.updateStream('component', 'scene', vi.fn()).catch((err: unknown) => err);
+    expect(error).toMatchObject({ status: 409, message: busy, detail: { code: 'scene_busy', message: busy } });
+  });
+
   it('falls back to the HTTP status for a non-JSON error response', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: false,

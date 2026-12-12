@@ -286,7 +286,10 @@ function streamHubOperation(
       .then(async (res) => {
         if (!res.ok || !res.body) {
           const payload: unknown = await res.json().catch(() => null);
-          const detail = payload && typeof payload === 'object' ? (payload as { detail?: unknown }).detail : undefined;
+          // The service's exception handler sends a route's `detail` under `message` ({ error, message });
+          // a structured one (`{ code, message }`) is what tells the caller which refusal it was.
+          const body = payload && typeof payload === 'object' ? payload as { detail?: unknown; message?: unknown } : undefined;
+          const detail = body?.detail ?? (body?.message && typeof body.message === 'object' ? body.message : undefined);
           reject(new HubStreamError(
             extractServerMessage({ response: { data: payload } }) ?? `HTTP ${res.status}`,
             res.status,

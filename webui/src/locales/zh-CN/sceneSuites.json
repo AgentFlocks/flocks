@@ -148,6 +148,7 @@
     "enabled": "已启用 {{name}}",
     "disabled": "已停用 {{name}}",
     "actionFailed": "操作失败",
+    "busy": "{{name}} 有另一项操作正在进行，这次没有开始",
     "groupFailed": "分组操作失败",
     "useFailed": "无法打开场景"
   },
@@ -256,6 +257,7 @@
     "success": "成功",
     "failed": "失败",
     "cancelled": "已取消",
+    "busy": "未开始",
     "installSuccess": "安装成功",
     "updateSuccess": "更新成功",
     "uninstallSuccess": "卸载成功",

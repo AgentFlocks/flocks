@@ -148,6 +148,7 @@
     "enabled": "{{name}} enabled",
     "disabled": "{{name}} disabled",
     "actionFailed": "Action failed",
+    "busy": "{{name}} is busy with another operation; this one did not start",
     "groupFailed": "Group change failed",
     "useFailed": "Could not open the scene"
   },
@@ -256,6 +257,7 @@
     "success": "Succeeded",
     "failed": "Failed",
     "cancelled": "Cancelled",
+    "busy": "Not started",
     "installSuccess": "Installed",
     "updateSuccess": "Updated",
     "uninstallSuccess": "Uninstalled",

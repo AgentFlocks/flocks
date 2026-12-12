@@ -140,3 +140,37 @@ describe('OperationDock: a finished operation closes by itself', () => {
     expect(onHide).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('OperationDock: colours of a running and of a refused operation', () => {
+  const BUSY = '该场景正在安装、更新或卸载，请等这次操作结束后再试。';
+  const bar = () => within(dock() as HTMLElement).getByRole('progressbar').firstElementChild as HTMLElement;
+
+  it('shows an operation under way in blue, not in the red of a failure', () => {
+    render(<Page initial={[operation('demo', 'update')]} onHide={() => undefined} />);
+    expect(bar()).toHaveClass('bg-sky-500');
+    expect(bar()).not.toHaveClass('bg-red-500');
+  });
+
+  it('tells a scene busy with another operation as a notice: nothing failed, it may be retried', () => {
+    const busy = failOperation(operation('demo', 'update'), BUSY, false, true);
+    expect(busy.status).toBe('failed');
+    expect(busy.busy).toBe(true);
+    expect(busy.steps.some((step) => step.status === 'failed')).toBe(false);
+    render(<Page initial={[busy]} onHide={() => undefined} />);
+    const card = dock() as HTMLElement;
+    expect(within(card).getByText('progress.busy').closest('span')).toHaveClass('text-amber-700');
+    expect(within(card).queryByText('progress.failed')).toBeNull();
+    expect(within(card).getByText(BUSY)).toHaveClass('bg-amber-50');
+    expect(bar()).toHaveClass('bg-gray-300');
+    expect(card.querySelector('.text-red-700, .bg-red-50, .bg-red-500, .text-red-600')).toBeNull();
+    expect(within(card).getByText('progress.retry')).toBeInTheDocument();
+  });
+
+  it('keeps a real failure red', () => {
+    render(<Page initial={[failOperation(operation('demo', 'update'), '组件安装失败')]} onHide={() => undefined} />);
+    const card = dock() as HTMLElement;
+    expect(within(card).getByText('progress.failed', { selector: 'span.rounded' })).toHaveClass('text-red-700');
+    expect(within(card).getByText('组件安装失败')).toHaveClass('bg-red-50');
+    expect(bar()).toHaveClass('bg-red-500');
+  });
+});
