@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from flocks.audit import emit_audit_event
 from flocks.coordination import is_unique_violation
+from flocks.plugin_access import guards as plugin_access_guards
 from flocks.server.auth import get_request_ip, get_request_user_agent, require_admin, require_user
 from flocks.tool.device import (
     DEFAULT_GROUP_ID,
@@ -188,11 +189,15 @@ async def route_create_custom_device_template(body: CustomDeviceTemplateCreate, 
     require_admin(request)
     try:
         # Writing the template reloads every plugin tool: keep it off the event loop.
-        return await asyncio.to_thread(create_custom_device_template, body)
+        template = await asyncio.to_thread(create_custom_device_template, body)
     except FileExistsError as exc:
         raise HTTPException(status_code=http_status.HTTP_409_CONFLICT, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    # An admin adds a device plugin as the hub would install one: who may use it
+    # follows the install policy (a device starts open to nobody), not everyone.
+    await plugin_access_guards.installed("device", template.plugin_id)
+    return template
 
 
 @router.get("/{device_id}", response_model=DeviceIntegration)
