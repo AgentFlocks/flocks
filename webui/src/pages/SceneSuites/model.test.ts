@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { HubSceneSuite } from '@/api/hub';
-import { canPin, cardIcons, filterScenes, isPinned, opensInTab, primaryAction, sceneCategories, sortScenes, statusBadges, DEFAULT_FILTERS } from './model';
+import { canPin, cardIcons, filterScenes, isPinned, isUpdatable, opensInTab, primaryAction, sceneCategories, sortScenes, statusBadges, DEFAULT_FILTERS } from './model';
 
 function suite(id: string, overrides: Partial<HubSceneSuite> = {}): HubSceneSuite {
   return {
@@ -40,6 +40,23 @@ describe('scene manager model', () => {
     const groups = { groups: [{ id: 'g1', name: 'G' }], members: { a: 'g1', b: 'gone' } };
     expect(filterScenes(scenes, { ...DEFAULT_FILTERS, group: 'g1' }, groups).map((item) => item.id)).toEqual(['a']);
     expect(filterScenes(scenes, { ...DEFAULT_FILTERS, group: 'ungrouped' }, groups).map((item) => item.id)).toEqual(['b', 'c']);
+  });
+
+  it('offers the update of an incomplete copy of an older version, as the catalog compares versions', () => {
+    const partial = (installedVersion: string | null, version: string) => suite('p', { installed: true, state: 'partial', installedVersion, version });
+    expect(isUpdatable(partial('1.0.0', '1.1.0'))).toBe(true);
+    expect(isUpdatable(partial('1.9', '1.10'))).toBe(true);
+    expect(isUpdatable(partial('1.2', '1.2.0'))).toBe(true);
+    expect(isUpdatable(partial('20261213123000000', '20261213123000001'))).toBe(true);
+    expect(isUpdatable(partial('1.010', '1.9'))).toBe(false);
+    // The same version (or a newer one installed, or none recorded) is completed, not updated.
+    expect(isUpdatable(partial('1.1.0', '1.1.0'))).toBe(false);
+    expect(isUpdatable(partial('1.10', '1.9'))).toBe(false);
+    expect(isUpdatable(partial(null, '1.1.0'))).toBe(false);
+    const older = partial('1.0.0', '1.1.0');
+    expect(statusBadges(older, null).map((badge) => badge.key)).toEqual(['partial', 'updatable']);
+    expect(primaryAction(older, null)).toBe('completeInstall');
+    expect(isUpdatable({ ...older, availability: 'comingSoon', installed: false, state: 'available' })).toBe(false);
   });
 
   it('picks badges and actions by state', () => {

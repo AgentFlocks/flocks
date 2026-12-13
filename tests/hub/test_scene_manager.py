@@ -55,6 +55,9 @@ Case list (编号 | 场景):
        folder and the record), and one put back as an install does
   SM54 ... also a tool part losing the last payload below its folder (folder and record kept), and
        one put back there
+  SM55 a newer version that adds parts leaves the installed one incomplete: 补全安装 and the update
+       both wait for the configuration the version adds (filled in on the version page), and the
+       update installs the new parts with the suite
 """
 
 from __future__ import annotations
@@ -4218,3 +4221,61 @@ async def test_sm47_pins_per_user_default_to_former_tabs(scene_root, monkeypatch
         entries[[item.id for item in entries].index("new-a")] = entry("new-a", installed=False, navPlacement=None)
         assert await pins(admin) == ["new-b"]
         assert (await admin.put("/hub/scene-pins/legacy-a")).json() == {"ids": ["new-b", "legacy-a"]}
+
+
+def _add_part_to_suite(root: Path, skill_id: str) -> None:
+    """The suite's release in the test root lists one more (required) skill."""
+    _add_skill(root, skill_id)
+    folder = root / "plugins/components" / SUITE
+    for name in ("manifest.json", "component.json"):
+        raw = json.loads((folder / name).read_text(encoding="utf-8"))
+        raw["components"] = [*raw["components"], {"type": "skill", "id": skill_id}]
+        (folder / name).write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+    clear_catalog_caches()
+
+
+async def test_sm55_a_newer_version_adding_parts_updates_from_the_version_page(scene_root, secrets):
+    from flocks.hub import local
+
+    async with _client() as client:
+        _write_root(scene_root, declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+        ]})
+        # The installed copy's history ends at v1.0; the newer version's lists v1.1 as well.
+        (scene_root / "plugins/components" / SUITE / "CHANGELOG.md").write_text(
+            CHANGELOG[CHANGELOG.index("## v1.0"):], encoding="utf-8",
+        )
+        assert (await client.post(f"/hub/plugins/component/{SUITE}/install", json={})).status_code == 200
+        saved = await client.put(f"/hub/scene-suites/{SUITE}/config", json={"values": {"region": "华北"}, "validate": True})
+        assert saved.status_code == 200, saved.text
+        _write_root(scene_root, suite_version="1.1.0", declaration={"schemaVersion": "scene.config.v1", "fields": [
+            {"key": "region", "label": "区域", "type": "string"},
+            {"key": "owner", "label": "负责人", "type": "string", "required": True},
+        ]})
+        _add_part_to_suite(scene_root, "extra-skill")
+
+        # Incomplete next to the newer version (the page offers its update there, see model.isUpdatable).
+        suite = await _suite(client)
+        assert (suite["state"], suite["installedVersion"], suite["version"]) == ("partial", "1.0.0", "1.1.0")
+        # Its detail lists the newer version's changes, offered.
+        versions = (await client.get(f"/hub/scene-suites/{SUITE}")).json()["versions"]
+        assert (versions[0]["version"], versions[0]["status"]) == ("1.1", "available")
+        # 补全安装 puts the newer version in place too: it waits for what that version adds, on the version page.
+        repair = await client.post(f"/hub/plugins/component/{SUITE}/install", json={})
+        assert repair.status_code == 409 and repair.json()["detail"]["code"] == "scene_update_config_required"
+        assert "版本页" in repair.json()["detail"]["message"]
+
+        check = (await client.get(f"/hub/scene-suites/{SUITE}/update-check")).json()
+        assert [field["key"] for field in check["missing"]] == ["owner"]
+        prepared = await client.put(f"/hub/scene-suites/{SUITE}/config/prepared", json={"targetVersion": "1.1.0", "values": {"owner": "安全组"}})
+        assert prepared.status_code == 200 and prepared.json()["ok"] is True
+        updated = await client.post(f"/hub/plugins/component/{SUITE}/update", json={})
+        assert updated.status_code == 200, updated.text
+
+        suite = await _suite(client)
+        assert suite["state"] == "installed" and suite["installedVersion"] == "1.1.0" and suite["configured"] is True
+        assert (await client.get(f"/hub/scene-suites/{SUITE}/config")).json()["values"] == {"region": "华北", "owner": "安全组"}
+        for skill_id in (SKILL, "extra-skill"):
+            record = local.get_record("skill", skill_id)
+            assert record is not None and record.installedBy == f"component:{SUITE}"
+            assert Path(record.installPath).is_dir()
