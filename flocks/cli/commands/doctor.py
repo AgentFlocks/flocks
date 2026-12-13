@@ -17,7 +17,7 @@ def doctor_command(
     yes: bool = typer.Option(False, "--yes", "-y", help="所有批次都同意，不再逐批确认（给脚本用）"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="每一批要做的操作全部列出来"),
     json_output: bool = typer.Option(False, "--json", help="用 JSON 输出检查结果和修复计划（只检查）"),
-    ai: bool = typer.Option(False, "--ai", help="规则查完后让模型接着查（用配好的默认模型），改动同样按批确认"),
+    ai: bool = typer.Option(False, "--ai", help="规则查完后让模型接着查（用配好的默认模型），要改的写成一键修复脚本，每批改动前确认"),
     problem: str = typer.Option("", "--problem", help="遇到的现象，给模型看（和 --ai 一起用）"),
     no_ai: bool = typer.Option(False, "--no-ai", help="规则修不了时也不问要不要让模型接着查"),
     only: str = typer.Option("", "--only", hidden=True),

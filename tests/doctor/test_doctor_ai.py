@@ -1,5 +1,6 @@
 """``flocks doctor --ai``: the model reads through read-only tools and changes
-nothing but batches the person approved, once per batch.
+nothing but what it wrote into a repair script, batch by batch as the person
+approved them, once per batch.
 
 A local HTTP server stands in for the model, speaking the OpenAI or the
 Anthropic protocol and answering from a script.
@@ -100,6 +101,13 @@ def model_env(monkeypatch):
     yield lambda replies, protocol=llm.OPENAI: started.append(start(replies, protocol)) or started[-1]
     for fake in started:
         fake.close()
+
+
+def _script(title: str, *commands: str, purpose: str = "p", reversible: bool = True) -> tuple:
+    """A repair script of one batch, as the model proposes it."""
+    return ("propose_repair_script", {"title": title, "cause": purpose, "batches": [
+        {"title": title, "purpose": purpose, "reversible": reversible,
+         "steps": [{"command": command, "explain": "x"} for command in commands]}]})
 
 
 def _session(make_ctx, *, answers: str = "", interactive: bool = True, diagnose_only: bool = False, problem: str = ""):
@@ -210,8 +218,7 @@ def test_session_reads_through_tools_and_runs_only_the_approved_batch(layout, ma
             ("read_file", {"path": str(config / ".secret.json")}),
             ("run_diagnostic", {"name": "service_logs", "unit": "sshd.service"}),
         ]},
-        {"calls": [("propose_batch", {"title": "挪开坏插件", "purpose": "日志里插件 x 导入失败", "reversible": True,
-                                      "steps": [{"command": f"touch {marker}", "explain": "把插件挪开"}]})]},
+        {"calls": [_script("挪开坏插件", f"touch {marker}", purpose="日志里插件 x 导入失败")]},
         {"calls": [("finish", {"summary": "插件 x 坏了，已挪开", "resolved": True})]},
     ])
     session, lines, context = _session(make_ctx, answers="y\n", problem="页面打不开")
@@ -225,16 +232,17 @@ def test_session_reads_through_tools_and_runs_only_the_approved_batch(layout, ma
     assert "密钥文件" in sent and "unit 要是这份安装的服务单元名" in sent
     assert fake.headers[0].get("authorization") == f"Bearer {SECRET}"
     output = "\n".join(lines)
-    assert output.count("执行这一批？") == 1 and "[模型提议 1] 挪开坏插件" in output
+    assert output.count("执行这一批？") == 1 and "[修复脚本 1] 挪开坏插件" in output
     journal = session.journal_path.read_text(encoding="utf-8")
-    assert "batch proposed" in journal and SECRET not in journal
+    assert "script proposed" in journal and SECRET not in journal
+    script = outcome.scripts[0]["script"]
+    assert script.startswith(str(context.log_dir)) and f"touch {marker}" in open(script, encoding="utf-8").read()
 
 
 def test_a_declined_batch_is_not_run_and_the_model_is_told(make_ctx, model_env, layout) -> None:
     marker = layout.root / "should-not-exist"
     fake = model_env([
-        {"calls": [("propose_batch", {"title": "删东西", "purpose": "试试", "reversible": False,
-                                      "steps": [{"command": f"mkdir -p {marker}", "explain": "x"}]})]},
+        {"calls": [_script("删东西", f"mkdir -p {marker}", purpose="试试", reversible=False)]},
         {"calls": [("finish", {"summary": "没修", "resolved": False})]},
     ])
     session, lines, _context = _session(make_ctx, answers="n\n")
@@ -243,14 +251,13 @@ def test_a_declined_batch_is_not_run_and_the_model_is_told(make_ctx, model_env, 
 
     assert not marker.exists() and outcome.declined == 1 and not outcome.resolved
     last_tool = fake.requests[1]["messages"][-1]
-    assert last_tool["role"] == "tool" and "用户没有执行这一批" in last_tool["content"]
+    assert last_tool["role"] == "tool" and "「删东西」：用户跳过了" in last_tool["content"]
 
 
-def test_without_a_terminal_batches_only_go_into_the_conclusion(make_ctx, model_env, layout) -> None:
+def test_without_a_terminal_the_script_is_only_written(make_ctx, model_env, layout) -> None:
     marker = layout.root / "should-not-exist"
-    model_env([
-        {"calls": [("propose_batch", {"title": "修", "purpose": "p", "reversible": True,
-                                      "steps": [{"command": f"mkdir -p {marker}", "explain": "x"}]})]},
+    fake = model_env([
+        {"calls": [_script("修", f"mkdir -p {marker}")]},
         {"calls": [("finish", {"summary": "见建议", "resolved": False})]},
     ])
     session, lines, _context = _session(make_ctx, answers="y\n", interactive=False, diagnose_only=True)
@@ -258,29 +265,47 @@ def test_without_a_terminal_batches_only_go_into_the_conclusion(make_ctx, model_
     outcome = session.run()
 
     assert not marker.exists()
-    assert outcome.proposals and outcome.proposals[0]["steps"][0]["command"].startswith("mkdir")
+    proposal = outcome.proposals[0]
+    assert proposal["batches"][0]["steps"][0]["command"].startswith("mkdir")
+    assert proposal["run"] == f"sh '{proposal['script']}'" and "mkdir" in open(proposal["script"], encoding="utf-8").read()
     assert "执行这一批？" not in "\n".join(lines)
+    assert "修复脚本存在" in fake.requests[1]["messages"][-1]["content"]
 
 
 def test_commands_no_approval_can_make_safe_are_refused_outright(make_ctx, model_env) -> None:
     fake = model_env([
-        {"calls": [("propose_batch", {"title": "提权", "purpose": "p", "reversible": False,
-                                      "steps": [{"command": "sudo chown -R me /opt/flocks", "explain": "x"}]})]},
-        {"calls": [("finish", {"summary": "要 root", "resolved": False})]},
+        {"calls": [_script("清理", "rm -rf ~")]},
+        {"calls": [("finish", {"summary": "s", "resolved": False})]},
     ])
     session, lines, _context = _session(make_ctx, answers="y\n")
 
-    session.run()
+    outcome = session.run()
 
-    assert "执行这一批？" not in "\n".join(lines)
-    assert "不用 sudo" in fake.requests[1]["messages"][-1]["content"]
+    assert "执行这一批？" not in "\n".join(lines) and not outcome.scripts
+    assert "不删根目录或主目录" in fake.requests[1]["messages"][-1]["content"]
+
+
+def test_a_step_that_needs_root_may_use_sudo_in_its_own_batch(make_ctx, model_env, monkeypatch) -> None:
+    model_env([
+        {"calls": [_script("把属主改回来", "sudo chown -R me /opt/flocks", reversible=False)]},
+        {"calls": [("finish", {"summary": "要 root", "resolved": False})]},
+    ])
+    session, lines, _context = _session(make_ctx, interactive=False, diagnose_only=True)
+
+    outcome = session.run()
+
+    script = open(outcome.scripts[0]["script"], encoding="utf-8").read()
+    assert "sudo chown -R me /opt/flocks" in script and "要管理员权限，sudo 会要你输入密码" in script
+    assert "要管理员权限" in "\n".join(lines)
+
+    monkeypatch.setattr(sys, "platform", "win32")  # Windows has no sudo to ask for the password
+    assert any(pattern.search("sudo chown x") for pattern, _reason in ai._refusals())
 
 
 def test_a_failing_step_stops_the_batch(make_ctx, model_env, layout) -> None:
     marker = layout.root / "second-step"
     fake = model_env([
-        {"calls": [("propose_batch", {"title": "两步", "purpose": "p", "reversible": True, "steps": [
-            {"command": "exit 3", "explain": "失败"}, {"command": f"touch {marker}", "explain": "不该跑"}]})]},
+        {"calls": [_script("两步", "exit 3", f"touch {marker}")]},
         {"calls": [("finish", {"summary": "第一步失败", "resolved": False})]},
     ])
     session, _lines, _context = _session(make_ctx, answers="y\n")
@@ -288,7 +313,7 @@ def test_a_failing_step_stops_the_batch(make_ctx, model_env, layout) -> None:
     outcome = session.run()
 
     assert outcome.failed == 1 and not marker.exists()
-    assert "退出码 3" in fake.requests[1]["messages"][-1]["content"]
+    assert "第 1 步退出码 3" in fake.requests[1]["messages"][-1]["content"]
 
 
 def test_anthropic_protocol(make_ctx, model_env, layout) -> None:
@@ -445,12 +470,10 @@ def test_a_repair_that_ran_but_left_the_failure_is_offered_to_the_model(plan, mo
 # ------------------------------------------------------------------ what the first review found
 
 
-def _batch(title: str, *commands: str) -> tuple:
-    return ("propose_batch", {"title": title, "purpose": "p", "reversible": True,
-                              "steps": [{"command": command, "explain": "x"} for command in commands]})
+_batch = _script
 
 
-def test_a_diagnosis_leaves_nothing_behind(make_ctx, model_env, layout) -> None:
+def test_a_diagnosis_leaves_nothing_behind_but_the_script(make_ctx, model_env, layout) -> None:
     logs = layout.root / "logs"
     logs.mkdir(parents=True)
     (logs / "backend.log").write_text("ERROR x\n", encoding="utf-8")
@@ -462,8 +485,9 @@ def test_a_diagnosis_leaves_nothing_behind(make_ctx, model_env, layout) -> None:
 
     session.run()
 
-    assert sorted(path.name for path in logs.iterdir()) == ["backend.log"]
-    assert not session.journal_written
+    names = sorted(path.name for path in logs.iterdir())
+    assert len(names) == 2 and names[0] == "backend.log" and names[1].startswith("doctor-repair-")
+    assert names[1].endswith(".sh") and not session.journal_written
 
 
 def test_a_declined_batch_leaves_no_record_either(make_ctx, model_env, layout) -> None:
@@ -578,7 +602,7 @@ def test_no_model_batch_runs_while_an_upgrade_is_under_way(plan, model_env, layo
 
     runner.main(["--ai", "--problem", "x"], stdin=_Terminal("y\ny\n\n"), stdout=out)
 
-    assert not marker.exists() and "现在不能执行：升级正在进行" in out.getvalue()
+    assert not marker.exists() and "现在不能运行：升级正在进行" in out.getvalue()
 
 
 def test_the_cores_model_part_only_diagnoses(monkeypatch, make_ctx, model_env, layout) -> None:
@@ -595,6 +619,7 @@ def test_the_cores_model_part_only_diagnoses(monkeypatch, make_ctx, model_env, l
 
     assert not marker.exists() and "执行这一批？" not in out.getvalue()
     assert "这里只诊断" in out.getvalue() and "这次只诊断" in fake.requests[0]["messages"][0]["content"]
+    assert f"$ touch {marker}" in out.getvalue() and not list(layout.tmp_path.rglob("doctor-repair-*"))
     assert "现在：另一个升级命令正在进行" in json.dumps(fake.requests[0], ensure_ascii=False)
 
 
@@ -862,7 +887,7 @@ def test_a_check_after_a_batch_keeps_the_doctors_settings_out_too(plan, model_en
 
     runner.main(["--ai", "--problem", "x"], stdin=_Terminal("y\ny\n\n"), stdout=io.StringIO())
 
-    assert seen == [[], [], []]  # the rules, the model's check, the check after the batch
+    assert seen == [[], [], [], []]  # the rules, the check the script's report carries, the model's, the last
 
 
 def test_env_references_in_the_model_settings_still_resolve(layout, make_ctx, monkeypatch, model_env) -> None:
