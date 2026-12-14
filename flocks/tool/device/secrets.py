@@ -220,7 +220,7 @@ def unreadable_secrets_message(device_name: str, keys: List[str]) -> str:
     return (
         f"本机读不到设备「{device_name}」已保存的 {'、'.join(keys)}：设备的密码、密钥只存在保存它的那台机器上"
         "（config/.secret.json），不随数据库同步。双机部署时，在本机重新填写并保存，"
-        "或把另一台的 config/.secret.json 同步到本机。"
+        "或按双机部署说明把另一台的凭证同步到本机（企业版加密存放，不能直接拷贝那台的文件）。"
     )
 
 

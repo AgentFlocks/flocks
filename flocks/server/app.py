@@ -376,6 +376,19 @@ async def _serving_lifespan(app: FastAPI):
     except Exception as e:
         log.warning("credential.env_migration.failed", {"error": str(e)})
 
+    # Channel secrets flocks.json still holds in plaintext move to .secret.json (idempotent)
+    try:
+        from flocks.security.channel_secrets import migrate_plaintext_channel_secrets
+
+        _schedule_startup_phase(
+            app,
+            log,
+            "channel_secrets.migrate_plaintext",
+            migrate_plaintext_channel_secrets,
+        )
+    except Exception as e:
+        log.warning("channel_secrets.migration.failed", {"error": str(e)})
+
     # Sync new catalog models into flocks.json for existing providers (idempotent)
     try:
         from flocks.provider.model_catalog import sync_catalog_models_to_config
