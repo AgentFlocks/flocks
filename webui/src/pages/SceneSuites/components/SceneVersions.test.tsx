@@ -52,12 +52,24 @@ describe('SceneVersions', () => {
     expect(screen.queryByText(/versions\.localVersion/)).not.toBeInTheDocument();
   });
 
-  it('keeps the catalog version on the card of an incomplete install whose catalog moved on', () => {
-    // A new version adding a required component leaves the suite partial, not updatable.
+  it('offers the update, and takes what the new version adds, on the card of an incomplete install of an older version', () => {
+    // A part the installed version lists is missing and the catalog moved on: the update puts
+    // the new version in place, parts and all, once what it adds to the configuration is filled in.
     const suite = { ...SUITE, state: 'partial', installedVersion: '1.0.0' } as unknown as HubSceneSuite;
-    render(<SceneVersions suite={suite} detail={{ ...DETAIL, suite }} check={null} onSavePrepared={vi.fn()} />);
+    render(<SceneVersions suite={suite} detail={{ ...DETAIL, suite }} check={CHECK} onSavePrepared={vi.fn()} />);
     expect(screen.getByText('versions.current v1.0.0')).toBeInTheDocument();
+    expect(screen.getByText('versions.updatableTo')).toBeInTheDocument();
+    expect(screen.getByText('versions.newVersion')).toBeInTheDocument();
+    expect(screen.queryByText(/versions\.localVersion/)).not.toBeInTheDocument();
+    expect(screen.getByText('versions.prepareTitle')).toBeInTheDocument();
+  });
+
+  it('keeps the catalog version on the card of an incomplete install newer than the catalog', () => {
+    const suite = { ...SUITE, state: 'partial', installedVersion: '1.2.0' } as unknown as HubSceneSuite;
+    render(<SceneVersions suite={suite} detail={{ ...DETAIL, suite, installedVersion: '1.2.0' }} check={null} onSavePrepared={vi.fn()} />);
+    expect(screen.getByText('versions.current v1.2.0')).toBeInTheDocument();
     expect(screen.getByText('versions.localVersion v1.1.0')).toBeInTheDocument();
+    expect(screen.queryByText('versions.updatableTo')).not.toBeInTheDocument();
     expect(screen.queryByText('versions.upToDate')).not.toBeInTheDocument();
   });
 

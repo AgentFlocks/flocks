@@ -515,8 +515,13 @@ async def _detail_once(suite_id: str, user: Any) -> SceneDetail:
         root = scene_root(suite_id, installed=entry.installed)
         readme = scene_meta_mod.read_text_file(root, scene_meta_mod.README_FILE)
         changelog = scene_meta_mod.parse_changelog(scene_meta_mod.read_text_file(root, scene_meta_mod.CHANGELOG_FILE))
-        # The catalog's copy may be newer than the installed one: its history lists the update.
-        if entry.installed and entry.state == "updateAvailable":
+        # The catalog's copy may be newer than the installed one: its history lists the update.  So
+        # for an installed copy left incomplete by a newer version (one adding parts): its update too.
+        newer_offered = entry.state == "updateAvailable" or (
+            entry.state == "partial" and bool(entry.installedVersion)
+            and scene_meta_mod.version_key(entry.version) > scene_meta_mod.version_key(entry.installedVersion)
+        )
+        if entry.installed and newer_offered:
             catalog_root = scene_root(suite_id, installed=False)
             newer = scene_meta_mod.parse_changelog(scene_meta_mod.read_text_file(catalog_root, scene_meta_mod.CHANGELOG_FILE))
             if newer:

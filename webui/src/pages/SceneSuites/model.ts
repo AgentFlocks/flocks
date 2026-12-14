@@ -86,8 +86,36 @@ export function needsConfiguration(suite: HubSceneSuite): boolean {
   return isInstalled(suite) && suite.configured === false;
 }
 
+/** A version's numbers (digit runs without leading zeros), compared as the catalog compares them
+ * (flocks.hub.catalog._version_tuple); kept as text, so a long run loses nothing. */
+function versionNumbers(value: string): string[] {
+  const parts = value.match(/\d+/g);
+  return parts ? parts.map((part) => part.replace(/^0+(?=\d)/, '')) : ['0'];
+}
+
+function compareNumber(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isOlderVersion(installed: string, latest: string): boolean {
+  const a = versionNumbers(installed);
+  const b = versionNumbers(latest);
+  for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
+    const order = compareNumber(a[index], b[index]);
+    if (order !== 0) return order < 0;
+  }
+  return a.length < b.length;
+}
+
 export function isUpdatable(suite: HubSceneSuite): boolean {
-  return isInstalled(suite) && suite.state === 'updateAvailable' && !isComingSoon(suite);
+  if (!isInstalled(suite) || isComingSoon(suite)) return false;
+  if (suite.state === 'updateAvailable') return true;
+  // Incomplete next to a newer version (one that adds parts leaves the installed copy so): the
+  // update puts that version in place, parts and all, and only the version page takes the
+  // configuration it adds (补全安装 refuses until that is filled in).
+  return suite.state === 'partial' && Boolean(suite.installedVersion)
+    && isOlderVersion(suite.installedVersion as string, suite.version);
 }
 
 export function displayName(suite: HubSceneSuite, zh: boolean): string {
