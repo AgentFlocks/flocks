@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { sceneSuiteErrorMessage } from './sceneSuites';
+import { sceneSuiteErrorCode, sceneSuiteErrorMessage } from './sceneSuites';
 
 function httpError(data: unknown) {
   return Object.assign(new Error('Request failed with status code 422'), { response: { data } });
@@ -24,5 +24,16 @@ describe('sceneSuiteErrorMessage', () => {
   it('falls back to the error itself, then to the fallback', () => {
     expect(sceneSuiteErrorMessage(httpError({ message: '  ' }), 'x')).toBe('Request failed with status code 422');
     expect(sceneSuiteErrorMessage(null, '操作失败')).toBe('操作失败');
+  });
+});
+
+describe('sceneSuiteErrorCode', () => {
+  it('reads the code of a structured refusal from a request or a stream', () => {
+    expect(sceneSuiteErrorCode(httpError({ error: 'HTTPException', message: { code: 'scene_busy', message: 'm' } }))).toBe('scene_busy');
+    expect(sceneSuiteErrorCode(httpError({ detail: { code: 'scene_busy', message: 'm' } }))).toBe('scene_busy');
+    expect(sceneSuiteErrorCode(Object.assign(new Error('m'), { detail: { code: 'scene_busy', message: 'm' } }))).toBe('scene_busy');
+    expect(sceneSuiteErrorCode(httpError({ error: 'HTTPException', message: '纯文本' }))).toBeNull();
+    expect(sceneSuiteErrorCode(new Error('x'))).toBeNull();
+    expect(sceneSuiteErrorCode(null)).toBeNull();
   });
 });

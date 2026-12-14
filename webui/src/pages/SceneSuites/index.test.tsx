@@ -502,6 +502,18 @@ describe('SceneSuitesPage', () => {
     await waitFor(() => expect(hubAPI.updateStream).toHaveBeenCalledWith('component', 'vuln-exposure', expect.any(Function)));
   });
 
+  it('tells an update refused because the scene is busy as a notice, not a failure', async () => {
+    const busy = '该场景正在安装、更新或卸载，请等这次操作结束后再试。';
+    hubAPI.updateStream.mockRejectedValueOnce(Object.assign(new Error(busy), { status: 409, detail: { code: 'scene_busy', message: busy } }));
+    renderPage('/scenes/suites?scene=vuln-exposure&tab=detail&detail=versions');
+    await userEvent.click(await screen.findByRole('button', { name: 'actions.update' }));
+    await waitFor(() => expect(toast.warning).toHaveBeenCalledWith('toast.busy', busy));
+    expect(toast.error).not.toHaveBeenCalledWith('toast.updateFailed', expect.anything());
+    const dock = await screen.findByTestId('scene-operation-dock');
+    expect(within(dock).getByText('progress.busy')).toBeInTheDocument();
+    expect(within(dock).getByText(busy)).toHaveClass('bg-amber-50');
+  });
+
   it('keeps 立即更新 off while the new version needs settings filled in', async () => {
     sceneSuitesAPI.updateCheck.mockResolvedValue({ data: {
       ok: false, targetVersion: '1.1.0', incompatible: {}, prepared: {},
