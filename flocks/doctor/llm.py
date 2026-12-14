@@ -118,6 +118,23 @@ def _config(config_dir: Path) -> dict:
     return {}
 
 
+def _unreadable_config(config_dir: Path) -> str:
+    """Why the configuration the model is named in cannot be read, or ``""``: a broken
+    flocks.json is itself a reason the service does not start."""
+    for name in CONFIG_FILE_NAMES:
+        path = config_dir / name
+        if not path.is_file():
+            continue
+        try:
+            data = load_jsonc(path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            return f"{name} 读不了（{exc.strerror or exc}）"
+        except ValueError as exc:
+            return f"{name} 解析不了（{exc}）"
+        return "" if isinstance(data, dict) else f"{name} 不是一个 JSON 对象"
+    return ""
+
+
 def _resolve_refs(value: str, secrets: dict, env) -> str:
     """``{secret:ID}`` and ``{env:VAR}`` as the runtime resolves them (Config.replace_*_refs); *env*
     is the environment the endpoint is resolved in (the doctor keeps its own settings out of
@@ -177,6 +194,12 @@ def resolve_endpoint(config_dir: Path, environ: Optional[dict] = None) -> ModelE
         if isinstance(models, dict) and models:
             candidates.append((provider_id, next(iter(models))))
     if not candidates:
+        broken = _unreadable_config(config_dir)
+        if broken:
+            raise ModelUnavailable(
+                f"{broken}，读不到配好的模型：先改正这个文件，或者设置 FLOCKS_DOCTOR_MODEL、"
+                "FLOCKS_DOCTOR_BASE_URL、FLOCKS_DOCTOR_API_KEY 指一个 OpenAI 兼容的接口再运行"
+            )
         raise ModelUnavailable(
             "这份安装还没有配模型：在页面的「模型」里配一个默认模型；或者设置 FLOCKS_DOCTOR_MODEL、"
             "FLOCKS_DOCTOR_BASE_URL、FLOCKS_DOCTOR_API_KEY 指一个 OpenAI 兼容的接口"

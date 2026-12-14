@@ -324,6 +324,8 @@ def _collect_core(digest: Digest, facts: dict, timeline: Timeline) -> None:
                      f"开始于 {_when(pending.get('started_at_unix_ms'))}" + (f"，原因 {pending.get('reason')}" if pending.get("reason") else ""))
     if facts.get("upgrade_in_progress"):
         lines.append(f"现在：{facts['upgrade_in_progress']}")
+    if facts.get("service_account"):
+        lines.append(f"服务账号：{facts['service_account']}（服务以它运行；数据、配置、日志归它所有）")
     if lines:
         digest.add("企业版的发布和切换（state/upgrade.json）", "\n".join(lines), "state/upgrade.json")
     private = [Path(os.path.realpath(str(path))) for path in facts.get("private_paths") or [] if path]
