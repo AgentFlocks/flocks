@@ -33,6 +33,7 @@ from flocks.contracts.webui.store import WebUIPagesStore, webui_contract_page_ro
 from flocks.hub import access as hub_access
 from flocks.hub.catalog import scene_suite_workspace_owner_lists, scene_suite_workspace_owners
 from flocks.hub.scenes import clock as scene_clock
+from flocks.plugin_access import guards as plugin_access_guards
 from flocks.server.routes.event import publish_event
 from flocks.utils.log import Log
 
@@ -511,6 +512,8 @@ async def create_webui_page(req: WebUIPageCreateRequest, _admin: object = Depend
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    # Who may open the new page follows the install policy, as for a plugin from the hub.
+    await plugin_access_guards.installed("webui", detail.manifest.id)
 
     try:
         build = _builder.build(detail.manifest.id)
@@ -871,15 +874,32 @@ async def import_webui_page(
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(zf.read(member))
             _normalize_import_manifest(extracted_root, page_id)
-            if _store.page_exists(page_id) and not overwrite:
+            replacing = _store.page_exists(page_id)
+            if replacing and not overwrite:
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"page already exists: {page_id}")
             # A page imported again under an id a policy guards is replaced
             # only where that page could be served (a new one may not be there yet).
             await _require_page_access(page_id, existing=False)
+            # Overwritten only where it is a standalone page (here or in the project, which gets a copy
+            # here): a scene workspace's page, or a workspace folder of that name, would be shadowed or
+            # removed by a standalone copy.
+            existing = _store.page_dir(page_id) if replacing else None
+            if existing is not None and (
+                _store.workspace_id_for_path(existing) is not None
+                or not (existing / "manifest.json").is_file()
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"page {page_id} belongs to a workspace and cannot be replaced by an import",
+                )
             target = _store.root_page_dir(page_id)
             if target.exists():
                 shutil.rmtree(target)
             shutil.move(str((temp_root / page_id).resolve()), str(target))
+        if not replacing:
+            # A page imported anew: who may open it follows the install policy, as for a plugin
+            # from the hub.  One imported over keeps its rule.
+            await plugin_access_guards.installed("webui", page_id)
         hub_access.contents_changed()
         try:
             build = _builder.build(page_id)

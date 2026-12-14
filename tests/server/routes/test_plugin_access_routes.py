@@ -40,6 +40,19 @@ Case list (编号 | 场景):
      skill, the project's legacy and draft-only workflows (not a template-only
      one) -- once each, everyone's to use, with no hub install or remove; a hub
      plugin made locally is not listed twice
+  R15 what an admin makes on the pages besides skills, agents and workflows --
+     a custom device template, a YAML tool, a WebUI page, created or imported --
+     follows the install policy as a hub install does: with 严格白名单 it is
+     open to no member; with 默认协同 the tool and pages are everyone's and the
+     device is open to no member; a tool added to a provider already there and
+     a page imported over one keep their rule
+  R16 a tool's rule follows its plugin's definitions on disk: a provider
+     emptied by deleting its tools starts closed again under 严格白名单; a
+     standalone tool sharing a provider's id keeps that provider's rule; a tool
+     granted to a member, deleted and made again does not keep the grant; a tool
+     named like a tools/ category (mcp) is a plugin of its own
+  R17 an import does not overwrite a page of a scene workspace, nor a
+     workspace folder of the same name: 409, the workspace stays as it was
 """
 
 from __future__ import annotations
@@ -778,3 +791,237 @@ async def test_r14_hub_lists_plugins_made_before_the_rules(client, signed_in, mo
     assert "old-notes" in mine
     signed_in("bob")
     assert "alice-notes" not in {row["id"] for row in (await client.get("/api/hub/catalog", params={"includeLocal": "true"})).json()}
+
+
+def _page_archive(page_id: str) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr(f"{page_id}/manifest.json", json.dumps({
+            "id": page_id, "title": page_id, "route": f"/contracts/webui/{page_id}", "icon": "LayoutDashboard",
+            "order": 10, "enabled": True, "placement": "home.after", "entry": "src/index.tsx", "updatedAt": 1,
+        }))
+        zf.writestr(f"{page_id}/src/index.tsx", "export default function Page(){return <div>ok</div>;}")
+    return buffer.getvalue()
+
+
+async def test_r15_admin_made_devices_tools_and_pages_follow_the_install_policy(client, signed_in, monkeypatch, tmp_path):
+    from flocks.contracts.webui.builder import WebUIPageBuilder
+    from flocks.contracts.webui.store import WebUIPagesStore
+    from flocks.plugin_access import resolve
+    from flocks.plugin_access.store import AccessStore
+    from flocks.server.routes import device as device_routes
+    from flocks.server.routes import webui as webui_routes
+    from flocks.tool import tool_loader
+    from flocks.tool.device.models import DeviceTemplate
+    from flocks.tool.registry import ToolRegistry
+
+    # Tools are written under the user's plugins directory, where the rules find them.
+    monkeypatch.setattr(tool_loader, "_TOOLS_SUBDIR", resolve.user_plugins_root() / "tools")
+    monkeypatch.setenv("FLOCKS_CONTRACTS_WEBUI_ROOT", str(tmp_path / "pages"))
+    store = WebUIPagesStore()
+    webui_routes.reset_route_dependencies(store=store, builder=WebUIPageBuilder(store))
+    # The template's files and the tool reload are the device page's business (tests/tool).
+    monkeypatch.setattr(device_routes, "create_custom_device_template", lambda body: DeviceTemplate(
+        plugin_id=body.plugin_id, storage_key=body.plugin_id, service_id=body.service_id, name=body.name,
+        installed=True, state="installed", source="global",
+    ))
+
+    async def make(suffix: str) -> None:
+        device = await client.post("/api/devices/templates/custom", json={
+            "plugin_id": f"dev_{suffix}", "name": f"Device {suffix}", "service_id": f"dev_{suffix}",
+        })
+        assert device.status_code == 201, device.text
+        tool = await client.post("/api/tools", json={
+            "name": f"lookup_{suffix}", "handler": {"type": "http", "method": "GET", "url": "https://example.invalid"},
+        })
+        assert tool.status_code == 201, tool.text
+        page = await client.post("/api/contracts/webui/pages", json={"id": f"page-{suffix}", "title": suffix})
+        assert page.status_code == 201, page.text
+        imported = await client.post(
+            "/api/contracts/webui/pages/import",
+            files={"file": (f"imported-{suffix}.zip", _page_archive(f"imported-{suffix}"), "application/zip")},
+        )
+        assert imported.status_code == 200, imported.text
+
+    async def rules() -> dict:
+        return {key: [g.subject.key() for g in rule.grants] for key, rule in (await AccessStore.state(fresh=True)).rules.items()}
+
+    from flocks.hub import access as hub_access
+    from flocks.plugin_access.hub_policy import PluginAccessHubPolicy
+
+    async def bob_sees() -> tuple[set[str], set[str]]:
+        signed_in("bob")
+        tools = {item["name"] for item in (await client.get("/api/tools")).json()}
+        pages = set()
+        for page_id in ("page-strict", "imported-strict", "page-open", "imported-open"):
+            if (await client.get(f"/api/contracts/webui/pages/{page_id}")).status_code == 200:
+                pages.add(page_id)
+        signed_in("admin")
+        return tools, pages
+
+    policy = PluginAccessHubPolicy()
+    hub_access.register_policy(policy)  # as the app does when it starts: pages ask it who may open them
+    try:
+        signed_in("admin")
+        strict = await client.put("/api/plugin-access/settings", json={"new_plugin_default": "none", "members_can_discover": False})
+        assert strict.status_code == 200, strict.text
+        await make("strict")
+        made = await rules()
+        for key in ("device:dev_strict", "tool:lookup_strict", "webui:page-strict", "webui:imported-strict"):
+            assert made.get(key) == [], (key, made)  # a rule, opened to nobody: admins only
+
+        opened = await client.put("/api/plugin-access/settings", json={"new_plugin_default": "all", "members_can_discover": False})
+        assert opened.status_code == 200, opened.text
+        await make("open")
+        made = await rules()
+        assert made.get("device:dev_open") == []  # a device starts closed whatever the default
+        for key in ("tool:lookup_open", "webui:page-open", "webui:imported-open"):
+            assert key not in made, (key, made)  # no rule: everyone's, as a hub plugin installed open
+
+        tools, pages = await bob_sees()
+        assert "lookup_open" in tools and "lookup_strict" not in tools
+        assert pages == {"page-open", "imported-open"}
+
+        # Joining a plugin already there, or importing over one, leaves its rule as it was.
+        await client.put("/api/plugin-access/settings", json={"new_plugin_default": "none", "members_can_discover": False})
+        provider_tool = await client.post("/api/tools", json={
+            "name": "lookup_more", "provider": "shared_api",
+            "handler": {"type": "http", "method": "GET", "url": "https://example.invalid"},
+        })
+        assert provider_tool.status_code == 201, provider_tool.text
+        assert (await rules()).get("tool:shared_api") == []  # the provider's first tool starts it
+        await client.put("/api/plugin-access/plugins/tool/shared_api", json={
+            "grants": [{"subject": {"kind": "user", "id": "u-bob"}, "level": "use"}],
+        })
+        second = await client.post("/api/tools", json={
+            "name": "lookup_again", "provider": "shared_api",
+            "handler": {"type": "http", "method": "GET", "url": "https://example.invalid"},
+        })
+        assert second.status_code == 201, second.text
+        reimported = await client.post(
+            "/api/contracts/webui/pages/import?overwrite=true",
+            files={"file": ("imported-open.zip", _page_archive("imported-open"), "application/zip")},
+        )
+        assert reimported.status_code == 200, reimported.text
+        made = await rules()
+        assert made.get("tool:shared_api") == ["user:u-bob"]
+        assert "webui:imported-open" not in made
+    finally:
+        hub_access.unregister_policy(policy)
+        for name in [n for n in list(ToolRegistry._tools) if n.startswith("lookup_")]:
+            ToolRegistry._tools.pop(name, None)
+
+
+async def test_r16_tool_rules_follow_the_definitions_on_disk(client, signed_in, monkeypatch):
+    from flocks.plugin_access import resolve
+    from flocks.plugin_access.store import AccessStore
+    from flocks.tool import tool_loader
+    from flocks.tool.registry import ToolRegistry
+
+    monkeypatch.setattr(tool_loader, "_TOOLS_SUBDIR", resolve.user_plugins_root() / "tools")
+    handler = {"type": "http", "method": "GET", "url": "https://example.invalid"}
+
+    async def default(value: str) -> None:
+        resp = await client.put("/api/plugin-access/settings", json={"new_plugin_default": value, "members_can_discover": False})
+        assert resp.status_code == 200, resp.text
+
+    async def make(name: str, provider: str | None = None) -> None:
+        body = {"name": name, "handler": handler, **({"provider": provider} if provider else {})}
+        resp = await client.post("/api/tools", json=body)
+        assert resp.status_code == 201, resp.text
+
+    async def rule(plugin_id: str):
+        found = (await AccessStore.state(fresh=True)).rules.get(f"tool:{plugin_id}")
+        return None if found is None else [g.subject.key() for g in found.grants]
+
+    signed_in("admin")
+    try:
+        # A provider whose only tool was deleted leaves its directory behind: its next first tool is new.
+        await default("all")
+        await make("emptied_one", "emptied_api")
+        assert (await client.delete("/api/tools/emptied_one")).status_code == 200
+        await default("none")
+        await make("emptied_two", "emptied_api")
+        assert await rule("emptied_api") == []
+
+        # A standalone tool named like a provider that is there shares its id: the provider stays open.
+        await default("all")
+        await make("open_member_tool", "shared_open")
+        await default("none")
+        await make("shared_open")
+        assert await rule("shared_open") is None
+
+        # Granted, deleted, made again: the new tool is not the old one's to the member.
+        await make("granted_tool")
+        shared = await client.put("/api/plugin-access/plugins/tool/granted_tool", json={
+            "grants": [{"subject": {"kind": "user", "id": "u-bob"}, "level": "use"}],
+        })
+        assert shared.status_code == 200, shared.text
+        assert await rule("granted_tool") == ["user:u-bob"]
+        assert (await client.delete("/api/tools/granted_tool")).status_code == 200
+        assert await rule("granted_tool") is None
+        await make("granted_tool")
+        assert await rule("granted_tool") == []
+
+        # A tools/ category directory (mcp, api, ...) holds other plugins, not one under its name.
+        mcp = resolve.user_plugins_root() / "tools" / "mcp"
+        mcp.mkdir(parents=True, exist_ok=True)
+        (mcp / "some_server.yaml").write_text("name: some_server\n", encoding="utf-8")
+        await make("mcp")
+        assert await rule("mcp") == []
+    finally:
+        for name in ("emptied_one", "emptied_two", "open_member_tool", "shared_open", "granted_tool", "mcp"):
+            ToolRegistry._tools.pop(name, None)
+
+
+async def test_r17_import_does_not_overwrite_a_workspace_page(client, signed_in, monkeypatch, tmp_path):
+    from flocks.contracts.webui.builder import WebUIPageBuilder
+    from flocks.contracts.webui.store import WebUIPagesStore
+    from flocks.server.routes import webui as webui_routes
+
+    root, project = tmp_path / "pages", tmp_path / "project-pages"
+    store = WebUIPagesStore(root=root, project_root=project, legacy_root=None)
+    webui_routes.reset_route_dependencies(store=store, builder=WebUIPageBuilder(store))
+
+    def manifest(page_id: str) -> str:
+        return json.dumps({
+            "id": page_id, "title": page_id, "route": f"/contracts/webui/{page_id}", "icon": "LayoutDashboard",
+            "order": 10, "enabled": True, "placement": "home.after", "entry": "src/index.tsx", "updatedAt": 1,
+        })
+
+    workspace = root / "opsdesk"
+    (workspace / "alerts" / "src").mkdir(parents=True)
+    (workspace / "workspace.json").write_text(json.dumps({
+        "id": "opsdesk", "title": "Ops", "icon": "ShieldCheck", "order": 10, "enabled": True, "placement": "sceneWorkspace",
+        "defaultPageId": "ops-alerts", "sections": [{"id": "main", "label": "Main", "pageIds": ["ops-alerts"], "defaultPageId": "ops-alerts"}],
+    }), encoding="utf-8")
+    (workspace / "alerts" / "manifest.json").write_text(manifest("ops-alerts"), encoding="utf-8")
+    (workspace / "alerts" / "src" / "index.tsx").write_text("export default function Page(){return <div>alerts</div>;}", encoding="utf-8")
+    (project / "proj-page" / "src").mkdir(parents=True)
+    (project / "proj-page" / "manifest.json").write_text(manifest("proj-page"), encoding="utf-8")
+    (project / "proj-page" / "src" / "index.tsx").write_text("export default 1;\n", encoding="utf-8")
+
+    def files(base):
+        return sorted(str(path.relative_to(base)) for path in base.rglob("*"))
+
+    before, project_before = files(root), files(project)
+    signed_in("admin")
+    # A workspace's page, and a workspace folder of the page's name: not replaced by a standalone copy.
+    for page_id in ("ops-alerts", "opsdesk"):
+        resp = await client.post(
+            "/api/contracts/webui/pages/import?overwrite=true",
+            files={"file": (f"{page_id}.zip", _page_archive(page_id), "application/zip")},
+        )
+        assert resp.status_code == 409, (page_id, resp.text)
+    assert files(root) == before
+    # A standalone page of the project is restored over as before: a copy in the user's root.
+    restored = await client.post(
+        "/api/contracts/webui/pages/import?overwrite=true",
+        files={"file": ("proj-page.zip", _page_archive("proj-page"), "application/zip")},
+    )
+    assert restored.status_code == 200, restored.text
+    assert (root / "proj-page" / "manifest.json").is_file()
+    assert files(project) == project_before

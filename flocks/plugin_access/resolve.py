@@ -576,6 +576,27 @@ def _tool_directory(plugin_type: str, plugin_id: str) -> tuple[Optional[Path], b
     return None, False
 
 
+def tool_plugin_present(plugin_type: str, plugin_id: str) -> bool:
+    """Whether a tool or device plugin of this id has a definition on disk, in any plugins root.
+
+    A definition file under the id, or a directory of that name holding one: a provider
+    directory whose tools were all deleted is no plugin any more.
+    """
+    for root, _shipped in plugin_roots():
+        base = root / "tools"
+        groups = ("device",) if plugin_type == "device" else ("api", "mcp", "generated", "python", "")
+        for group in groups:
+            parent = base / group if group else base
+            if any((parent / f"{plugin_id}{suffix}").is_file() for suffix in (".yaml", ".yml", ".py")):
+                return True
+            if not group and plugin_id in _TOOL_GROUPS:
+                continue  # tools/mcp, tools/api, ...: a category holding other plugins, not one of this name
+            directory = parent / plugin_id
+            if directory.is_dir() and any(child.is_file() and _entry_id(child) for child in _children(directory)):
+                return True
+    return False
+
+
 async def describe(plugin_type: str, plugin_id: str, *, hub_entry: Any = None) -> PluginInfo:
     """What kind of plugin *plugin_id* is (a plugin Flocks cannot find: no path, no code found)."""
     if plugin_type == "skill":

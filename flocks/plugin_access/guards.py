@@ -13,6 +13,7 @@ them and picks the level from the route.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Callable, Iterable, Optional, TypeVar
 
 from fastapi import HTTPException, Request
@@ -144,6 +145,30 @@ async def installed(plugin_type: str, plugin_id: str, *, open_to: Optional[str] 
         )
     except Exception as exc:
         log.error("plugin_access.install_rule_failed", {"type": plugin_type, "id": plugin_id, "error": str(exc)})
+
+
+def new_tool_plugin(path: Path | str) -> Optional[str]:
+    """The id of the tool plugin a tool file about to be written at *path* starts.
+
+    None when a plugin of that id is on disk already (the file joins it, or shares
+    its id: either way its rule stays) or *path* is not a tool plugin's.
+    """
+    found = resolve.plugin_for_path(path)
+    if found is None or found.type != "tool" or resolve.tool_plugin_present("tool", found.dir_id):
+        return None
+    return found.dir_id
+
+
+async def forget_tool_plugin_if_gone(plugin_id: str) -> None:
+    """A tool was deleted: once its plugin has no definition left, its rule goes too,
+    so a plugin made later under the id does not inherit who could use this one."""
+    try:
+        gone = not resolve.tool_plugin_present("tool", plugin_id)
+    except Exception as exc:
+        log.error("plugin_access.forget_failed", {"type": "tool", "id": plugin_id, "error": str(exc)})
+        return
+    if gone:
+        await forget("tool", plugin_id)
 
 
 async def forget(plugin_type: str, plugin_id: str) -> None:

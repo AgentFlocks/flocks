@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
 
+from flocks.plugin_access import guards as plugin_access_guards
 from flocks.server.auth import require_admin
 from flocks.server.config_mutation import serialized_config_mutation
 from flocks.server.routes._timing import log_route_timing
@@ -1822,6 +1823,8 @@ async def create_tool(request: CreateToolRequest, _admin: object = Depends(requi
         log.warning("tool.create.invalid_definition", {"error": str(e), "name": request.name})
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid tool definition: {e}")
 
+    # A tool of its own, or the first of its provider's directory, is a new plugin.
+    new_plugin = plugin_access_guards.new_tool_plugin(target_path)
     try:
         yaml_path = create_yaml_tool(data, provider=request.provider, tool_type=TOOL_TYPE_API)
     except ValueError as e:
@@ -1831,6 +1834,10 @@ async def create_tool(request: CreateToolRequest, _admin: object = Depends(requi
     except Exception as e:
         log.error("tool.create.error", {"error": str(e)})
         raise HTTPException(status_code=500, detail=str(e))
+    if new_plugin is not None:
+        # Who may use it follows the install policy, as for a plugin from the hub;
+        # a tool added to a plugin already there keeps that plugin's rule.
+        await plugin_access_guards.installed("tool", new_plugin, install_path=str(yaml_path))
 
     try:
         tool = yaml_to_tool(data, yaml_path)
@@ -1975,6 +1982,10 @@ async def delete_tool(name: str, _admin: object = Depends(require_admin)):
     from flocks.tool.tool_loader import delete_yaml_tool, delete_python_tool, find_yaml_tool
 
     ToolRegistry.init()
+    # The plugin the tool belongs to (a provider holds several), read while the tool is there.
+    from flocks.plugin_access import resolve as plugin_access_resolve
+
+    plugin = plugin_access_resolve.tool_plugins().get(name)
 
     deleted = False
     if find_yaml_tool(name):
@@ -1995,6 +2006,8 @@ async def delete_tool(name: str, _admin: object = Depends(require_admin)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Plugin tool not found: {name}",
         )
+    if plugin is not None and plugin.type == "tool":
+        await plugin_access_guards.forget_tool_plugin_if_gone(plugin.id)
 
     # The file deletion is already committed at this point. Keep the Hub
     # installation record consistent even when the in-memory refresh fails.
