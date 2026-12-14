@@ -1520,6 +1520,58 @@
   background-clip: padding-box;
 }
 
+/*
+ * Header module tabs: a thin bar under them when they do not all fit. Drawn with
+ * ::-webkit-scrollbar so Chrome, Edge and Safari keep it on screen (macOS hides
+ * overlay scrollbars until one scrolls) and only 6px tall; Firefox gets its thin one.
+ */
+.module-tabs-scrollbar,
+.dark .module-tabs-scrollbar {
+  /* Chrome ignores ::-webkit-scrollbar while scrollbar-color is set (.dark * sets it). */
+  scrollbar-color: auto !important;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar,
+.dark .module-tabs-scrollbar::-webkit-scrollbar {
+  height: 6px;
+  background: transparent;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar-track,
+.dark .module-tabs-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar-thumb {
+  background: #c4c8cc;
+  border-radius: 999px;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #a9aeb4;
+}
+
+.dark .module-tabs-scrollbar::-webkit-scrollbar-thumb {
+  background: #626e7c;
+  border: 0;
+  border-radius: 999px;
+}
+
+.dark .module-tabs-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #758292;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .module-tabs-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: #c4c8cc transparent !important;
+  }
+
+  .dark .module-tabs-scrollbar {
+    scrollbar-color: #626e7c transparent !important;
+  }
+}
+
 /* Keep the history gutter stable; show its thumb only while scrolling. */
 .session-history-scrollbar,
 .dark .session-history-scrollbar {
