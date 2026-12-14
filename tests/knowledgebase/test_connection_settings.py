@@ -754,3 +754,28 @@ async def test_concurrent_saves_publish_only_the_persisted_winner(app, files, mo
     loser = next(client for client in candidates if client is not winner)
     loser.close.assert_awaited_once()
     assert loser._http.is_closed
+
+
+@pytest.mark.asyncio
+async def test_blank_key_reuses_a_sealed_stored_key_opened(app, files, monkeypatch):
+    from flocks.security import sealed
+
+    class Codec:
+        def seal(self, values):
+            return None
+
+        def open(self, values):
+            return [v[len(sealed.SEALED_PREFIX):][::-1] if sealed.is_sealed(v) else None for v in values]
+
+    sealed.register_secret_codec(Codec())
+    try:
+        configured(files, key=sealed.SEALED_PREFIX + OLD_KEY[::-1])
+        before_secrets = files.secrets.read_bytes()
+        calls, _ = probe(monkeypatch)
+        response = await request(app, "PUT", json=put(files, key=""))
+        assert response.status_code == 200
+        assert len(calls) == 2
+        assert all(req.headers["authorization"] == f"Bearer {OLD_KEY}" for req in calls)
+        assert files.secrets.read_bytes() == before_secrets
+    finally:
+        sealed._reset_for_tests()

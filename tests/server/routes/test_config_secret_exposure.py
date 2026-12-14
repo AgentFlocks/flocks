@@ -566,3 +566,64 @@ def test_an_admin_cannot_save_a_mask_where_it_was_not_shown(monkeypatch):
     assert admin.patch("/api/config/", json=body).status_code == 200
     assert _raw()["mcp"]["runner"]["command"] == ["runner", "--api-key", "{env:FLOCKS_TEST_KEY}"]
     assert _raw()["theme"] == "dark"
+
+
+def test_a_refused_channel_save_leaves_the_accounts_secrets_as_they_were():
+    from flocks.config.config import Config
+    from flocks.config.config_writer import ConfigWriter
+    from flocks.security import get_secret_manager
+
+    get_secret_manager().set("channel_feishu_account_sales_appSecret", "OLD-SECRET")
+    ConfigWriter._write_raw({"channels": {"feishu": {"enabled": False, "appId": "cli_x", "accounts": {
+        "sales": {"appId": "cli_s", "appSecret": "{secret:channel_feishu_account_sales_appSecret}"}}}}})
+    Config.clear_cache()
+    admin = _client("admin")
+    body = admin.get("/api/config").json()
+    body["channels"]["feishu"]["accounts"]["sales"]["appSecret"] = "NEW-SECRET"
+    body["channels"]["feishu"]["accounts"]["new"] = {"appId": "cli_n", "appSecret": "NEW-ACCOUNT-SECRET"}
+    body["channels"]["feishu"]["dedupTtlSeconds"] = 30  # below what the channel accepts
+    assert admin.patch("/api/config/", json=body).status_code == 400
+    secrets = get_secret_manager()
+    assert secrets.get("channel_feishu_account_sales_appSecret") == "OLD-SECRET"
+    assert secrets.get("channel_feishu_account_new_appSecret") is None
+    assert _raw()["channels"]["feishu"]["accounts"]["sales"]["appSecret"] == "{secret:channel_feishu_account_sales_appSecret}"
+
+
+def test_an_account_taking_a_renamed_ones_name_in_a_later_save_gets_a_secret_of_its_own():
+    from flocks.config.config import Config
+    from flocks.config.config_writer import ConfigWriter
+    from flocks.security import get_secret_manager
+
+    secrets = get_secret_manager()
+    secrets.set("channel_feishu_account_sales_appSecret", "test-a")
+    ConfigWriter._write_raw({"channels": {"feishu": {"enabled": False, "appId": "cli_x", "accounts": {
+        "sales": {"appId": "cli_s", "appSecret": "{secret:channel_feishu_account_sales_appSecret}"}}}}})
+    Config.clear_cache()
+    admin = _client("admin")
+
+    def accounts_secrets():
+        accounts = _raw()["channels"]["feishu"]["accounts"]
+        return {
+            name: (account["appSecret"], secrets.get(account["appSecret"][len("{secret:"):-1]))
+            for name, account in accounts.items()
+        }
+
+    body = admin.get("/api/config").json()
+    accounts = body["channels"]["feishu"]["accounts"]
+    accounts["sales-east"] = accounts.pop("sales")
+    assert admin.patch("/api/config/", json=body).status_code == 200
+
+    body = admin.get("/api/config").json()
+    body["channels"]["feishu"]["accounts"]["sales"] = {"appId": "cli_b", "appSecret": "test-b"}
+    assert admin.patch("/api/config/", json=body).status_code == 200
+    saved = accounts_secrets()
+    assert saved["sales-east"][1] == "test-a" and saved["sales"][1] == "test-b"
+
+    body = admin.get("/api/config").json()
+    body["channels"]["feishu"]["accounts"]["sales"]["appSecret"] = "test-c"
+    assert admin.patch("/api/config/", json=body).status_code == 200
+    assert admin.patch("/api/config/", json={"channels": {"feishu": {"accounts": {"sales": {"appSecret": "test-d"}}}}}).status_code == 200
+    after = accounts_secrets()
+    assert after["sales-east"] == saved["sales-east"]
+    # The new account keeps its own secret id: changed in place, not moved on.
+    assert after["sales"] == (saved["sales"][0], "test-d")

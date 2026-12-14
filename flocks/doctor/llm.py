@@ -94,6 +94,31 @@ def load_jsonc(text: str) -> Any:
     return json.loads(cleaned)
 
 
+def _read_secrets(path: Path) -> tuple[dict, bool]:
+    """.secret.json with its sealed values opened; True when some did not open.
+
+    A sealed value opens through the edition's codec (the enterprise core): the
+    runtime is imported for it only when there is one to open.
+    """
+    secrets = _read_json(path)
+    sealed = [value for value in secrets.values() if isinstance(value, str) and value.startswith("enc:v1:")]
+    if not sealed:
+        return secrets, False
+    try:
+        from flocks.security.sealed import open_values
+
+        opened = open_values(sealed)
+    except Exception:  # noqa: BLE001 - the runtime is what may not import
+        opened = {}
+    out = {
+        key: (opened.get(value) if isinstance(value, str) and value in sealed else value)
+        for key, value in secrets.items()
+    }
+    return {key: value for key, value in out.items() if value is not None}, any(
+        opened.get(value) is None for value in sealed
+    )
+
+
 def _read_json(path: Path, *, jsonc: bool = False) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
@@ -173,7 +198,7 @@ def resolve_endpoint(config_dir: Path, environ: Optional[dict] = None) -> ModelE
         return ModelEndpoint(provider or "custom", model, api, explicit_url.rstrip("/"), explicit_key)
 
     config = _config(config_dir)
-    secrets = _read_json(config_dir / ".secret.json")
+    secrets, unopened = _read_secrets(config_dir / ".secret.json")
     catalog = _catalog()
     providers = config.get("provider") if isinstance(config.get("provider"), dict) else {}
 
@@ -229,7 +254,10 @@ def resolve_endpoint(config_dir: Path, environ: Optional[dict] = None) -> ModelE
                     key = env[name]
                     break
         if not base_url or not key:
-            problems.append(f"{provider_id} 缺{'接口地址' if not base_url else '密钥'}")
+            missing = "接口地址" if not base_url else "密钥"
+            if key == "" and unopened:
+                missing += "（密钥加密存放，企业版核心没在跑时解不开）"
+            problems.append(f"{provider_id} 缺{missing}")
             continue
         return ModelEndpoint(provider_id, model, api, base_url, key)
     raise ModelUnavailable(
