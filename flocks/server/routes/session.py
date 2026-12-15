@@ -4055,7 +4055,7 @@ async def _todos_at_replay_point(session_id: str, message_id: str) -> Optional[L
     from flocks.session.features.todo import TodoInfo
     from flocks.session.message import Message
 
-    messages = await Message.list(session_id)
+    messages = await Message.list(session_id, include_archived=True)
     message_ids = [message.id for message in messages]
     if message_id not in message_ids:
         return None
@@ -4097,9 +4097,12 @@ def _edited_part_metadata(part: Any, display_text: Optional[str]) -> Optional[Di
 async def _stop_replay_execution(session_id: str) -> None:
     """Stop and join the previous execution tree before rewinding history."""
     from flocks.session.agent_inbox import AgentInbox
+    from flocks.task.background import unfinished_background_runs_for_parent
 
     # Capture descendants and tasks before cancellation can unregister them.
     session_ids, tasks = AgentInbox.snapshot_tree(session_id)
+    # A cancelled background run still writes its receipt to this session.
+    tasks |= unfinished_background_runs_for_parent(session_id)
     await _abort_session_processing(session_id)
     if not await AgentInbox.wait_for_tree(session_ids, tasks):
         raise HTTPException(

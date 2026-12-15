@@ -817,6 +817,94 @@ describe('SessionChat provider retry notice', () => {
   });
 });
 
+describe('SessionChat history rewind of a resend', () => {
+  it('reads the history again once the new run starts or the replay fails, not on the old run going idle', async () => {
+    const historyRewound = vi.fn();
+    const refetch = vi.fn();
+    useSessionMessagesMock.mockReturnValue({
+      messages: [makeMessage({ id: 'msg-user', role: 'user' })],
+      loading: false,
+      error: null,
+      refetch,
+      historyRewound,
+      addMessage: vi.fn(),
+      updateMessage: vi.fn(),
+      updateMessagePart: vi.fn(),
+      removeMessage: vi.fn(),
+      clearMessages: vi.fn(),
+      replaceMessageText: vi.fn(),
+      truncateAfterMessage: vi.fn(),
+    });
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', live: true }));
+    await act(async () => { await Promise.resolve(); });
+    const emit = (type: string, properties: Record<string, unknown>) => act(() => {
+      useSSEOptionsRef.current.onEvent({ type, properties: { sessionID: 'sess-1', ...properties } });
+    });
+
+    emit('session.status', { status: { type: 'idle' } });
+    emit('message.updated', { info: { id: 'msg-user', sessionID: 'sess-1', role: 'user' } });
+    expect(historyRewound).not.toHaveBeenCalled();
+
+    emit('session.status', { status: { type: 'busy' } });
+    expect(historyRewound.mock.calls).toEqual([[true]]);
+    emit('session.error', { error: { name: 'SessionError', message: 'stopped' } });
+    expect(historyRewound.mock.calls).toEqual([[true], []]);
+
+    refetch.mockClear();
+    act(() => { useSSEOptionsRef.current.onReconnect(); });
+    expect(historyRewound).toHaveBeenCalledTimes(3);
+    expect(refetch).toHaveBeenCalled();
+  });
+
+  it.each(['accepted', 'refused'])('holds refetches from before the request (%s)', async (outcome) => {
+    const user = userEvent.setup();
+    const beginHistoryRewind = vi.fn();
+    const historyRewound = vi.fn();
+    const truncateAfterMessage = vi.fn();
+    const replaceMessageText = vi.fn();
+    useSessionMessagesMock.mockReturnValue({
+      messages: [makeMessage({
+        id: 'user-1', role: 'user', parts: [{ id: 'part-1', type: 'text', text: 'old text' } as Message['parts'][number]],
+      })],
+      loading: false,
+      error: null,
+      refetch: vi.fn(),
+      beginHistoryRewind,
+      historyRewound,
+      addMessage: vi.fn(),
+      updateMessage: vi.fn(),
+      updateMessagePart: vi.fn(),
+      removeMessage: vi.fn(),
+      clearMessages: vi.fn(),
+      replaceMessageText,
+      truncateAfterMessage,
+    });
+    const onError = vi.fn();
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1', display: { compact: false, showActions: true }, onError,
+    }));
+    const request = deferred<object>();
+    sessionApiResendMessageMock.mockReturnValue(request.promise);
+    await user.click(await screen.findByLabelText('chat.edit'));
+    fireEvent.change(screen.getByDisplayValue('old text'), { target: { value: 'new text' } });
+    await user.click(screen.getByLabelText('chat.sendEdited'));
+    expect(beginHistoryRewind).toHaveBeenCalledTimes(1);
+    expect(truncateAfterMessage).not.toHaveBeenCalled();
+
+    if (outcome === 'accepted') {
+      await act(async () => { request.resolve({}); });
+      expect(truncateAfterMessage).toHaveBeenCalledWith('user-1');
+      expect(historyRewound).not.toHaveBeenCalled();
+      return;
+    }
+    await act(async () => { request.reject(new Error('409')); });
+    expect(onError).toHaveBeenCalledWith('409');
+    expect(historyRewound).toHaveBeenCalledTimes(1);
+    expect(truncateAfterMessage).not.toHaveBeenCalled();
+    expect(replaceMessageText).toHaveBeenLastCalledWith('user-1', 'part-1', 'old text');
+  });
+});
+
 describe('SessionChat subagent permission requests', () => {
   const userMessage = makeMessage({
     id: 'msg-user',
