@@ -2553,6 +2553,8 @@ export default function SessionChat({
     replaceMessageText,
     markMessageStopped,
     truncateAfterMessage,
+    beginHistoryRewind,
+    historyRewound,
     hasOlder = false,
     hasNewer = false,
     loadingOlder = false,
@@ -3046,6 +3048,8 @@ export default function SessionChat({
           return;
         case 'session-status':
           sessionStatusRevisionRef.current += 1;
+          // A replayed run starts once the old replies are gone.
+          if (action.statusType !== 'idle') historyRewound?.(true);
           if (action.statusType === 'busy') {
             sessionBusyRef.current = true;
             if (
@@ -3244,6 +3248,7 @@ export default function SessionChat({
           return;
         }
         case 'session-error':
+          historyRewound?.();
           setIsStreaming(false);
           setIsCompacting(false);
           setIsDreaming(false);
@@ -3266,6 +3271,7 @@ export default function SessionChat({
       updateMessagePart,
       removeMessage,
       clearMessages,
+      historyRewound,
       refetch,
       refreshContextUsage,
       refreshContextUsageAfterTurn,
@@ -3371,6 +3377,7 @@ export default function SessionChat({
       if (!sessionId) return;
       void reconcileSessionStatusAfterReconnect();
       void refreshChildStatuses();
+      historyRewound?.();
       refetch();
       void refreshContextUsage();
       fetchPromptQueue();
@@ -4849,6 +4856,7 @@ export default function SessionChat({
     );
     replaceMessageText(editingMessageId, editingPartId, text);
     sessionStatusRevisionRef.current += 1;
+    beginHistoryRewind?.();
     try {
       await sessionApi.resendMessage(sessionId, editingMessageId, editingPartId, text);
       truncateAfterMessage(editingMessageId);
@@ -4856,6 +4864,7 @@ export default function SessionChat({
       resetEditingState();
     } catch (err) {
       replaceMessageText(editingMessageId, editingPartId, originalText);
+      historyRewound?.();
       removePendingContextUsage(pendingContextKey);
       if (!hasPersistedModelInvocation) {
         setSubmittedModelPromptSessionId((currentSessionId) => (
@@ -4872,8 +4881,10 @@ export default function SessionChat({
     editingRole,
     editingText,
     activeContextUsageSnapshot,
+    beginHistoryRewind,
     beginPendingContextUsage,
     hasPersistedModelInvocation,
+    historyRewound,
     replaceMessageText,
     removePendingContextUsage,
     reportActionError,
@@ -4892,6 +4903,7 @@ export default function SessionChat({
     suppressStreamingUntilIdleRef.current = false;
     isAtBottomRef.current = true;
     setActionMessageId(messageId);
+    beginHistoryRewind?.();
     try {
       await sessionApi.regenerateMessage(sessionId, messageId);
       const truncateTarget = getRegenerateTruncateTarget(messagesRef.current, messageId);
@@ -4904,11 +4916,21 @@ export default function SessionChat({
         resetEditingState();
       }
     } catch (err) {
+      historyRewound?.();
       reportActionError(t('chat.errors.regenerateFailed'), err);
     } finally {
       setActionMessageId(null);
     }
-  }, [editingMessageId, reportActionError, resetEditingState, sessionId, t, truncateAfterMessage]);
+  }, [
+    beginHistoryRewind,
+    editingMessageId,
+    historyRewound,
+    reportActionError,
+    resetEditingState,
+    sessionId,
+    t,
+    truncateAfterMessage,
+  ]);
 
   useEffect(() => {
     if (!editingMessageId) return;
