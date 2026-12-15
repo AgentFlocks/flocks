@@ -198,6 +198,11 @@ def build_service_config(
     )
 
 
+def configured_port() -> int:
+    """The port a start from this environment listens on, with nothing on the command line."""
+    return build_service_config(default_server_host="127.0.0.1", default_server_port=8000).backend_port
+
+
 def with_frontend_build(config: ServiceConfig, *, skip_frontend_build: bool) -> ServiceConfig:
     """Return config with only the WebUI build behavior changed."""
     return ServiceConfig(

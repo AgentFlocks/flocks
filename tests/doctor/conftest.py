@@ -3,6 +3,7 @@ source tree of their own, so no test reads or changes the developer's."""
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -25,6 +26,22 @@ _CLEARED = (
     "FLOCKS_UV_DEFAULT_INDEX",
     "FLOCKS_DOCTOR_WINDOWS_HANDOFF",
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_managed_install_of_this_machine(monkeypatch):
+    """The doctor hands over to one, through sudo: the developer's own must not be found."""
+    from flocks.doctor import environment
+
+    load = environment._deploy_module
+
+    def isolated():
+        module = load()
+        module.MACHINE_DECLARATION = Path(os.devnull) / "managed-install.json"
+        module._registry_declaration = lambda: None
+        return module
+
+    monkeypatch.setattr(environment, "_deploy_module", isolated)
 
 
 @pytest.fixture

@@ -23,12 +23,12 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 import httpx
 
 from flocks.browser.admin import stop_all_daemons as stop_all_browser_daemons
-from flocks.cli.service_config import ServiceConfig, loopback_host
+from flocks.cli.service_config import ServiceConfig, configured_port, loopback_host
 from flocks.cli.service_control import (
     read_logs,
     read_supervisor_status,
@@ -1023,11 +1023,19 @@ def _process_command_line(pid: int) -> str:
     return completed.stdout.strip()
 
 
+def _is_supervised_process(pid: int, command_line: str) -> bool:
+    """Whether *pid* is the service of a managed install: running, not left behind."""
+    from flocks.updater.deploy import supervised_process
+
+    return supervised_process(command_line, _process_environment(pid))
+
+
 def _trusted_flocks_port_owner(pid: int, *, service: str, root: Path) -> bool:
     """Return True only for port owners that look like Flocks leftovers."""
-    command_line = _process_command_line(pid).lower()
-    if not command_line:
+    command_line = _process_command_line(pid)
+    if not command_line or _is_supervised_process(pid, command_line):
         return False
+    command_line = command_line.lower()
     root_text = str(root).lower()
     webui_text = str(root / "webui").lower()
     if service == "backend":
@@ -2160,6 +2168,29 @@ def _start_all_without_stop(config: ServiceConfig, console) -> None:
         open_default_browser(config.frontend_url, console)
 
 
+def refuse_port_of_managed_install(port: Optional[int] = None) -> None:
+    """Refuse a *port* (default: the configured one) of a managed install on this machine.
+
+    Asked before anything is stopped or started, and whether or not that install
+    runs this moment: taking its port while it is down keeps it from coming back.
+    """
+    from flocks.cli.managed import join_command
+    from flocks.updater.deploy import BESIDE_MANAGED_ENV, beside_managed_allowed, managed_install_on_port
+
+    if beside_managed_allowed():
+        return
+    port = port or configured_port()
+    managed = managed_install_on_port(port)
+    if managed is None:
+        return
+    raise ServiceError(
+        f"端口 {port} 属于这台机器上的受管安装（{managed.install_root}，声明在 {managed.source}），"
+        "两份服务会抢同一个端口，没有启动。\n"
+        f"启动那份安装：{join_command(managed.command)} start；打不开就运行 flocks doctor，会交给它自己检查修复。\n"
+        f"确实要两份一起用：换一个端口（flocks start --port <端口>），或设 {BESIDE_MANAGED_ENV}=1。"
+    )
+
+
 def _start_all_unlocked(config: ServiceConfig, console, *, paths: RuntimePaths) -> None:
     """Ensure the supervisor daemon is running; caller must hold lifecycle lock."""
     if supervisor_is_running(paths):
@@ -2212,6 +2243,7 @@ def _start_all_unlocked(config: ServiceConfig, console, *, paths: RuntimePaths) 
 
 def start_all(config: ServiceConfig, console) -> None:
     """Ensure the supervisor daemon is running."""
+    refuse_port_of_managed_install(config.backend_port)
     paths = ensure_runtime_dirs()
     with service_lock(paths):
         _start_all_unlocked(config, console, paths=paths)
@@ -2219,6 +2251,7 @@ def start_all(config: ServiceConfig, console) -> None:
 
 def restart_all(config: ServiceConfig, console) -> None:
     """Restart by stopping the daemon first, then starting a fresh daemon."""
+    refuse_port_of_managed_install(config.backend_port)
     paths = ensure_runtime_dirs()
     with service_lock(paths):
         _stop_all_unlocked(console, paths=paths)
@@ -2231,6 +2264,11 @@ def restart_server(console) -> None:
     with service_lock(paths):
         if not supervisor_is_running(paths):
             raise ServiceError("Flocks daemon 未运行；请执行 `flocks restart` 进行全量重启。")
+        try:
+            serving = read_supervisor_status(paths=paths).config.backend_port
+        except Exception as error:
+            raise ServiceError(f"Flocks daemon 状态读取失败：{error}") from error
+        refuse_port_of_managed_install(serving)
         try:
             status = request_restart_backend(paths=paths)
         except Exception as error:

@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
+import shutil
+import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass
@@ -13,7 +16,7 @@ from typing import Optional, Sequence, TextIO
 
 from flocks.doctor import fixes
 from flocks.doctor.checks import run_checks
-from flocks.doctor.environment import build_context, upgrade_in_progress
+from flocks.doctor.environment import build_context, managed_install_to_ask, upgrade_in_progress
 from flocks.doctor.model import (
     FAIL,
     OK,
@@ -195,12 +198,19 @@ def _run(options: argparse.Namespace, stdin: TextIO, out: _Output, progress: _Pr
             if held.get("FLOCKS_DOCTOR_CORE_CHANNEL") and interactive and not options.check else None
         return _model_phase(options, stdin, out, context, base, held, findings_json=findings, extra_roots=roots,
                             managed=True, core=core)
+    # A batch named with --only is this copy's own, whoever else is on the machine.
+    other = managed_install_to_ask(context) if not options.only else None
+    if other is not None:
+        return _hand_over(options, out, context, other, interactive, held)
     if context.deploy_mode == "managed":
         if options.json:
             out.line(json.dumps({"deploy_mode": "managed", "findings": []}, ensure_ascii=False))
             return EXIT_OK
+        marker = home_relative(context.config_dir / "deployment.json")
         out.line("这台机器是受管安装（企业版）：程序、服务和数据库由企业版核心管理，这里不检查也不修。")
         out.line("用企业版自带的 flocks doctor（要模型帮忙查加 --ai）；核心版本较旧、还没有这个命令时，用 flocks status 和 flocks logs。")
+        out.line("flocks 命令被换成了这一份、找不到企业版的：重新运行一次企业版安装包，同一个版本也行，它会把命令接回去。")
+        out.line(f"企业版已经卸载、只想用这一份的：{marker} 是它留下的标记，把这个文件改个名再启动。")
         return EXIT_OK
     try:
         result = _rules(options, stdin, out, progress, context, interactive)
@@ -216,6 +226,57 @@ def _run(options: argparse.Namespace, stdin: TextIO, out: _Output, progress: _Pr
     if options.json or options.no_ai or result.quit:
         return result.code
     return _model_phase(options, stdin, out, context, result, held)
+
+
+_CMD_SYNTAX = str.maketrans({**{ch: chr(ord(ch) + 0xFEE0) for ch in '"%!&|<>^'}, "\r": " ", "\n": " "})
+
+
+def _hand_over(options: argparse.Namespace, out: _Output, context: Context, other, interactive: bool, held: dict) -> int:
+    """Let the managed install's own doctor answer, with what was asked of this one."""
+    command = [*other.command, "doctor"]
+    for name in ("check", "yes", "verbose", "json", "ai", "no_ai"):
+        if getattr(options, name):
+            command.append("--" + name.replace("_", "-"))
+    if options.problem:
+        # cmd.exe reads a batch file's arguments once more, quotes or not: what it acts on goes in as
+        # its full-width twin, which a person and a model read the same.
+        batch = command[0].lower().endswith((".cmd", ".bat"))
+        command += ["--problem", options.problem.translate(_CMD_SYNTAX) if batch else options.problem]
+    # The machine's install is root's; one declared in a runtime root is this account's own.
+    if hasattr(os, "geteuid") and os.geteuid() != 0 and other.machine:
+        sudo = shutil.which("sudo")
+        if options.json:
+            out.line(json.dumps({
+                "deploy_mode": context.deploy_mode, "findings": [], "managed_install": other.install_root,
+                "error": f"检查要 root，没有查。以 root 运行：{shlex.join(command)}",
+            }, ensure_ascii=False))
+            return EXIT_PROBLEMS
+        # The packaged command (packaging/linux/installer/flocks-cli-wrapper.sh) came here from root,
+        # as a service account that has no password to give sudo.
+        if sudo is None or not interactive or os.environ.get("FLOCKS_RUN_BY_ROOT"):
+            out.line(f"这台机器的 Flocks 是受管安装（{other.install_root}），检查要 root。在终端里以 root 运行：")
+            out.line(f"  {shlex.join(command)}")
+            return EXIT_PROBLEMS
+        command = [sudo, "--", *command]
+    if not options.json:
+        out.line(f"这台机器的 Flocks 是受管安装（{other.install_root}），交给它自己的 doctor 检查"
+                 + ("（要 root，下面可能会问你的登录密码）。" if command[0].endswith("/sudo") else "。"))
+        if context.deploy_mode != "managed":
+            out.line("要检查的是这一份、两份本来就打算一起用的：设 FLOCKS_ALLOW_BESIDE_MANAGED=1 再运行。")
+        out.line()
+    return _run_in_place(command, {**os.environ, **held})
+
+
+def _run_in_place(command: list[str], environ: dict) -> int:
+    """Run *command* on this terminal in place of this process; its exit code is this one's."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        if sys.platform != "win32":
+            os.execve(command[0], command, environ)
+        return subprocess.call(command, env=environ)  # Windows has no exec that keeps the console
+    except OSError as error:
+        raise RuntimeError(f"没能运行 {command[0]}：{error}") from error
 
 
 def _render_for_core(stdin: TextIO, out: _Output) -> int:

@@ -53,7 +53,7 @@ _WINDOWS_DEPENDENCY_SYNC_TIMEOUT_SECONDS = 300
 # Deploy modes where a network-based in-place upgrade must never run
 # (``update_allowed_for_mode`` in ``flocks.updater.deploy`` is the source of truth).
 _NO_INPLACE_UPGRADE_MODES = ("docker", "managed", "offline")
-from flocks.updater.deploy import OFFLINE_UPGRADE_REFUSAL as OFFLINE_UPGRADE_REFUSED_MESSAGE  # noqa: E402
+from flocks.updater.deploy import OFFLINE_UPGRADE_REFUSAL as OFFLINE_UPGRADE_REFUSED_MESSAGE, managed_installs  # noqa: E402
 
 _PROC_ROOT = Path("/proc")
 SYSTEMD_MAIN_PROCESS_REFUSED_MESSAGE = (
@@ -2918,8 +2918,12 @@ def _refresh_global_cli_entry(install_root: Path) -> None:
 
     Handles migration from the legacy uv-tool-based global command to a
     symlink (Unix) or .cmd wrapper (Windows).  Safe to call repeatedly.
+    Beside a managed install an entry that is there stays: it is that one's.
     """
     link_dir = Path.home() / ".local" / "bin"
+    entry = link_dir / ("flocks.cmd" if sys.platform == "win32" else "flocks")
+    if os.path.lexists(entry) and managed_installs():
+        return
     link_dir.mkdir(parents=True, exist_ok=True)
 
     if sys.platform == "win32":

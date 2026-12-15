@@ -9,9 +9,11 @@ source (host) installation so that update behaviour can adapt accordingly.
 
 import json
 import os
+import stat
+import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, NamedTuple, Optional, Sequence
 
 DeployMode = Literal["docker", "source", "managed", "offline"]
 
@@ -155,3 +157,145 @@ def update_refusal_reason(mode: str | None = None) -> str | None:
     if current == "offline":
         return OFFLINE_UPGRADE_REFUSAL
     return install_modification_refusal(current)
+
+
+# ------------------------------------------------------------------ #
+# Another installation on this machine that a manager runs
+# ------------------------------------------------------------------ #
+#
+# ``deployment.json`` speaks for one runtime root.  A managed install may keep
+# its data in another one (its own service account, or a copy of this one), and
+# then nothing above tells an installation started here that the port, and the
+# process answering on it, are somebody else's.  Its manager says so in one
+# more place, which only an administrator can write: what it declares is run
+# (``flocks doctor`` hands over to ``command``), so an untrusted file is none.
+
+#: Where a managed install declares itself for the whole machine (POSIX).
+MACHINE_DECLARATION = Path("/etc/flocks/managed-install.json")
+#: The same on Windows: under HKEY_LOCAL_MACHINE, the JSON text in one value.
+MACHINE_DECLARATION_KEY = r"SOFTWARE\Flocks\ManagedInstall"
+MACHINE_DECLARATION_VALUE = "Declaration"
+#: One account's own managed install declares itself in its runtime root.
+ROOT_DECLARATION = Path("config") / "managed-install.json"
+#: Set to 1 by someone who wants both on one machine, knowing it.
+BESIDE_MANAGED_ENV = "FLOCKS_ALLOW_BESIDE_MANAGED"
+_DECLARATION_LIMIT = 64 * 1024
+
+
+class ManagedInstall(NamedTuple):
+    """A managed install as its manager declares it."""
+
+    source: str  #: where it is declared, for messages
+    machine: bool  #: declared for the whole machine, by its administrator
+    install_root: str
+    command: tuple[str, ...]  #: its ``flocks`` command, arguments follow
+    port: Optional[int] = None  #: where its service listens
+
+
+def beside_managed_allowed() -> bool:
+    return os.environ.get(BESIDE_MANAGED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _missing(path: str) -> bool:
+    """Certainly not there; a directory this account may not look into says nothing."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _parse_declaration(text: str, source: str, *, machine: bool) -> Optional[ManagedInstall]:
+    """The install *text* declares; ``None`` for anything else, or one that is gone.
+
+    An uninstall that could not clean up leaves a declaration naming a program
+    that is no longer there: it must not keep this machine's ``flocks`` from
+    starting.
+    """
+    try:
+        payload: Any = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return None
+    command, root, port = payload.get("command"), payload.get("install_root"), payload.get("port")
+    if not isinstance(command, list) or not command or not all(isinstance(part, str) and part for part in command):
+        return None
+    if not isinstance(root, str) or not os.path.isabs(root) or not os.path.isabs(command[0]) or _missing(command[0]):
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        port = None
+    return ManagedInstall(source=source, machine=machine, install_root=root, command=tuple(command), port=port)
+
+
+def _read_trusted(path: Path, owners: Sequence[int]) -> Optional[str]:
+    """*path* when it is a plain file of one of *owners* that nobody else can change."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid not in owners or info.st_mode & 0o022:
+            return None
+        raw = stream.read(_DECLARATION_LIMIT + 1)
+    if len(raw) > _DECLARATION_LIMIT:
+        return None
+    return raw.decode("utf-8", "replace")
+
+
+def _registry_declaration() -> Optional[str]:
+    import winreg
+
+    try:
+        access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, MACHINE_DECLARATION_KEY, 0, access) as key:
+            value, kind = winreg.QueryValueEx(key, MACHINE_DECLARATION_VALUE)
+    except OSError:
+        return None
+    return value if kind == winreg.REG_SZ and isinstance(value, str) else None
+
+
+def managed_installs() -> list[ManagedInstall]:
+    """The managed installs declared here: this runtime root's own, then the machine's.
+
+    The runtime root's is believed from this account or root only: root running
+    ``flocks`` with a service account's root must not run what that account
+    wrote there.
+    """
+    found: list[Optional[ManagedInstall]] = []
+    if sys.platform == "win32":
+        text, source = _registry_declaration(), "HKLM\\" + MACHINE_DECLARATION_KEY
+    else:
+        path = _runtime_root() / ROOT_DECLARATION
+        own = _read_trusted(path, (0, os.geteuid()))
+        found.append(_parse_declaration(own, str(path), machine=False) if own else None)
+        text, source = _read_trusted(MACHINE_DECLARATION, (0,)), str(MACHINE_DECLARATION)
+    found.append(_parse_declaration(text, source, machine=True) if text else None)
+    return [install for install in found if install is not None]
+
+
+def managed_install_on_port(port: Optional[int]) -> Optional[ManagedInstall]:
+    """The managed install whose service *port* belongs to, running or not."""
+    return next((install for install in managed_installs() if port is not None and install.port == port), None)
+
+
+def supervised_process(command_line: str, environment: Optional[dict[str, str]] = None) -> bool:
+    """Whether *command_line* is the service of an installation some manager runs.
+
+    Such a manager starts the runtime with an isolated interpreter (``python
+    -I ... -m flocks.cli.main serve``), which ``flocks start`` never does, and
+    says so in its environment where that can be read; or the program is the
+    declared install's own.
+    """
+    lowered = command_line.lower()
+    tokens = command_line.split()
+    module = tokens.index("-m") if "-m" in tokens else 0
+    if "-I" in tokens[:module] and tokens[module + 1 : module + 2] == ["flocks.cli.main"]:
+        return True
+    if environment and environment.get("FLOCKS_DEPLOY_MODE", "").strip().lower() == "managed":
+        return True
+    roots = [install.install_root.rstrip("/\\").lower() for install in managed_installs()]
+    return any(root and (f"{root}/" in lowered or f"{root}\\" in lowered) for root in roots)

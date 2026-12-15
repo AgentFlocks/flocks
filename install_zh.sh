@@ -216,6 +216,12 @@ main() {
 
   project_dir="$(resolve_project_dir)" || fail "压缩包已解压，但未找到 scripts/install_zh.sh。"
 
+  configure_cn_environment
+  # 动安装目录之前先问一遍能不能装；没有这一问的旧版本照旧安装。
+  if grep -q -e '--preflight)' "$project_dir/scripts/install.sh"; then
+    bash "$project_dir/scripts/install.sh" --preflight
+  fi
+
   install_parent="$(dirname "$INSTALL_DIR")"
   mkdir -p "$install_parent"
   prepare_install_dir
@@ -224,8 +230,6 @@ main() {
   info "下载来源: $download_url"
   info "安装目录: $INSTALL_DIR"
   info "开始执行: $INSTALL_DIR/scripts/install_zh.sh"
-
-  configure_cn_environment
 
   if [[ "$INSTALL_TUI" -eq 1 ]]; then
     bash "$INSTALL_DIR/scripts/install_zh.sh" --with-tui
