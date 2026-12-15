@@ -2218,14 +2218,14 @@ describe('SessionPage session actions menu', () => {
     expect(screen.getByTestId('session-location')).toHaveTextContent('/sessions/session-1');
   });
 
-  it('installs the Alert Operations Suite before starting alert operations setup', async () => {
+  it('installs the NDR Alert Operations Suite before starting alert operations setup', async () => {
     const user = userEvent.setup();
     hubAPI.catalog.mockResolvedValueOnce({
       data: [{
         id: 'soc-workspace',
         type: 'component',
-        name: 'Alert Operations Suite',
-        nameCn: '告警运营套件',
+        name: 'NDR Alert Operations Suite',
+        nameCn: 'NDR告警运营套件',
         state: 'available',
       }],
     });
@@ -2234,8 +2234,8 @@ describe('SessionPage session actions menu', () => {
         event: 'start',
         id: 'soc-workspace',
         type: 'component',
-        name: 'Alert Operations Suite',
-        nameCn: '告警运营套件',
+        name: 'NDR Alert Operations Suite',
+        nameCn: 'NDR告警运营套件',
         total: 1,
         items: [{
           type: 'webui',
@@ -2248,8 +2248,8 @@ describe('SessionPage session actions menu', () => {
         event: 'item',
         id: 'soc-workspace',
         type: 'component',
-        name: 'Alert Operations Suite',
-        nameCn: '告警运营套件',
+        name: 'NDR Alert Operations Suite',
+        nameCn: 'NDR告警运营套件',
         total: 1,
         item: {
           type: 'webui',
@@ -2262,8 +2262,8 @@ describe('SessionPage session actions menu', () => {
         event: 'complete',
         id: 'soc-workspace',
         type: 'component',
-        name: 'Alert Operations Suite',
-        nameCn: '告警运营套件',
+        name: 'NDR Alert Operations Suite',
+        nameCn: 'NDR告警运营套件',
         total: 1,
       });
     });
@@ -2296,7 +2296,7 @@ describe('SessionPage session actions menu', () => {
     expect(screen.getByTestId('mock-chat-input')).toHaveTextContent('');
   });
 
-  it('shows a localized error when the Alert Operations Suite is missing', async () => {
+  it('shows a localized error when the NDR Alert Operations Suite is missing', async () => {
     const user = userEvent.setup();
     hubAPI.catalog.mockResolvedValueOnce({ data: [] });
 
@@ -2315,14 +2315,14 @@ describe('SessionPage session actions menu', () => {
     expect(screen.getByTestId('mock-chat-input')).toHaveTextContent('');
   });
 
-  it('shows a localized error title when Alert Operations Suite installation fails', async () => {
+  it('shows a localized error title when NDR Alert Operations Suite installation fails', async () => {
     const user = userEvent.setup();
     hubAPI.catalog.mockResolvedValueOnce({
       data: [{
         id: 'soc-workspace',
         type: 'component',
-        name: 'Alert Operations Suite',
-        nameCn: '告警运营套件',
+        name: 'NDR Alert Operations Suite',
+        nameCn: 'NDR告警运营套件',
         state: 'available',
       }],
     });
@@ -2338,7 +2338,7 @@ describe('SessionPage session actions menu', () => {
       );
     });
     expect(await screen.findByText('场景套件安装进度')).toBeInTheDocument();
-    expect(screen.getByText('安装失败: 告警运营套件')).toBeInTheDocument();
+    expect(screen.getByText('安装失败: NDR告警运营套件')).toBeInTheDocument();
     expect(client.post).not.toHaveBeenCalled();
     expect(screen.getByTestId('mock-chat-input')).toHaveTextContent('');
   });

@@ -1756,8 +1756,8 @@ export default function SessionPage() {
       if (startedComponentInstall) {
         setSuiteInstallProgress(current => failSuiteInstallProgress(current, {
           id: SOC_WORKSPACE_COMPONENT_ID,
-          name: 'Alert Operations Suite',
-          nameCn: '告警运营套件',
+          name: 'NDR Alert Operations Suite',
+          nameCn: 'NDR告警运营套件',
         }, message));
       }
       toast.error(
