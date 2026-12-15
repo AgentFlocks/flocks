@@ -5,6 +5,7 @@ import pytest
 
 from flocks.provider.provider import ModelCapabilities, ModelInfo, Provider
 from flocks.provider.sdk.azure import AzureProvider
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.server.routes import custom_provider
 from flocks.server.routes.custom_provider import (
     CreateModelReq,
@@ -222,10 +223,10 @@ async def test_resolve_model_limits_uses_models_dev_model_prefix(monkeypatch):
 @pytest.mark.parametrize(
     ("provider_id", "model_id", "expected_context", "expected_output", "expected_source"),
     [
-        ("custom-deepseek", "deepseek-v4", 128000, 8192, "fallback"),
+        ("custom-deepseek", "deepseek-v4", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("custom-deepseek", "deepseek-v4-flash", 1000000, 384000, "models_dev"),
         ("custom-anything", "deepseek:deepseek-v4-flash", 1000000, 384000, "models_dev"),
-        ("custom-bailian", "bailian:deepseek-v4-flash", 128000, 8192, "fallback"),
+        ("custom-bailian", "bailian:deepseek-v4-flash", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("openrouter", "deepseek/deepseek-v4-flash", 1048576, 131072, "models_dev"),
     ],
 )
@@ -288,10 +289,10 @@ async def test_resolve_model_limits_auto_detects_common_model_inputs(
 @pytest.mark.parametrize(
     ("provider_id", "model_id", "expected_context", "expected_output", "expected_source"),
     [
-        ("custom-deepseek", "deepseek-v4", 128000, 8192, "fallback"),
+        ("custom-deepseek", "deepseek-v4", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("custom-deepseek", "deepseek-v4-flash", 1000000, 384000, "models_dev"),
         ("custom-anything", "deepseek:deepseek-v4-flash", 1000000, 384000, "models_dev"),
-        ("custom-bailian", "bailian:deepseek-v4-flash", 128000, 8192, "fallback"),
+        ("custom-bailian", "bailian:deepseek-v4-flash", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("openrouter", "deepseek/deepseek-v4-flash", 1048576, 131072, "models_dev"),
     ],
 )
@@ -377,3 +378,21 @@ async def test_edit_model_preserves_provider_metadata_and_updates_submitted_fiel
     assert saved["supports_tools"] is False
     assert saved["input_price"] == 2.5
     assert saved["currency"] == "CNY"
+
+
+@pytest.mark.parametrize("module", ["config", "provider"])
+@pytest.mark.parametrize(("provider_id", "model_id", "saved", "expected"), [
+    ("custom-gw", "m", {"context_window": 128000}, 128000),
+    ("custom-gw", "m", {"context_window": 64000}, 64000),
+    ("custom-gw", "m", {"limit": {"context": 32000}, "context_window": 64000}, 32000),
+    ("cohere", "command-r-08-2024", {}, 128000),  # the catalog states it
+    ("custom-gw", "m", {}, FALLBACK_CONTEXT_WINDOW),
+])
+def test_provider_listings_show_the_saved_window(module, provider_id, model_id, saved, expected):
+    import importlib
+
+    routes = importlib.import_module(f"flocks.server.routes.{module}")
+
+    listed = routes._build_model_from_config(provider_id, model_id, {"name": "m", **saved})
+
+    assert listed["limit"]["context"] == expected

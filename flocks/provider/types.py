@@ -219,9 +219,15 @@ class Modalities(BaseModel):
     )
 
 
+# Window of a model nobody states one for: not its configuration, the catalog
+# (model_catalog.unstated_context_window looks there first) nor models.dev. When the real one is smaller, the provider's own "prompt too
+# long" error corrects it (flocks.provider.context_limits).
+FALLBACK_CONTEXT_WINDOW = 1_000_000
+
+
 class ModelLimits(BaseModel):
     """模型限制"""
-    context_window: int = 128000
+    context_window: int = FALLBACK_CONTEXT_WINDOW
     max_input_tokens: Optional[int] = None
     max_output_tokens: int = 4096
 

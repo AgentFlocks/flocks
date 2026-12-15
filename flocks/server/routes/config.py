@@ -34,6 +34,7 @@ from defusedxml.common import DefusedXmlException
 
 from flocks.config.config import Config, GlobalConfig, ConfigInfo as ConfigInfoModel, UIConfig
 from flocks.config.config_writer import ConfigWriter
+from flocks.provider.model_catalog import unstated_context_window
 from flocks.provider.provider import Provider
 from flocks.retention import (
     CONFIG_SECTION as DATA_RETENTION_SECTION,
@@ -171,7 +172,12 @@ def _build_model_from_config(
     existing_limit = existing.get("limit", {}) if isinstance(existing.get("limit", {}), dict) else {}
     limit = data.get("limit") if isinstance(data.get("limit"), dict) else {}
 
-    context = limit.get("context") or existing_limit.get("context") or 128000
+    context = (
+        limit.get("context")
+        or data.get("context_window")
+        or existing_limit.get("context")
+        or unstated_context_window(provider_id, model_id)
+    )
     output = limit.get("output") or existing_limit.get("output") or 4096
 
     tool_call = data.get("tool_call")
@@ -1539,7 +1545,7 @@ async def get_providers():
                             "temperature": True,
                             "tool_call": model.capabilities.supports_tools,
                             "limit": {
-                                "context": model.capabilities.context_window or 128000,
+                                "context": model.capabilities.context_window or unstated_context_window(model.provider_id, model.id),
                                 "output": model.capabilities.max_tokens or 4096,
                             },
                             "options": {},

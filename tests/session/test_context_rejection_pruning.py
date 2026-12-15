@@ -58,6 +58,12 @@ async def _tool_output(session_id: str, message_id: str) -> str:
     return next(part for part in parts if part.type == "tool").state.output
 
 
+@pytest.fixture(autouse=True)
+def _window_of_128k(monkeypatch):
+    """The models here are unknown; size the outputs below against a 128K window."""
+    monkeypatch.setattr("flocks.provider.provider.FALLBACK_CONTEXT_WINDOW", 128_000)
+
+
 @pytest.mark.asyncio
 async def test_cutting_an_oversized_output_keeps_its_saved_path():
     session_id = "ses_prune_keeps_path"
@@ -176,7 +182,7 @@ async def test_cutting_what_the_runner_already_cuts_frees_nothing(monkeypatch):
 async def test_freeing_room_counts_outputs_dropped_for_the_total_budget(monkeypatch):
     context_limits.reset()
     session_id = "ses_free_room_by_total_budget"
-    # Four results, each within its share (38400 of the default 128000), are
+    # Four results, each within its share (38400 of the 128000 window), are
     # together over the tool budget (96000): the oldest become placeholders.
     output = "告警详情：主机外连。" * 3000
     users = [(await _session_with_cut_output(session_id, output))[0] for _ in range(4)]

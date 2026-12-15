@@ -10,6 +10,7 @@ Provides tools for:
 from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.tool.registry import (
     ToolCategory,
     ToolContext,
@@ -308,7 +309,7 @@ Examples:
         ToolParameter(
             name="context_window",
             type=ParameterType.INTEGER,
-            description="Context window size in tokens (default: 128000)",
+            description=f"Context window size in tokens (default: {FALLBACK_CONTEXT_WINDOW})",
             required=False,
         ),
         ToolParameter(
@@ -336,7 +337,7 @@ async def add_model_tool(
     provider_id: str,
     model_id: str,
     name: Optional[str] = None,
-    context_window: int = 128000,
+    context_window: int = FALLBACK_CONTEXT_WINDOW,
     max_output_tokens: int = 4096,
     supports_tools: bool = True,
     supports_vision: bool = False,

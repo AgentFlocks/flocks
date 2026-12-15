@@ -18,6 +18,7 @@ from flocks.utils.log import Log
 from flocks.config.config import Config
 from flocks.provider.context_limits import learned_context_limit
 from flocks.provider.interleaved import apply_interleaved_capability_defaults
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 
 
 log = Log.create(service="provider")
@@ -768,9 +769,9 @@ class Provider:
                 "error": str(e),
             })
         
-        # Default to 128K context / 4096 output if not resolved
+        # Fallback context / 4096 output if not resolved
         if context_window <= 0:
-            context_window = 128_000
+            context_window = FALLBACK_CONTEXT_WINDOW
             max_output = max_output or 4096
             log.info("provider.model_info_default", {
                 "provider_id": provider_id,
@@ -1464,6 +1465,7 @@ class BaseProvider:
 
     def _build_model_definition(self, model: "ModelInfo") -> "ModelDefinition":
         """Build a ModelDefinition from a ModelInfo (config-only fallback)."""
+        from flocks.provider.model_catalog import unstated_context_window
         from flocks.provider.types import (
             FetchFrom,
             ModelCapabilitiesV2,
@@ -1495,7 +1497,10 @@ class BaseProvider:
                 ),
             ),
             limits=ModelLimits(
-                context_window=model.capabilities.context_window or 128000,
+                context_window=(
+                    model.capabilities.context_window
+                    or unstated_context_window(self.CATALOG_ID or self.id, model.id)
+                ),
                 max_output_tokens=max_output,
             ),
             pricing=pricing,

@@ -33,6 +33,7 @@ from flocks.provider.provider import (
 )
 from flocks.provider.sdk.openai_compatible import OpenAICompatibleProvider
 from flocks.provider.tls import CA_CERT_KEY, MAX_CA_CERT_CHARS, VERIFY_SSL_KEY, CACertError, validate_ca_cert
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.server.auth import require_admin
 from flocks.server.config_mutation import serialized_config_mutation
 from flocks.server.routes.provider import _get_inline_provider_api_key
@@ -58,7 +59,6 @@ class CustomProvider(OpenAICompatibleProvider):
 router = APIRouter()
 log = Log.create(service="routes.custom")
 
-FALLBACK_CONTEXT_WINDOW = 128000
 FALLBACK_MAX_OUTPUT_TOKENS = 8192
 MODELS_DEV_URL = "https://models.dev/api.json"
 MODELS_DEV_TIMEOUT_SEC = 5.0
@@ -849,7 +849,7 @@ async def load_custom_providers_on_startup():
                     supports_vision=mcfg.get("supports_vision", False),
                     supports_reasoning=mcfg.get("supports_reasoning", True),
                     max_tokens=mcfg.get("max_output_tokens", 4096),
-                    context_window=mcfg.get("context_window", 128000),
+                    context_window=mcfg.get("context_window", FALLBACK_CONTEXT_WINDOW),
                 ),
                 pricing=_pricing,
             )

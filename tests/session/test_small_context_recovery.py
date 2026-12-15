@@ -154,6 +154,52 @@ async def test_overflow_rejection_learns_window_and_hands_back_for_compaction(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("refusal", "status", "configured", "learned"), [
+    # Zhipu names no window: the refused request bounds the fallback.
+    ("Prompt exceeds max length", 400, None, 190_000 + 8_192),
+    ("Prompt exceeds max length", 400, 1_000_000, 190_000 + 8_192),  # as large, so it is bounded too
+    ("Prompt exceeds max length", 400, 200_000, None),
+    # Bytes, not tokens.
+    ("Prompt exceeds max length", 413, None, None),
+    ("Request Entity Too Large", 400, None, None),
+])
+async def test_overflow_rejection_without_a_window_bounds_one_as_large_as_the_fallback(
+    monkeypatch, refusal, status, configured, learned,
+):
+    from flocks.provider.provider import Provider
+
+    if configured:
+        monkeypatch.setattr(Provider, "resolve_model", classmethod(
+            lambda cls, _p, _m: SimpleNamespace(
+                capabilities=SimpleNamespace(context_window=configured, max_tokens=8_192), limits=None,
+            ),
+        ))
+
+    async def call_llm(runner, *_args, **_kwargs):
+        runner._sent_request = {"request_tokens": 190_000, "counted_in_full": True, "output_limits": [8_192]}
+        error = _BadRequest(refusal)
+        error.status_code = status
+        raise error
+
+    _patch_runner_step(monkeypatch, call_llm)
+    user = _last_user()
+    result = await SessionLoop._process_step_with_failover(_ctx(), LoopCallbacks(), [user], user)
+
+    assert result.context_overflow_recovery is True
+    assert result.context_window is None  # what the user is told: no window was named
+    assert _learned() == learned
+
+
+@pytest.mark.parametrize(("content", "uncounted"), [
+    ("text", False),
+    ([{"type": "text", "text": "a"}], False),
+    ([{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}], True),
+])
+def test_images_keep_a_refusal_from_bounding_the_window(content, uncounted):
+    assert SessionRunner._has_uncounted_content([{"role": "user", "content": content}]) is uncounted
+
+
+@pytest.mark.asyncio
 async def test_overflow_rejection_after_recoveries_reports_the_error(monkeypatch):
     async def call_llm(_runner, *_args, **_kwargs):
         raise _BadRequest(VLLM_REJECTION)

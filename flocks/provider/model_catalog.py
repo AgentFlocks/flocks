@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from flocks.provider.types import (
+    FALLBACK_CONTEXT_WINDOW,
     AuthMethod,
     ConfigurateMethod,
     CredentialFieldSchema,
@@ -146,7 +147,7 @@ def _parse_model_definitions(
         )
 
         limits = ModelLimits(
-            context_window=limits_raw.get("context_window", 128000),
+            context_window=limits_raw.get("context_window", FALLBACK_CONTEXT_WINDOW),
             max_input_tokens=limits_raw.get("max_input_tokens"),
             max_output_tokens=limits_raw.get("max_output_tokens", 4096),
         )
@@ -291,6 +292,13 @@ def list_catalog_provider_ids() -> List[str]:
     _ensure_loaded()
     assert _raw_catalog is not None
     return list(_raw_catalog.keys())
+
+
+def unstated_context_window(provider_id: str, model_id: str) -> int:
+    """Window of a model its configuration states none for: the catalog's, else the fallback."""
+    models = get_raw_catalog().get(provider_id, {}).get("models") or {}
+    limits = (models.get(model_id) or {}).get("limits") or {}
+    return limits.get("context_window") or FALLBACK_CONTEXT_WINDOW
 
 
 def get_retired_model_ids(provider_id: str) -> frozenset[str]:
