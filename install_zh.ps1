@@ -303,6 +303,13 @@ function Main {
             Fail "压缩包已解压，但未找到 scripts\install_zh.ps1。"
         }
 
+        Set-CnInstallerEnvironment
+        # 动安装目录之前先问一遍能不能装；没有这一问的旧版本照旧安装。
+        $preflight = Join-Path $projectRoot "scripts\install.ps1"
+        if (Select-String -LiteralPath $preflight -SimpleMatch '[switch]$Preflight' -Quiet) {
+            Invoke-WorkspaceInstaller -InstallerPath $preflight -InstallerArgs @("-Preflight")
+        }
+
         $installParent = Split-Path -Parent $InstallDir
         if ((-not [string]::IsNullOrWhiteSpace($installParent)) -and -not (Test-Path -LiteralPath $installParent)) {
             New-Item -ItemType Directory -Path $installParent -Force | Out-Null
@@ -321,7 +328,6 @@ function Main {
             $installerArgs += "-InstallTui"
         }
 
-        Set-CnInstallerEnvironment
         Invoke-WorkspaceInstaller -InstallerPath $installerPath -InstallerArgs $installerArgs
     }
     finally {

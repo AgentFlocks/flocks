@@ -960,9 +960,10 @@ def test_one_click_builder_supports_both_architectures() -> None:
 
 
 def _payload_source_tree(payload: Path) -> None:
-    """The package's source tree, with what the installer reads from it: the database backend rule."""
-    (payload / "flocks" / "flocks").mkdir(parents=True)
-    shutil.copy(REPO_ROOT / "flocks" / "db_backend.py", payload / "flocks" / "flocks" / "db_backend.py")
+    """The package's source tree, with what the installer reads from it: the database backend rule, managed installs."""
+    (payload / "flocks" / "flocks" / "updater").mkdir(parents=True)
+    for name in ("db_backend.py", "updater/deploy.py"):
+        shutil.copy(REPO_ROOT / "flocks" / name, payload / "flocks" / "flocks" / name)
 
 
 def _fake_payload(tmp_path: Path, *, core_version: str = "v2026.9.14") -> Path:
@@ -1143,6 +1144,33 @@ def test_the_managed_guard_reads_the_service_environment(tmp_path: Path, line: s
 
 
 @pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+def test_installer_refuses_the_port_of_a_managed_install(tmp_path: Path) -> None:
+    """One whose data is elsewhere: nothing in this install's own data says it is there."""
+    import json
+
+    payload = _fake_payload(tmp_path)
+    program = tmp_path / "enterprise"
+    program.mkdir()
+    # the machine's own file is root's to write: the same declaration in the data root of this account
+    data_root = tmp_path / "home" / ".flocks"
+    (data_root / "config").mkdir(parents=True)
+    declaration = data_root / "config" / "managed-install.json"
+    declaration.write_text(json.dumps({
+        "version": 1, "install_root": str(program), "command": ["/bin/sh", "--"], "port": (port := _free_port()),
+    }), encoding="utf-8")
+    declaration.chmod(0o644)
+    environment = {"FLOCKS_ROOT": str(data_root), "FLOCKS_OFFLINE_HOME_CANDIDATES": "", "FLOCKS_ALLOW_BESIDE_MANAGED": ""}
+
+    refused = _dry_run(payload, extra_env={**environment, "FLOCKS_OFFLINE_PORT": str(port)})
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert str(program) in refused.stderr and "FLOCKS_OFFLINE_PORT" in refused.stderr
+
+    other_port = str(_free_port())
+    for allowed in ({"FLOCKS_OFFLINE_PORT": other_port}, {"FLOCKS_OFFLINE_PORT": str(port), "FLOCKS_ALLOW_BESIDE_MANAGED": "1"}):
+        result = _dry_run(payload, extra_env={**environment, **allowed})
+        assert result.returncode == 0 and str(program) not in result.stderr, result.stdout + result.stderr
+
+
 def test_the_build_refuses_a_cache_or_output_inside_the_packed_root(tmp_path: Path) -> None:
     """The install root is packed whole: a cache or an output inside it would go into the package."""
     root = tmp_path / "opt-flocks"
@@ -1746,14 +1774,15 @@ def test_cli_wrapper_uses_only_the_installed_database_settings(tmp_path, selecte
 
 def _run_wrapper_as_root(tmp_path: Path, *args: str, unit: bool = True, tasks: str = "29",
                          tasks_after_update: str | None = None,
-                         drop_in: str | None = None) -> tuple[subprocess.CompletedProcess, list[str]]:
+                         drop_in: str | None = None,
+                         settings: str = "") -> tuple[subprocess.CompletedProcess, list[str]]:
     """Run the rendered /usr/local/bin/flocks as root with stubbed id/runuser/systemctl.
 
     Returns the run and the calls it made, in order: ``cli <args>`` for the Flocks CLI the
     service user runs, ``systemctl <args>`` for systemd. ``tasks`` is what systemd reports as
     TasksCurrent of flocks.service; ``tasks_after_update`` is what it reports once ``update`` ran.
     ``drop_in`` is the command a drop-in (``systemctl edit flocks``) replaced ExecStart with;
-    ``unit=False`` is a machine where flocks.service does not exist.
+    ``unit=False`` is a machine where flocks.service does not exist; ``settings`` are more lines of flocks.env.
     """
     stubs = tmp_path / "stubs"
     stubs.mkdir()
@@ -1768,6 +1797,8 @@ def _run_wrapper_as_root(tmp_path: Path, *args: str, unit: bool = True, tasks: s
         f'case " $* " in *" update "*) [ -z "${{TASKS_AFTER_UPDATE:-}}" ] || echo "$TASKS_AFTER_UPDATE" > "{state}" ;; esac\n'
     )
     cli.chmod(0o755)
+    (cli.parent / "python").write_text(f'#!/bin/sh\nPYTHONPATH="{REPO_ROOT}" exec "{sys.executable}" "$@"\n', encoding="utf-8")
+    (cli.parent / "python").chmod(0o755)
     # what systemd 252 prints (Debian 12): `systemctl cat` shows the unit file and its drop-ins,
     # `systemctl show -p ExecStart` the command the unit runs, nothing for a unit that does not exist
     unit_command = f"{cli} start --no-browser --skip-webui-build"
@@ -1798,14 +1829,14 @@ def _run_wrapper_as_root(tmp_path: Path, *args: str, unit: bool = True, tasks: s
         (stubs / name).write_text(source, encoding="utf-8")
         (stubs / name).chmod(0o755)
     env_file = tmp_path / "flocks.env"
-    env_file.write_text(f"FLOCKS_REPO_ROOT={tmp_path}\n", encoding="utf-8")
+    env_file.write_text(f"FLOCKS_REPO_ROOT={tmp_path}\nFLOCKS_ROOT={tmp_path}/data\n{settings}", encoding="utf-8")
     wrapper = tmp_path / "flocks-wrapper"
     wrapper.write_text(WRAPPER_SCRIPT.read_text(encoding="utf-8").replace("@ENV_FILE@", str(env_file))
                        .replace("@FLOCKS_CLI@", str(cli)).replace("@SERVICE_USER@", "flocks"), encoding="utf-8")
     env = {**os.environ, "PATH": str(stubs) + os.pathsep + os.environ["PATH"]}
     if tasks_after_update is not None:
         env["TASKS_AFTER_UPDATE"] = tasks_after_update
-    result = subprocess.run([BASH, str(wrapper), *args], env=env, capture_output=True, text=True, timeout=10)
+    result = subprocess.run([BASH, str(wrapper), *args], env=env, capture_output=True, text=True, timeout=30)
     made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
     return result, made
 
@@ -1817,6 +1848,22 @@ def test_root_restart_goes_through_the_systemd_unit(tmp_path):
     result, calls = _run_wrapper_as_root(tmp_path, "restart", "--no-browser")
     assert result.returncode == 0, result.stderr
     assert calls == ["cli stop", "systemctl restart flocks.service", "cli status"]
+
+
+@pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")
+@pytest.mark.parametrize("command, tasks", [("restart", "29"), ("start", "0")])
+def test_root_does_not_stop_a_service_whose_port_is_a_managed_installs(tmp_path, command, tasks):
+    # the start after the stop is refused (service_manager.refuse_port_of_managed_install): asked first
+    import json
+
+    declaration = tmp_path / "data" / "config" / "managed-install.json"
+    declaration.parent.mkdir(parents=True)
+    declaration.write_text(json.dumps({"version": 1, "install_root": str(tmp_path), "command": ["/bin/sh"], "port": 6273}))
+    declaration.chmod(0o644)
+    result, calls = _run_wrapper_as_root(tmp_path, command, tasks=tasks,
+                                         settings="FLOCKS_PORT=6273\nFLOCKS_ALLOW_BESIDE_MANAGED=\n")
+    assert result.returncode == 1 and calls == []
+    assert "端口 6273 属于" in result.stderr and "没有启动" in result.stderr
 
 
 @pytest.mark.skipif(BASH is None or sys.platform == "win32", reason="requires bash")

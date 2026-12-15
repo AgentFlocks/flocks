@@ -25,6 +25,7 @@ CONTROL_PORT_NAME = "service-daemon.port"
 DAEMON_LOG_NAME = "daemon.log"
 LEGACY_CONTROL_PORT = 48765
 HANDOFF_MODULE = "flocks.updater.restart_handoff"
+DEFAULT_SERVICE_PORT = 5173
 
 
 def install_root() -> Path:
@@ -55,6 +56,44 @@ def deploy_mode() -> str:
         return str(deploy.detect_deploy_mode())
     except Exception:
         return "source"
+
+
+def service_port(state: Optional[ServiceState]) -> int:
+    """Where the service listens, or would: what its last start recorded, else what a start from here uses."""
+    if state is not None and state.backend_port:
+        return state.backend_port
+    from flocks.cli.service_config import ServiceConfigError, configured_port
+
+    try:
+        return configured_port()
+    except ServiceConfigError:
+        return DEFAULT_SERVICE_PORT  # `flocks start` says what is wrong with the setting
+
+
+def managed_install_to_ask(context: Context) -> Any:
+    """The managed install (``deploy.ManagedInstall``) a ``flocks doctor`` typed here is about, else ``None``.
+
+    It is when this data directory is that install's, or when this copy would serve
+    on its port: what people see at that address is then the other install's, and
+    nothing repaired here changes it.  Somebody who keeps both asks for neither.
+    """
+    try:
+        deploy = _deploy_module()
+        if context.deploy_mode == "managed":
+            return next(iter(deploy.managed_installs()), None)
+        if deploy.beside_managed_allowed():
+            return None
+        return deploy.managed_install_on_port(service_port(context.service))
+    except Exception:
+        return None
+
+
+def is_supervised_process(command_line: str) -> bool:
+    """Whether a process is a managed install's service, by its command line."""
+    try:
+        return bool(command_line) and bool(_deploy_module().supervised_process(command_line))
+    except Exception:
+        return False
 
 
 def _directories() -> tuple[Path, Path, Path]:

@@ -1,6 +1,7 @@
 ﻿param(
     [switch]$InstallTui,
-    [switch]$Help
+    [switch]$Help,
+    [switch]$Preflight  # asked by the bootstrap scripts (..\install.ps1) while the install directory is still as it was
 )
 
 $ErrorActionPreference = "Stop"
@@ -588,8 +589,9 @@ function Get-FlocksProcessIds {
 function Stop-FlocksProcesses {
     Write-Info "Checking for Flocks-related processes that may be locking the install directory..."
 
+    # Beside a managed install the flocks command is that one's.
     $flocksCommand = Get-Command flocks -ErrorAction SilentlyContinue
-    if ($flocksCommand) {
+    if ($flocksCommand -and $null -eq (Get-ManagedInstall)) {
         try {
             & $flocksCommand.Source stop 2>$null | Out-Null
         }
@@ -1243,6 +1245,87 @@ function Install-AgentBrowser {
     Configure-AgentBrowserBrowser
 }
 
+# What a managed install (its own service manager runs it, flocks/updater/deploy.py) declares of
+# itself for this machine; $null when there is none.
+function Get-MachineDeclaration {
+    try {
+        $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+        $key = $hive.OpenSubKey("SOFTWARE\Flocks\ManagedInstall")
+        if ($null -ne $key) {
+            $text = [string]$key.GetValue("Declaration")
+            $key.Close()
+            return $text
+        }
+    }
+    catch {
+    }
+    return $null
+}
+
+# The managed install on this machine: At, its program directory, or the marker when this data
+# directory is its own; Port, its port when it keeps its data elsewhere. $null when there is none, or
+# the program it declares is gone.
+function Get-ManagedInstall {
+    $dataRoot = $env:FLOCKS_ROOT
+    if ([string]::IsNullOrWhiteSpace($dataRoot)) {
+        $dataRoot = Join-Path $HOME ".flocks"
+    }
+    $marker = Join-Path (Join-Path $dataRoot "config") "deployment.json"
+    try {
+        if ((Test-Path -LiteralPath $marker) -and ([System.IO.File]::ReadAllText($marker) -match '"mode"\s*:\s*"managed"')) {
+            return [pscustomobject]@{ At = $marker; Port = $null }
+        }
+    }
+    catch {
+    }
+
+    try {
+        $declared = Get-MachineDeclaration | ConvertFrom-Json
+        $program = [string](@($declared.command)[0])
+        if (-not [string]::IsNullOrWhiteSpace($declared.install_root) -and $program -and (Test-Path -LiteralPath $program)) {
+            return [pscustomobject]@{ At = [string]$declared.install_root; Port = [int]$declared.port }
+        }
+    }
+    catch {
+    }
+    return $null
+}
+
+# The port this copy would be started on (flocks/cli/service_config.py build_service_config).
+function Get-ConfiguredPort {
+    foreach ($name in @("FLOCKS_PORT", "FLOCKS_PUBLIC_PORT", "FLOCKS_WEBUI_PORT", "FLOCKS_FRONTEND_PORT", "FLOCKS_SERVER_PORT", "FLOCKS_BACKEND_PORT")) {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            return $value.Trim()
+        }
+    }
+    return "5173"
+}
+
+function Test-BesideManagedAllowed {
+    return "$($env:FLOCKS_ALLOW_BESIDE_MANAGED)".Trim().ToLowerInvariant() -in @("1", "true", "yes", "on")
+}
+
+# One on a port of its own, with data of its own, is in nobody's way.
+function Assert-NoManagedInstall {
+    $found = Get-ManagedInstall
+    if ($null -eq $found -or (Test-BesideManagedAllowed)) {
+        return
+    }
+
+    if ($null -eq $found.Port) {
+        Fail (Get-LocalizedText `
+            -English "This data directory belongs to a managed install: $($found.At) declares it. A second copy would take its port. If it does not open, run flocks doctor or run its installer again (the same version will do). If it has been uninstalled, rename this file and retry. Nothing was changed." `
+            -Chinese "这台机器的数据目录属于一份受管安装（企业版）：$($found.At) 声明了 managed。再装一份开源版会占它的端口。企业版打不开时运行 flocks doctor，或者重新运行一次企业版安装包（同一个版本也行）。企业版已经卸载的，把这个文件改个名再安装。本次没有改动。")
+    }
+    if ("$($found.Port)" -ne (Get-ConfiguredPort)) {
+        return
+    }
+    Fail (Get-LocalizedText `
+        -English "A managed install is already on this machine ($($found.At)), on port $($found.Port). A second copy would take its port. If it does not open, run flocks doctor or run its installer again (the same version will do). To keep both, give this copy another port with FLOCKS_PORT, here and when you start it. Nothing was changed." `
+        -Chinese "这台机器上已经有一份受管安装（企业版，在 $($found.At)），它用的就是端口 $($found.Port)。再装一份开源版，两份会抢这个端口。企业版打不开时运行 flocks doctor，或者重新运行一次企业版安装包（同一个版本也行）。确实要两份一起用：用 FLOCKS_PORT 给这一份换个端口再安装、启动。本次没有改动。")
+}
+
 function Main {
     if ($Help) {
         Show-Usage
@@ -1250,6 +1333,10 @@ function Main {
     }
 
     Assert-Administrator
+    Assert-NoManagedInstall
+    if ($Preflight) {
+        return
+    }
 
     Refresh-Path
 

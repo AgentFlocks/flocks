@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from flocks.doctor import fixes
-from flocks.doctor.environment import read_json, seconds_since
+from flocks.doctor.environment import is_supervised_process, read_json, seconds_since, service_port
 from flocks.doctor.model import (
     CHMOD,
     COMMAND,
@@ -53,7 +53,6 @@ NODE_MODULES_ASIDE = "node_modules.before-npm-ci"
 MIN_NODE_MAJOR = 22
 DISK_FAIL_BYTES = 1 << 30
 DISK_WARN_BYTES = 5 << 30
-DEFAULT_SERVICE_PORT = 5173
 CONFIG_FILE_NAMES = ("flocks.json", "flocks.jsonc", "config.json")
 
 # Runs in the installation's own interpreter: what the CLI and the server need
@@ -788,7 +787,8 @@ def _listening(port: int) -> bool:
     return False
 
 
-def _port_owners(port: int) -> list[str]:
+def _port_owners(port: int) -> list[tuple[str, str]]:
+    """Who listens on *port*: pid and command line, as far as this account may see."""
     if sys.platform == "win32" or not shutil.which("lsof"):
         return []
     try:
@@ -809,10 +809,10 @@ def _port_owners(port: int) -> list[str]:
         )
         for line in described.stdout.splitlines():
             pid, _, command = line.strip().partition(" ")
-            commands[pid] = command.strip()[:120]
+            commands[pid] = command.strip()
     except (OSError, subprocess.SubprocessError):
         pass
-    return [f"PID {pid}" + (f"（{commands[pid]}）" if commands.get(pid) else "") for pid in pids]
+    return [(pid, commands.get(pid, "")) for pid in pids]
 
 
 def check_port(context: Context) -> Finding:
@@ -820,14 +820,20 @@ def check_port(context: Context) -> Finding:
     state = context.service
     if state is not None and state.running:
         return Finding("port", title, SKIP, "服务在运行，端口是它自己的")
-    recorded = state.backend_port if state is not None else None
-    port = recorded or DEFAULT_SERVICE_PORT
-    source = "上次启动用的" if recorded else "默认的"
+    port = service_port(state)
+    source = "上次启动用的" if state is not None and state.backend_port else "要用的"
     if not _listening(port):
         return Finding("port", title, OK, f"{source} {port} 空着")
     owners = _port_owners(port)
+    described = "；".join(f"PID {pid}" + (f"（{command[:120]}）" if command else "") for pid, command in owners)
+    if any(is_supervised_process(command) for _, command in owners):
+        return Finding(
+            "port", title, WARN, f"{source} {port} 是这台机器上受管安装（企业版）的服务在用：{described}",
+            hint="两份一起用的话给这一份换个端口（flocks start --port）；"
+                 "只用企业版的话不用启动这一份，用企业版的 flocks 命令，找不到就重新运行一次企业版安装包",
+        )
     return Finding(
-        "port", title, WARN, f"{source} {port} 被别的程序占着" + (f"：{'；'.join(owners)}" if owners else ""),
+        "port", title, WARN, f"{source} {port} 被别的程序占着" + (f"：{described}" if described else ""),
         hint="flocks start 只会清理 flocks 自己残留的进程；别的程序要先停掉，或启动时换端口（flocks start --port）",
     )
 

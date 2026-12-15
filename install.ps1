@@ -264,6 +264,13 @@ function Main {
             Fail "Archive extracted, but scripts\install.ps1 was not found."
         }
 
+        # Asked while the install directory is still as it was. A version with no such question is
+        # installed as it always was.
+        $preflight = Join-Path $projectRoot "scripts\install.ps1"
+        if (Select-String -LiteralPath $preflight -SimpleMatch '[switch]$Preflight' -Quiet) {
+            Invoke-WorkspaceInstaller -InstallerPath $preflight -InstallerArgs @("-Preflight")
+        }
+
         $installParent = Split-Path -Parent $InstallDir
         if ((-not [string]::IsNullOrWhiteSpace($installParent)) -and -not (Test-Path -LiteralPath $installParent)) {
             New-Item -ItemType Directory -Path $installParent -Force | Out-Null

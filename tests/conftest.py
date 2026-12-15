@@ -16,6 +16,10 @@ _RELIABILITY_INHERITED_HOME = os.environ.get("HOME") or os.environ.get("USERPROF
 os.environ["FLOCKS_DB_BACKEND"] = "sqlite"
 for _name in ("FLOCKS_DB_DSN", "FLOCKS_DB_DSN_FILE"):
     os.environ.pop(_name, None)
+# A developer's machine may run a managed install on the default port
+# (flocks/updater/deploy.py managed_installs): starting a copy of its own is what
+# the suite does. Tests of the refusal take it out again.
+os.environ["FLOCKS_ALLOW_BESIDE_MANAGED"] = "1"
 
 
 _installed_entry_points = importlib.metadata.entry_points
