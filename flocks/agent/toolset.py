@@ -16,6 +16,12 @@ from flocks.utils.log import Log
 
 log = Log.create(service="agent.toolset")
 
+# Stands in an agent's ``tools`` for the read-only tools of the connected
+# devices, which depend on the installation and cannot be listed by name. It is
+# kept as written, not expanded into ``agent.tools``: a tool an official agent
+# names there may be used by users who were not granted it (plugin_access, S3).
+DEVICE_QUERY_TOOLS = "device:query:*"
+
 
 def get_all_enabled_tool_names() -> List[str]:
     from flocks.tool.registry import ToolRegistry
@@ -56,7 +62,9 @@ def normalize_declared_tool_names(
         raw_name = str(tool_name).strip()
         if not raw_name:
             continue
-        if raw_name.startswith("__mcp_"):
+        if raw_name == DEVICE_QUERY_TOOLS:
+            matches = [raw_name]
+        elif raw_name.startswith("__mcp_"):
             suffix = raw_name[len("__mcp_"):]
             matches = sorted(name for name in available if name.endswith(f"_{suffix}"))
         else:
@@ -115,6 +123,39 @@ def resolve_agent_initial_tools(
     # Stricter default: agents without an explicit tools list only receive
     # always-load tools at session/schema time instead of inheriting all tools.
     return [], []
+
+
+def expand_device_query_tools(tool_names: Iterable[str]) -> Set[str]:
+    """Replace ``DEVICE_QUERY_TOOLS`` with the names it stands for right now.
+
+    Only device tools whose definition states ``side_effect: none`` count, and
+    not those that ask for confirmation. A missing ``requires_confirmation``
+    alone does not make a tool read-only: several grouped ones also change the
+    device without asking for it.
+    """
+    names = set(tool_names)
+    if DEVICE_QUERY_TOOLS not in names:
+        return names
+    from flocks.tool.registry import ToolRegistry
+
+    names.discard(DEVICE_QUERY_TOOLS)
+    names.update(
+        tool.name
+        for tool in ToolRegistry.list_tools()
+        if getattr(tool, "source", None) == "device"
+        and getattr(tool, "side_effect", None) == "none"
+        and not getattr(tool, "requires_confirmation", False)
+    )
+    return names
+
+
+def uses_declared_tool_scope(agent: Any) -> bool:
+    """Whether a turn of *agent* is offered only the tools it declares.
+
+    True for every agent except the standard Rex, which may load more tools
+    through ``tool_search``.
+    """
+    return agent.name != "rex" or getattr(agent, "prompt_profile", "standard") == "isolated"
 
 
 def agent_declares_tool(agent: Any, tool_name: str) -> bool:

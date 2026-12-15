@@ -133,6 +133,16 @@ async def usable_names(ctx: Any, plugin_type: str, names: Iterable[str]) -> list
     return [name for name in names if (plugin_type, name) not in closed]
 
 
+async def hidden_tool_names(ctx: Any) -> set[str]:
+    """Tools whose tool or device plugin the call's user may not see (tool results leave them out)."""
+    if not enabled():
+        return set()
+    hidden = await service.hidden(await actor_for_context(ctx))
+    if not hidden:
+        return set()
+    return {name for name, ref in resolve.tool_plugins().items() if (ref.type, ref.id) in hidden}
+
+
 # ---------------------------------------------------------------------------
 # Agent prompts
 # ---------------------------------------------------------------------------

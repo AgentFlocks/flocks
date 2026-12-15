@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Set
 
+from flocks.agent.toolset import expand_device_query_tools
 from flocks.tool.catalog import get_always_load_tool_names
 from flocks.session.callable_state import (
     get_session_callable_tools,
@@ -124,7 +125,7 @@ async def list_session_callable_tool_infos(
     if strict_declared_tools:
         # The executing agent owns this turn's scope. Session discovery state
         # may belong to Rex or a different agent and must not limit or expand it.
-        callable_tool_names = set(declared_names)
+        callable_tool_names = expand_device_query_tools(declared_names)
     else:
         callable_tool_names = await get_session_callable_tools(session_id)
         always_load_names = (
@@ -172,8 +173,10 @@ async def list_session_callable_tool_infos(
         projection_payload["subject"] = subject.model_dump()
     tool_infos = await _apply_callable_tool_resolvers(tool_infos, projection_payload)
 
+    # A declared scope is reported as resolved: the events reach the session's
+    # user, who may not be allowed to see every tool it would have covered.
     reported_callable_names = (
-        effective_callable_names if strict_declared_tools else set(callable_tool_names)
+        {tool_info.name for tool_info in tool_infos} if strict_declared_tools else set(callable_tool_names)
     )
     metadata = {
         "enabledToolCount": enabled_count,

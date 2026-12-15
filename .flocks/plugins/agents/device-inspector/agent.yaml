@@ -3,10 +3,10 @@ group: 平台集成
 name_cn: 设备巡检智能体
 description: >-
   Generic device inspection agent for connected security devices. Discovers enabled
-  devices through device_context, dynamically finds the right device tools, and
+  devices through device_manage, dynamically finds the right device tools, and
   performs read-only health and status inspections with precise metrics when available.
 description_cn: >-
-  通用设备巡检 Agent：先通过 device_context 识别已接入且已启用的安全设备，再动态发现对应工具，
+  通用设备巡检 Agent：先通过 device_manage 识别已接入且已启用的安全设备，再动态发现对应工具，
   执行只读状态/健康巡检并输出尽可能精确的指标。
 mode: subagent
 strategy: react
@@ -25,7 +25,9 @@ tools:
   - bash
   - todo
   - tool_search
-  - device_context
+  - device_manage
+  # The tools of the connected devices whose definition states side_effect: none and asks for no confirmation
+  - "device:query:*"
   - run_slash_command
   - skill_load
 prompt_metadata:

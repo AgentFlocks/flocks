@@ -83,7 +83,7 @@ from flocks.session.streaming.timeouts import (
 from flocks.session.callable_schema import list_session_callable_tool_infos
 from flocks.agent.registry import Agent
 from flocks.agent.agent import AgentInfo
-from flocks.agent.toolset import agent_declares_tool
+from flocks.agent.toolset import agent_declares_tool, uses_declared_tool_scope
 from flocks.provider.llm_budget import llm_slot
 from flocks.provider import output_limits
 from flocks.provider.context_limits import (
@@ -915,10 +915,7 @@ class SessionRunner:
         # The step's mode once _process_step resolved it (continuations defer
         # to the user's newest message), else the latest user message's.
         execution_mode = getattr(self, "_turn_execution_mode", None) or self._execution_mode_from_messages(messages)
-        strict_declared_tools = (
-            agent.name != "rex"
-            or getattr(agent, "prompt_profile", "standard") == "isolated"
-        )
+        strict_declared_tools = uses_declared_tool_scope(agent)
         from flocks.agent.tool_permissions import QUESTION_TOOL_NAME
         from flocks.permission.next import PermissionNext
 
