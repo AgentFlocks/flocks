@@ -6,6 +6,7 @@ description: >
 category: custom
 enabled: true
 requires_confirmation: false
+side_effect: none
 provider: skyeye_api
 
 inputSchema:

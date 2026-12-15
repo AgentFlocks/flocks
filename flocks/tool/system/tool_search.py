@@ -6,10 +6,14 @@ Lets the model discover candidate tools and emit auditable discovery events.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from flocks.session.callable_state import add_session_callable_tools
-from flocks.tool.catalog import normalize_tool_search_query, search_tool_catalog
+from flocks.tool.catalog import (
+    list_tool_catalog_infos,
+    normalize_tool_search_query,
+    search_tool_catalog,
+)
 from flocks.tool.registry import (
     ParameterType,
     ToolCategory,
@@ -27,10 +31,21 @@ If you already know the needed tool names, prefer one exact batch query such as
 IMPORTANT: search query must be in English.
 """
 
+UNAVAILABLE_NOTICE = (
+    "unavailableToolNames match the query but this agent cannot call them, and searching again "
+    "does not change that. Use callableToolNames, or report the missing capability."
+)
 
-async def _isolated_search_tools(ctx: ToolContext) -> Optional[List[Any]]:
-    """Use the same declared-tool intersection and policy projection as calls."""
+
+async def _scoped_search_tools(ctx: ToolContext) -> Tuple[Optional[List[Any]], bool]:
+    """The tools a search may offer, and whether the agent is an isolated one.
+
+    An agent limited to the tools it declares gets the same declared-tool
+    intersection and policy projection as its calls; None means the full
+    catalog (Rex loads tools by searching for them).
+    """
     from flocks.agent.registry import Agent
+    from flocks.agent.toolset import uses_declared_tool_scope
     from flocks.session.callable_schema import list_session_callable_tool_infos
     from flocks.session.execution_mode import is_tool_allowed
     from flocks.session.runtime_controls import runtime_controls
@@ -39,8 +54,8 @@ async def _isolated_search_tools(ctx: ToolContext) -> Optional[List[Any]]:
     agent = await Agent.get(agent_name)
     if agent is None:
         raise ValueError(f"Tool discovery requires an available agent: {agent_name}")
-    if agent.prompt_profile != "isolated":
-        return None
+    if not uses_declared_tool_scope(agent):
+        return None, False
     extra = getattr(ctx, "extra", None) or {}
     result = await list_session_callable_tool_infos(
         session_id=ctx.session_id,
@@ -54,12 +69,13 @@ async def _isolated_search_tools(ctx: ToolContext) -> Optional[List[Any]]:
     turn_names = extra.get("turn_callable_tool_names")
     turn_ceiling = set(turn_names) if isinstance(turn_names, (list, tuple, set)) else None
     controls = runtime_controls.get()
-    return [
+    tools = [
         tool for tool in result.tool_infos
         if (turn_ceiling is None or tool.name in turn_ceiling)
         and is_tool_allowed(extra.get("execution_mode"), tool.name)
         and (controls is None or not controls.denial(tool.name))
     ]
+    return tools, agent.prompt_profile == "isolated"
 
 
 async def _build_device_tool_hints(matches: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -154,12 +170,26 @@ async def tool_search(
     limit: int = 8,
 ) -> ToolResult:
     limit = max(1, min(8 if limit is None else limit, 20))
-    allowed_tools = await _isolated_search_tools(ctx)
+    from flocks.plugin_access.runtime import hidden_tool_names
+
+    scoped_tools, isolated = await _scoped_search_tools(ctx)
+    hidden_names = await hidden_tool_names(ctx)
+    catalog = [tool for tool in list_tool_catalog_infos() if tool.name not in hidden_names]
     matches, matched_tags = search_tool_catalog(
-        query, category=category, limit=limit, tool_infos=allowed_tools,
+        query, category=category, limit=limit, tool_infos=catalog if scoped_tools is None else scoped_tools,
     )
     # Isolated agents do not acquire host device inventories through discovery.
-    device_hints = await _build_device_tool_hints(matches) if allowed_tools is None else {}
+    device_hints = {} if isolated else await _build_device_tool_hints(matches)
+    # Name what the query found outside the agent's scope, so it neither calls
+    # these tools nor keeps searching. Isolated agents do not learn of them.
+    unavailable_tool_names: List[str] = []
+    if scoped_tools is not None and not isolated and (query or category):
+        scoped_names = {tool.name for tool in scoped_tools}
+        outside, _ = search_tool_catalog(
+            query, category=category, limit=limit,
+            tool_infos=[tool for tool in catalog if tool.name not in scoped_names],
+        )
+        unavailable_tool_names = sorted(str(match["name"]) for match in outside)
     enriched_matches: List[Dict[str, Any]] = []
     for match in matches:
         enriched = dict(match)
@@ -201,5 +231,9 @@ async def tool_search(
             "discoveredToolNames": discovered_tool_names,
             "discoveredToolCount": len(discovered_tool_names),
             "matches": enriched_matches,
+            **({
+                "unavailableToolNames": unavailable_tool_names,
+                "notice": UNAVAILABLE_NOTICE,
+            } if unavailable_tool_names else {}),
         },
     )
