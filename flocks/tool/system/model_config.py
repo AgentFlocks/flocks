@@ -10,6 +10,7 @@ Provides tools for:
 from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.tool.registry import (
     ToolCategory,
     ToolContext,
@@ -308,7 +309,7 @@ Examples:
         ToolParameter(
             name="context_window",
             type=ParameterType.INTEGER,
-            description="Context window size in tokens (default: 128000)",
+            description=f"Context window size in tokens (default: {FALLBACK_CONTEXT_WINDOW})",
             required=False,
         ),
         ToolParameter(
@@ -336,7 +337,7 @@ async def add_model_tool(
     provider_id: str,
     model_id: str,
     name: Optional[str] = None,
-    context_window: int = 128000,
+    context_window: Optional[int] = None,
     max_output_tokens: int = 4096,
     supports_tools: bool = True,
     supports_vision: bool = False,
@@ -355,7 +356,7 @@ async def add_model_tool(
         if denied:
             return ToolResult(success=False, error=denied)
 
-        if context_window <= 0 or max_output_tokens <= 0:
+        if (context_window is not None and context_window <= 0) or max_output_tokens <= 0:
             return ToolResult(
                 success=False,
                 error=(
@@ -409,6 +410,14 @@ async def add_model_tool(
             "created_at": now,
         }
 
+        fallback = False
+        if context_window is None:
+            from flocks.provider.model_catalog import catalog_context_window
+
+            del model_config["context_window"]
+            declared = catalog_context_window(provider_id, model_id)
+            fallback = declared is None
+            context_window = declared or FALLBACK_CONTEXT_WINDOW
         ConfigWriter.add_model(provider_id, model_id, model_config)
 
         mi = ModelInfo(
@@ -423,6 +432,8 @@ async def add_model_tool(
                 context_window=context_window,
             ),
         )
+        mi._explicit_keys = {*model_config, "context_window"}
+        mi._uses_fallback_context = fallback
         Provider._models[model_id] = mi
         p = Provider.get(provider_id)
         if p:

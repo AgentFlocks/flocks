@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from flocks.provider.types import (
+    FALLBACK_CONTEXT_WINDOW,
     AuthMethod,
     ConfigurateMethod,
     CredentialFieldSchema,
@@ -293,6 +294,40 @@ def list_catalog_provider_ids() -> List[str]:
     return list(_raw_catalog.keys())
 
 
+def catalog_context_window(provider_id: str, model_id: str) -> Optional[int]:
+    """Return only a declared value, before ModelLimits fills missing fields."""
+    models = get_raw_catalog().get(provider_id, {}).get("models") or {}
+    return ((models.get(model_id) or {}).get("limits") or {}).get("context_window")
+
+
+def set_new_model_default(provider_id: str, provider: dict, model_id: str) -> None:
+    """Pin the initial Auto policy only for an ID being added in this write.
+
+    Keep the inventory's context_window absent for Auto. Unmarked entries
+    predate this policy and must continue through the original resolution path.
+    """
+    model = provider["models"][model_id]
+    if model.get("context_window") is not None:
+        return
+    window = catalog_context_window(provider_id, model_id)
+    provider.setdefault("model_context_defaults", {})[model_id] = window or FALLBACK_CONTEXT_WINDOW
+
+
+def configured_context_window(
+    provider_id: str, model_id: str, model: dict, defaults: dict,
+) -> tuple[Optional[int], bool]:
+    """Return a configured window and whether it uses the new fallback.
+
+    For legacy Auto leave it unset: each provider applies its historical
+    resolution rules. Prefer later catalog metadata over an Auto default.
+    """
+    window = model.get("context_window")
+    if window is not None or model_id not in defaults:
+        return window, False
+    declared = catalog_context_window(provider_id, model_id)
+    return declared or defaults[model_id], declared is None
+
+
 def get_retired_model_ids(provider_id: str) -> frozenset[str]:
     """Model IDs withdrawn from a built-in provider, including saved snapshots."""
     return frozenset(get_raw_catalog().get(provider_id, {}).get("retired_models", []))
@@ -315,6 +350,7 @@ def _remove_retired_model_config(data: Dict[str, Any]) -> bool:
             for model_id in get_retired_model_ids(provider_id):
                 if model_id in models:
                     del models[model_id]
+                    pconfig.get("model_context_defaults", {}).pop(model_id, None)
                     dirty = True
 
     settings = data.get("model_settings") or {}
@@ -389,6 +425,7 @@ def sync_catalog_models_to_config() -> int:
         for m in catalog_defs:
             if m.id not in existing_models:
                 existing_models[m.id] = {"name": m.name}
+                set_new_model_default(provider_id, pconfig, m.id)
                 added += 1
 
         if added:

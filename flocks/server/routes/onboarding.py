@@ -20,6 +20,7 @@ from flocks.config.config import Config
 from flocks.provider.credential import get_api_key as get_llm_provider_api_key
 from flocks.config.config_writer import ConfigWriter
 from flocks.mcp import MCP, McpStatus
+from flocks.provider.model_catalog import catalog_context_window, set_new_model_default
 from flocks.provider.provider import Provider
 from flocks.provider.types import ModelType
 from flocks.security.secrets import SecretChanges, recording_secret_changes
@@ -1012,6 +1013,8 @@ def _persist_draft_model(third_party: ThirdPartyLLMConfig) -> None:
         )
         if third_party.provider_name:
             raw["name"] = third_party.provider_name
+        for mid in raw["models"]:
+            set_new_model_default(provider_id, raw, mid)
         ConfigWriter.add_provider(provider_id, raw)
     else:
         if third_party.base_url is not None:
@@ -1027,11 +1030,14 @@ def _persist_draft_model(third_party: ThirdPartyLLMConfig) -> None:
     body = CreateModelReq(
         model_id=model_id,
         name=model_id,
-        context_window=FALLBACK_CONTEXT_WINDOW,
         max_output_tokens=FALLBACK_MAX_OUTPUT_TOKENS,
     )
-    ConfigWriter.add_model(provider_id, model_id, body.model_dump(exclude={"model_id"}))
-    _add_model_to_runtime(provider_id, body)
+    ConfigWriter.add_model(provider_id, model_id, body.model_dump(exclude={"model_id", "context_window"}))
+    declared = catalog_context_window(provider_id, model_id)
+    _add_model_to_runtime(
+        provider_id, body, context_window=declared or FALLBACK_CONTEXT_WINDOW,
+        context_fallback=declared is None,
+    )
 
 
 async def _draft_response(stored: Dict[str, Any]) -> OnboardingDraftResponse:

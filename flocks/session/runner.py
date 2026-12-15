@@ -87,6 +87,7 @@ from flocks.agent.toolset import agent_declares_tool, uses_declared_tool_scope
 from flocks.provider.llm_budget import llm_slot
 from flocks.provider import output_limits
 from flocks.provider.context_limits import (
+    is_body_size_refusal,
     looks_like_context_overflow,
     parse_context_limit,
     record_context_limit,
@@ -2760,6 +2761,17 @@ class SessionRunner:
         return total
 
     @staticmethod
+    def _has_uncounted_content(messages: List[Any]) -> bool:
+        """Whether a request carries blocks _estimate_request_tokens leaves out (images)."""
+        for message in messages:
+            content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+            if isinstance(content, list) and not all(
+                isinstance(block, dict) and isinstance(block.get("text"), str) for block in content
+            ):
+                return True
+        return False
+
+    @staticmethod
     def _serialize_chat_message_for_langfuse(message: ChatMessage) -> Dict[str, Any]:
         """Serialize the exact provider-bound message payload for Langfuse."""
         if hasattr(message, "model_dump"):
@@ -3921,18 +3933,29 @@ class SessionRunner:
             return None
 
     def _learn_context_window(self, error_dict: Dict[str, Any]) -> Optional[int]:
-        """Record the window a "prompt too long" error names for this model."""
+        """Record the window a "prompt too long" error names for this model.
+
+        For new Auto models using the fallback, a refusal without a number
+        also bounds the window. Ignore byte limits and uncounted images.
+        Explicit or legacy windows still require a provider-reported number.
+        Returns only a window the error named.
+        """
         data = error_dict.get("data") or {}
-        window = parse_context_limit(
-            str(data.get("message") or error_dict.get("message") or "")
-        )
-        if window:
-            # Under what the refused request ran with, captured as it was
-            # sent: the model may have been reconfigured since.
-            basis = self._context_limit_basis
-            if basis is None:
-                basis = Provider.context_limit_basis(self.provider_id, self.model_id)
-            record_context_limit(self.provider_id, self.model_id, window, basis=basis)
+        message = str(data.get("message") or error_dict.get("message") or "")
+        window = parse_context_limit(message)
+        # Under what the refused request ran with, captured as it was
+        # sent: the model may have been reconfigured since.
+        basis = self._context_limit_basis
+        if basis is None:
+            basis = Provider.context_limit_basis(self.provider_id, self.model_id)
+        limit = window
+        if limit is None and not is_body_size_refusal(message, data.get("statusCode")):
+            _endpoint, _configured_window, _max_input, uses_fallback = basis
+            sent = getattr(self, "_sent_request", None) or {}
+            if uses_fallback and sent.get("counted_in_full"):
+                limit = sent["request_tokens"] + max([0, *(sent.get("output_limits") or [])])
+        if limit:
+            record_context_limit(self.provider_id, self.model_id, limit, basis=basis)
         return window
 
     async def _context_overflow_recovery_result(
@@ -5175,6 +5198,7 @@ class SessionRunner:
         self._cap_output_limits(provider_options)
         self._sent_request = {
             "request_tokens": request_tokens_estimate,
+            "counted_in_full": bool(request_tokens_estimate) and not self._has_uncounted_content(messages),
             # Every place a limit travels in, as configured and as sent: the
             # next request starts from the configured ones again.
             "configured_output_limits": configured_limits,

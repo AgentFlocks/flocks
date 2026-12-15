@@ -508,7 +508,11 @@ async def _delete_model_inventory(provider_id: str, model_id: str) -> bool:
         raw = ConfigWriter.get_provider_raw(provider_id) or {}
         Provider.apply_provider_config(
             provider,
-            ProviderSettings.model_validate({"models": raw.get("models", {}), "model_sync": "manual"}),
+            ProviderSettings.model_validate({
+                "models": raw.get("models", {}),
+                "model_sync": "manual",
+                "model_context_defaults": raw.get("model_context_defaults", {}),
+            }),
         )
         if hasattr(provider, "_custom_models"):
             provider._custom_models = list(provider._config_models)
