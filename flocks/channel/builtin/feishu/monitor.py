@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from urllib.parse import urlsplit
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Collection, Optional
 
 from flocks.channel.base import ChatType, InboundMessage
 from flocks.channel.builtin.feishu.config import (
@@ -46,12 +46,31 @@ _WS_ACCOUNT_RECONNECT_MAX_DELAY_S = 30.0
 _MENTION_KEY_EDGE_RE = r"[A-Za-z0-9_.+@-]"
 
 
+class _ThreadEventLoop:
+    """The calling thread's event loop, as the lark-oapi websocket module's ``loop``.
+
+    The SDK keeps one module-level loop for every client. Each account runs its
+    client on a thread and loop of its own, so with a plain loop in that global
+    the account started last would receive the other accounts' tasks.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(asyncio.get_event_loop(), name)
+
+
 class _ObservedWSClient:
     """Expose disconnect observation for SDK clients that only provide start/stop."""
 
-    def __init__(self, client: Any, *, app_id: str) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        app_id: str,
+        on_connected: Optional[Callable[[], None]] = None,
+    ) -> None:
         self._client = client
         self._app_id = app_id
+        self._on_connected = on_connected
         self._thread: Optional[threading.Thread] = None
         self._started = threading.Event()
         self._disconnect_event = threading.Event()
@@ -84,6 +103,9 @@ class _ObservedWSClient:
         )
         self._thread.start()
         self._started.wait(timeout=0.2)
+        # These clients do not report the handshake: started counts as connected.
+        if self._on_connected is not None and self._start_error is None:
+            self._on_connected()
 
     def stop(self) -> None:
         self._stop_requested = True
@@ -153,8 +175,12 @@ def _build_ws_client(
     app_secret: str,
     event_handler: Callable[[dict], None],
     domain: str,
+    on_connected: Optional[Callable[[], None]] = None,
 ):
-    """Build a websocket client compatible with both old and new lark-oapi SDKs."""
+    """Build a websocket client compatible with both old and new lark-oapi SDKs.
+
+    ``on_connected`` may be called from the client's own thread.
+    """
     try:
         lark = importlib.import_module("lark_oapi")
         ws_adapter = importlib.import_module("lark_oapi.adapter.websocket")
@@ -165,7 +191,7 @@ def _build_ws_client(
             app_secret=app_secret,
             event_handler=event_handler,
             log_level=lark.LogLevel.WARNING,
-        ), app_id=app_id)
+        ), app_id=app_id, on_connected=on_connected)
     except ImportError:
         lark = importlib.import_module("lark_oapi")
         ws_module = importlib.import_module("lark_oapi.ws.client")
@@ -207,7 +233,7 @@ def _build_ws_client(
                 def _run() -> None:
                     self._loop = asyncio.new_event_loop()
                     asyncio.set_event_loop(self._loop)
-                    ws_module.loop = self._loop
+                    ws_module.loop = _ThreadEventLoop()
                     self._client = native_client_cls(
                         app_id=app_id,
                         app_secret=app_secret,
@@ -237,6 +263,9 @@ def _build_ws_client(
 
                     async def _receive_message_loop() -> None:
                         self._receive_task = asyncio.current_task()
+                        # The SDK starts this loop once the connection is open.
+                        if on_connected is not None:
+                            on_connected()
                         try:
                             while True:
                                 if self._client is None:
@@ -400,8 +429,14 @@ async def start_websocket(
     config: dict,
     on_message: Callable[[InboundMessage], Awaitable[None]],
     abort_event: Optional[asyncio.Event] = None,
+    on_account_state: Optional[Callable[[str, str, Optional[str]], None]] = None,
 ) -> None:
-    """Start Feishu WebSocket long-connections for all configured accounts."""
+    """Start Feishu WebSocket long-connections for all configured accounts.
+
+    With several accounts a failed one is retried here, unseen by the gateway:
+    ``on_account_state(account_id, state, error)`` reports it as ``"failed"``,
+    ``"retrying"`` and ``"connected"``.
+    """
     accounts = _list_enabled_accounts(config)
     if not accounts:
         raise RuntimeError("No enabled Feishu accounts found in config")
@@ -430,9 +465,17 @@ async def start_websocket(
     async def _run_account(account: dict) -> None:
         account_id = account["_account_id"]
         attempt = 0
+
+        def _report(state: str, error: Optional[str] = None) -> None:
+            if on_account_state is not None:
+                on_account_state(account_id, state, error)
+
+        observe = {} if on_account_state is None else {"on_connected": lambda: _report("connected")}
         while not (abort_event and abort_event.is_set()):
+            if attempt:
+                _report("retrying")
             try:
-                await _start_single_websocket(account, on_message, abort_event)
+                await _start_single_websocket(account, on_message, abort_event, **observe)
                 if abort_event and abort_event.is_set():
                     return
                 raise RuntimeError("Feishu websocket account stopped")
@@ -444,11 +487,15 @@ async def start_websocket(
                     reconnect_delay_s * (2 ** min(attempt - 1, 5)),
                     reconnect_max_delay_s,
                 )
+                error = str(exc)
+                if exc.__cause__ is not None and str(exc.__cause__) not in error:
+                    error = f"{error}: {exc.__cause__}"
                 log.error("feishu.ws.account_failed", {
                     "account_id": account_id,
                     "attempt": attempt,
-                    "error": str(exc),
+                    "error": error,
                 })
+                _report("failed", error)
                 log.info("feishu.ws.account_restart_scheduled", {
                     "account_id": account_id,
                     "delay_s": delay_s,
@@ -476,6 +523,7 @@ async def _start_single_websocket(
     config: dict,
     on_message: Callable[[InboundMessage], Awaitable[None]],
     abort_event: Optional[asyncio.Event] = None,
+    on_connected: Optional[Callable[[], None]] = None,
 ) -> None:
     """Start a single Feishu WebSocket long-connection for one account."""
     try:
@@ -659,6 +707,10 @@ async def _start_single_websocket(
         app_secret=app_secret,
         event_handler=_event_handler,
         domain=_resolve_ws_domain(config),
+        on_connected=(
+            None if on_connected is None
+            else lambda: running_loop.call_soon_threadsafe(on_connected)
+        ),
     )
 
     log.info("feishu.ws.starting", {"app_id": app_id, "account_id": account_id})
@@ -753,7 +805,11 @@ def _parse_event(
     text, media_url = _extract_content(msg_type, content, msg_data)
 
     if not text and not media_url:
-        log.debug("feishu.event.empty_content", {"type": msg_type})
+        log.warning("feishu.event.empty_content", {
+            "type": msg_type,
+            "message_id": msg_data.get("message_id", ""),
+            "hint": "nothing readable in the message; it is not dispatched",
+        })
         return None
 
     chat_id = msg_data.get("chat_id", "")
@@ -775,11 +831,18 @@ def _parse_event(
         # bot_open_id unknown: fall back to conservative strategy — any mention counts
         mentioned = bool(mentions)
 
-    mention_text = text
-    for m in mentions:
-        mention_key = m.get("key", "")
-        if mention_key:
-            mention_text = _strip_mention_key(mention_text, mention_key)
+    if msg_type == "post":
+        # A post names its mentions in elements of their own; what its text
+        # or code says stays as written.
+        mention_text = _extract_post_text(content, skip_mentions={
+            ref for m in mentions for ref in (m.get("key"), *(m.get("id") or {}).values()) if ref
+        }).strip()
+    else:
+        mention_text = text
+        for m in mentions:
+            mention_key = m.get("key", "")
+            if mention_key:
+                mention_text = _strip_mention_key(mention_text, mention_key)
 
     sender_id = sender.get("open_id", "")
     # Some mobile messages may only have user_id, not open_id
@@ -997,25 +1060,23 @@ async def _is_bot_message(message_id: str, config: dict) -> bool:
 # Group policy (with per-chat fine-grained groups config)
 # ---------------------------------------------------------------------------
 
+def _post_body(content: dict) -> dict:
+    """Return the ``{"title", "content"}`` part of a post message.
+
+    A received post is that object itself; only a post being sent wraps it in
+    a locale (zh_cn > en_us > first available).
+    """
+    if isinstance(content.get("content"), list):
+        return content
+    for val in (content.get("zh_cn"), content.get("en_us"), *content.values()):
+        if isinstance(val, dict):
+            return val
+    return {}
+
+
 def _extract_post_first_image_key(content: dict) -> Optional[str]:
     """Extract the first embedded image_key from a post rich-text message."""
-    locale_order = ["zh_cn", "en_us"]
-    locale_body = None
-    for key in locale_order:
-        val = content.get(key)
-        if isinstance(val, dict):
-            locale_body = val
-            break
-    if locale_body is None:
-        for val in content.values():
-            if isinstance(val, dict):
-                locale_body = val
-                break
-
-    if locale_body is None:
-        return None
-
-    for paragraph in locale_body.get("content", []):
+    for paragraph in _post_body(content).get("content") or []:
         for element in paragraph:
             tag = element.get("tag", "")
             if tag == "img":
@@ -1180,34 +1241,18 @@ def _extract_content(
     return "", None
 
 
-def _extract_post_text(content: dict) -> str:
+def _extract_post_text(content: dict, skip_mentions: Collection[str] = ()) -> str:
     """Flatten a Feishu *post* (rich-text) message into plain text.
 
-    Priority: zh_cn > en_us > first available locale.
+    *skip_mentions*: the keys or user ids of mentions to leave out.
     """
     lines: list[str] = []
+    body = _post_body(content)
 
-    # Priority: zh_cn > en_us > first available
-    locale_order = ["zh_cn", "en_us"]
-    locale_body = None
-    for key in locale_order:
-        val = content.get(key)
-        if isinstance(val, dict):
-            locale_body = val
-            break
-    if locale_body is None:
-        for val in content.values():
-            if isinstance(val, dict):
-                locale_body = val
-                break
-
-    if locale_body is None:
-        return ""
-
-    title = locale_body.get("title", "")
+    title = body.get("title", "")
     if title:
         lines.append(title)
-    for paragraph in locale_body.get("content", []):
+    for paragraph in body.get("content") or []:
         parts: list[str] = []
         for element in paragraph:
             tag = element.get("tag", "")
@@ -1216,10 +1261,16 @@ def _extract_post_text(content: dict) -> str:
             elif tag == "a":
                 parts.append(element.get("text", element.get("href", "")))
             elif tag == "at":
-                parts.append(f"@{element.get('user_name', element.get('user_id', ''))}")
+                if element.get("user_id") not in skip_mentions:
+                    parts.append(f"@{element.get('user_name', element.get('user_id', ''))}")
             elif tag in ("img", "media"):
                 # Embedded image/media in post: use placeholder
                 parts.append("[image]" if tag == "img" else "[media]")
+            elif tag == "code_block":
+                language = str(element.get("language") or "").lower()
+                parts.append(f"```{language}\n{element.get('text', '')}\n```")
+            elif tag == "emotion":
+                parts.append(f"[{element.get('emoji_type', 'emoji')}]")
         if parts:
             lines.append("".join(parts))
     return "\n".join(lines)
