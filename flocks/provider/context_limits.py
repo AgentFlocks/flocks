@@ -7,10 +7,9 @@ waits for 85 % of the fallback, the output limit assumes room the prompt
 already took, and the provider rejects the request ("This model's maximum
 context length is 81920 tokens. However, you requested 82957 tokens ...").
 
-Those errors usually name the real window; one that does not still says that the
-fallback window does not hold the request it refused.  Remember the smallest
-one seen per model, and per endpoint and configured limits it ran under, for
-the life of the process;
+Only new models using the Auto fallback also learn from a refusal without
+a number. Remember the smallest upper bound for the life of the process,
+scoped to the model, endpoint, configured limits and window source.
 :func:`flocks.provider.provider.Provider.resolve_model_info` caps the
 configured window with it, so compaction, the output limit and tool-output
 truncation all follow the real window from the next request on.  Nothing is

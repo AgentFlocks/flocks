@@ -96,7 +96,6 @@ from flocks.provider.credential import UNSENDABLE_HEADER_MESSAGE, is_unsendable_
 from flocks.provider.provider import Provider, ChatMessage
 from flocks.provider.reasoning_replay import prepare_reasoning_for_replay
 from flocks.provider.stream_deadline import reset_stream_read_timeout, set_stream_read_timeout
-from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.provider.token_usage import (
     needs_request_check,
     resolve_usage,
@@ -3939,9 +3938,9 @@ class SessionRunner:
     def _learn_context_window(self, error_dict: Dict[str, Any]) -> Optional[int]:
         """Record the window a "prompt too long" error names for this model.
 
-        An error that names none still bounds a window as large as the
-        fallback: the real one does not hold the request just refused. Left
-        out are requests with images, which the estimate does not count.
+        For new Auto models using the fallback, a refusal without a number
+        also bounds the window. Ignore byte limits and uncounted images.
+        Explicit or legacy windows still require a provider-reported number.
         Returns only a window the error named.
         """
         data = error_dict.get("data") or {}
@@ -3954,9 +3953,9 @@ class SessionRunner:
             basis = Provider.context_limit_basis(self.provider_id, self.model_id)
         limit = window
         if limit is None and not is_body_size_refusal(message, data.get("statusCode")):
-            _endpoint, configured_window, _max_input = basis
+            _endpoint, _configured_window, _max_input, uses_fallback = basis
             sent = getattr(self, "_sent_request", None) or {}
-            if configured_window == FALLBACK_CONTEXT_WINDOW and sent.get("counted_in_full"):
+            if uses_fallback and sent.get("counted_in_full"):
                 limit = sent["request_tokens"] + max([0, *(sent.get("output_limits") or [])])
         if limit:
             record_context_limit(self.provider_id, self.model_id, limit, basis=basis)

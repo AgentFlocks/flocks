@@ -76,6 +76,7 @@ def _model_info_signature(model: "ModelInfo") -> tuple:
         getattr(model, "name", None),
         getattr(model, "provider_id", None),
         cap_sig,
+        getattr(model, "_uses_fallback_context", False),
         pricing_sig,
         custom_settings,
         explicit,
@@ -145,6 +146,7 @@ class ModelInfo(BaseModel):
     capabilities: ModelCapabilities = Field(default_factory=ModelCapabilities)
     pricing: Optional[Dict[str, Any]] = Field(None, description="Pricing info")
     custom_settings: Dict[str, Any] = Field(default_factory=dict)
+    _uses_fallback_context: bool = PrivateAttr(default=False)
     _explicit_keys: set = PrivateAttr(default_factory=set)
     """Field names explicitly present in flocks.json (not defaults)."""
 
@@ -680,7 +682,7 @@ class Provider:
         learned = learned_context_limit(
             provider_id,
             model_id,
-            basis=cls._context_limit_basis(provider_id, context_window, max_input),
+            basis=cls._context_limit_basis(provider_id, model_id, context_window, max_input),
         )
         if learned and learned < context_window:
             context_window = learned
@@ -698,7 +700,7 @@ class Provider:
     ) -> tuple:
         """What a window learned for the model now holds for (see context_limits).
 
-        The model's endpoint and its configured window and input limit: a
+        The endpoint, configured limits and source of the window: a
         window learned before one of them changed (another server behind the
         same model id, a corrected setting) no longer applies.  ``provider``
         is the instance a request goes out from (the registered one when not
@@ -709,13 +711,14 @@ class Provider:
             model_id,
         )
         return cls._context_limit_basis(
-            provider_id, context_window, max_input, provider=provider,
+            provider_id, model_id, context_window, max_input, provider=provider,
         )
 
     @classmethod
     def _context_limit_basis(
         cls,
         provider_id: str,
+        model_id: str,
         context_window: int,
         max_input: Optional[int],
         *,
@@ -729,7 +732,14 @@ class Provider:
             )
         except Exception:
             endpoint = ""
-        return (endpoint, context_window, max_input)
+        # The same numeric window may be a manual setting or the new Auto
+        # default. Do not carry an inferred cap across a change of source.
+        active = provider if provider is not None else cls._providers.get(provider_id)
+        auto = context_window == FALLBACK_CONTEXT_WINDOW and any(
+            getattr(model, "_uses_fallback_context", False) and model.id == model_id
+            for model in (getattr(active, "_config_models", None) or ())
+        )
+        return (endpoint, context_window, max_input, auto)
 
     @classmethod
     def _resolve_configured_model_info(cls, provider_id: str, model_id: str) -> tuple:
@@ -769,9 +779,9 @@ class Provider:
                 "error": str(e),
             })
         
-        # Fallback context / 4096 output if not resolved
+        # Default to 128K context / 4096 output if not resolved
         if context_window <= 0:
-            context_window = FALLBACK_CONTEXT_WINDOW
+            context_window = 128_000
             max_output = max_output or 4096
             log.info("provider.model_info_default", {
                 "provider_id": provider_id,
@@ -936,7 +946,9 @@ class Provider:
         # thread) never observe a half-rebuilt list.
         models_config = getattr(pconfig, "models", None)
         if models_config is not None:
-            from flocks.provider.model_catalog import get_retired_model_ids
+            from flocks.provider.model_catalog import configured_context_window, get_retired_model_ids
+
+            defaults = getattr(pconfig, "model_context_defaults", None) or {}
 
             retired_model_ids = frozenset() if provider._model_sync_manual else get_retired_model_ids(pid)
             desired_models: List[ModelInfo] = []
@@ -961,6 +973,9 @@ class Provider:
 
                         # Track which fields the user explicitly set in flocks.json
                         _explicit_keys = set(model_dict.keys())
+                        context_window, fallback = configured_context_window(pid, model_id, model_dict, defaults)
+                        if context_window is not None:
+                            _explicit_keys.add("context_window")
 
                         # Create ModelInfo from config
                         _input_price = model_dict.get("input_price")
@@ -991,7 +1006,7 @@ class Provider:
                                 interleaved=model_dict.get("interleaved"),
                                 thinking_level_map=model_dict.get("thinking_level_map"),
                                 max_tokens=model_dict.get("max_output_tokens") or model_dict.get("max_tokens"),
-                                context_window=model_dict.get("context_window"),
+                                context_window=context_window,
                             ),
                             pricing=_pricing,
                             custom_settings={
@@ -1006,6 +1021,7 @@ class Provider:
                             },
                         )
                         model_info._explicit_keys = _explicit_keys
+                        model_info._uses_fallback_context = fallback
                         desired_models.append(model_info)
                     except Exception as e:
                         log.warning("provider.config_model.parse_failed", {
@@ -1465,7 +1481,6 @@ class BaseProvider:
 
     def _build_model_definition(self, model: "ModelInfo") -> "ModelDefinition":
         """Build a ModelDefinition from a ModelInfo (config-only fallback)."""
-        from flocks.provider.model_catalog import unstated_context_window
         from flocks.provider.types import (
             FetchFrom,
             ModelCapabilitiesV2,
@@ -1497,10 +1512,7 @@ class BaseProvider:
                 ),
             ),
             limits=ModelLimits(
-                context_window=(
-                    model.capabilities.context_window
-                    or unstated_context_window(self.CATALOG_ID or self.id, model.id)
-                ),
+                context_window=model.capabilities.context_window or 128000,
                 max_output_tokens=max_output,
             ),
             pricing=pricing,

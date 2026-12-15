@@ -9,7 +9,6 @@ import pytest
 from flocks.provider import context_limits
 from flocks.provider.model_discovery import _normalize_model
 from flocks.provider.provider import Provider
-from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 
 
 @pytest.fixture(autouse=True)
@@ -180,43 +179,11 @@ def test_resolve_model_info_caps_configured_window_with_learned_one(monkeypatch)
 
 def test_resolve_model_info_caps_the_default_window_too(monkeypatch):
     monkeypatch.setattr(Provider, "resolve_model", classmethod(lambda cls, _p, _m: None))
-    assert Provider.resolve_model_info("local", "unknown")[0] == FALLBACK_CONTEXT_WINDOW == 1_000_000
+    assert Provider.resolve_model_info("local", "unknown")[0] == 128_000
 
     _learn("local", "unknown", 32768)
 
     assert Provider.resolve_model_info("local", "unknown")[0] == 32768
-
-
-def test_models_listed_without_a_window_get_the_fallback():
-    from flocks.provider.model_catalog import _parse_model_definitions
-
-    [listed] = _parse_model_definitions("p", {"new-model": {"name": "new", "limits": {"max_output_tokens": 8192}}})
-
-    assert listed.limits.context_window == FALLBACK_CONTEXT_WINDOW
-
-
-def test_every_window_the_catalog_states_is_used_for_a_model_configured_by_name_only():
-    from flocks.config.config import ProviderConfig as ProviderSettings
-    from flocks.provider.model_catalog import get_raw_catalog
-
-    Provider._ensure_initialized()
-    wrong, checked = [], 0
-    for provider_id, raw in get_raw_catalog().items():
-        stated = {
-            model_id: model["limits"]["context_window"] for model_id, model in (raw.get("models") or {}).items()
-            if (model.get("limits") or {}).get("context_window")
-        }
-        # zhipu, moonshot and others get their provider from the configuration.
-        provider = type(Provider._providers.get(provider_id) or Provider._providers["openai-compatible"])()
-        provider.id = provider_id
-        Provider.apply_provider_config(provider, ProviderSettings.model_validate(
-            {"models": {model_id: {"name": model_id} for model_id in stated}},
-        ))
-        listed = {model.id: model.limits.context_window for model in provider.get_model_definitions()}
-        wrong += [(provider_id, model_id) for model_id, window in stated.items() if listed.get(model_id) != window]
-        checked += len(stated)
-
-    assert checked > 0 and wrong == []
 
 
 def test_learned_window_never_raises_a_smaller_configured_one(monkeypatch):

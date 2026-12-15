@@ -29,7 +29,6 @@ from flocks.provider.credential import (
     api_key_is_sendable,
     is_unsendable_header_error,
 )
-from flocks.provider.model_catalog import unstated_context_window
 from flocks.provider.provider import BaseProvider, Provider, ModelInfo as ProviderModelInfo
 from flocks.provider.tls import (
     CA_CERT_KEY,
@@ -405,7 +404,7 @@ def _model_to_api_format(model: ProviderModelInfo) -> Dict[str, Any]:
         "temperature": True,
         "tool_call": model.capabilities.supports_tools,
         "limit": {
-            "context": model.capabilities.context_window or unstated_context_window(model.provider_id, model.id),
+            "context": model.capabilities.context_window or 128000,
             "output": model.capabilities.max_tokens or 4096,
         },
         "options": {},
@@ -509,12 +508,7 @@ def _build_model_from_config(
     existing_limit = existing.get("limit", {}) if isinstance(existing.get("limit", {}), dict) else {}
     limit = data.get("limit") if isinstance(data.get("limit"), dict) else {}
 
-    context = (
-        limit.get("context")
-        or data.get("context_window")
-        or existing_limit.get("context")
-        or unstated_context_window(provider_id, model_id)
-    )
+    context = limit.get("context") or existing_limit.get("context") or 128000
     output = limit.get("output") or existing_limit.get("output") or 4096
 
     tool_call = data.get("tool_call")
@@ -2203,14 +2197,16 @@ async def set_provider_credentials(
                 and raw_provider.get("model_sync") != "manual"
                 and provider_id in _THREATBOOK_LLM_PROVIDER_IDS
             ):
-                from flocks.provider.model_catalog import get_provider_model_definitions
+                from flocks.provider.model_catalog import get_provider_model_definitions, set_new_model_default
 
-                existing_models = raw_provider.get("models") or {}
-                models = dict(existing_models)
-                for model in get_provider_model_definitions(provider_id):
-                    models.setdefault(model.id, {"name": model.name})
-                if models != existing_models:
-                    ConfigWriter.update_provider_field(provider_id, "models", models)
+                models = dict(raw_provider.get("models") or {})
+                raw_provider["models"] = models
+                missing = [m for m in get_provider_model_definitions(provider_id) if m.id not in models]
+                for model in missing:
+                    models[model.id] = {"name": model.name}
+                    set_new_model_default(provider_id, raw_provider, model.id)
+                if missing:
+                    ConfigWriter.add_provider(provider_id, raw_provider)
             # Provider already exists — update base_url and name if provided
             if request.base_url is not None:
                 ConfigWriter.update_provider_field(
@@ -2264,6 +2260,9 @@ async def set_provider_credentials(
                     if sdk_provider:
                         for m in sdk_provider.get_models():
                             models[m.id] = {"name": m.name}
+                            window = getattr(getattr(m, "capabilities", None), "context_window", None)
+                            if isinstance(window, int) and window > 0:
+                                models[m.id]["context_window"] = window
                 except Exception:
                     pass
 
@@ -2292,6 +2291,10 @@ async def set_provider_credentials(
                 models = {}
                 config_dict["models"] = {}
                 config_dict["model_sync"] = "manual"
+            from flocks.provider.model_catalog import set_new_model_default
+
+            for model_id in models:
+                set_new_model_default(provider_id, config_dict, model_id)
             if request.provider_name:
                 config_dict["name"] = request.provider_name
             if tls_updates is not None:

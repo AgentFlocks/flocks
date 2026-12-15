@@ -2494,7 +2494,8 @@ function ModelDetailSheet({
   // Same look as the fields that are always read-only (Provider, model ID), dark mode included.
   const fieldCls = readOnly ? inputClsReadOnly : inputCls;
   const [name, setName] = useState(model.name);
-  const [contextWindow, setContextWindow] = useState(model.limits?.context_window != null ? String(model.limits.context_window) : '1000000');
+  const initialContextWindow = model.limits?.context_window ?? 128_000;
+  const [contextWindow, setContextWindow] = useState(String(initialContextWindow));
   const [maxOutput, setMaxOutput] = useState(model.limits?.max_output_tokens != null ? String(model.limits.max_output_tokens) : '4096');
   const [supportsTools, setSupportsTools] = useState(features.includes('tool_call') || !!model.capabilities?.supports_tools);
   const [supportsVision, setSupportsVision] = useState(
@@ -2589,13 +2590,17 @@ function ModelDetailSheet({
       toast.error(t('pricing.invalidPrice'));
       return;
     }
+    // Keep inherited limits implicit when saving unrelated fields.
+    const nextContextWindow = Number(contextWindow);
     setLoading(true);
     try {
       await Promise.all([
         modelV2API.createDefinition(provider.id, {
           model_id: model.id,
           name: name.trim() || model.id,
-          context_window: parseInt(contextWindow) || undefined,
+          ...(nextContextWindow && nextContextWindow !== initialContextWindow
+            ? { context_window: nextContextWindow }
+            : {}),
           max_output_tokens: parseInt(maxOutput) || undefined,
           supports_vision: supportsVision,
           supports_tools: supportsTools,
