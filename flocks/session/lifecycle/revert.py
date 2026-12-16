@@ -182,8 +182,8 @@ class SessionRevertManager:
             log.warn("revert.session_not_found", {"session_id": input.session_id})
             return None
         
-        # Get all messages
-        messages = await Message.list(input.session_id)
+        # Get all messages: the revert point may be one compaction archived
+        messages = await Message.list(input.session_id, include_archived=True)
         
         # Find the revert point and collect patches
         last_user_msg: Optional[MessageInfo] = None
@@ -193,6 +193,8 @@ class SessionRevertManager:
         for msg in messages:
             if msg.role == "user":
                 last_user_msg = msg
+            if not revert_info and msg.id != input.message_id:
+                continue
             
             remaining_parts = []
             msg_parts = await Message.parts(msg.id, input.session_id)
@@ -337,8 +339,8 @@ class SessionRevertManager:
         message_id = session.revert.message_id
         part_id = session.revert.part_id
         
-        # Get all messages
-        messages = await Message.list(session_id)
+        # Get all messages, with the ones compaction archived
+        messages = await Message.list(session_id, include_archived=True)
         
         # Split into preserve and remove
         preserve = []
@@ -364,6 +366,8 @@ class SessionRevertManager:
                 "message_id": msg.id,
             })
         
+        await cls._restore_archived(session_id, preserve)
+
         # Handle partial revert (remove parts after part_id)
         if part_id and preserve:
             last_msg = preserve[-1]
@@ -392,3 +396,21 @@ class SessionRevertManager:
             "session_id": session_id,
             "removed_messages": len(remove),
         })
+
+    @staticmethod
+    def _is_summary(message: MessageInfo) -> bool:
+        """Whether compaction wrote this message in place of what it archived."""
+        return getattr(message, "finish", None) == "summary" or bool(getattr(message, "summary", None))
+
+    @classmethod
+    async def _restore_archived(cls, session_id: str, preserved: List[MessageInfo]) -> None:
+        """Put back into the conversation the archived messages no summary stands for.
+
+        The summary that did was removed, or the session was forked from
+        before it. The ones before the last summary that is left stay
+        archived: that summary covers them.
+        """
+        start = max((i for i, msg in enumerate(preserved) if cls._is_summary(msg)), default=0)
+        for msg in preserved[start:]:
+            if getattr(msg, "compacted", None):
+                await Message.update(session_id, msg.id, compacted=False)

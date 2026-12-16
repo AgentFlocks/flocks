@@ -9,6 +9,8 @@ RAW_INSTALL_SH_URL="${FLOCKS_RAW_INSTALL_SH_URL:-https://raw.githubusercontent.c
 RAW_INSTALL_PS1_URL="${FLOCKS_RAW_INSTALL_PS1_URL:-https://raw.githubusercontent.com/AgentFlocks/Flocks/main/install.ps1}"
 ROOT_DIR=""
 INSTALL_TUI=0
+PREFLIGHT=0
+MACHINE_DECLARATION=/etc/flocks/managed-install.json
 MIN_NODE_MAJOR=22
 PATH_UPDATE_REQUIRED=0
 PATH_UPDATE_FILES=""
@@ -292,6 +294,64 @@ refuse_sudo_into_own_directory() {
   done
 }
 
+# A managed install (its own service manager runs it, flocks/updater/deploy.py) on this machine.
+# Sets MANAGED_AT to its program directory, or to the marker when only that says so, and MANAGED_PORT
+# to its port when it keeps its data elsewhere ("" when this data directory is its own). False when
+# there is none, or the program it declares is gone. deploy.py reads the same without sed.
+managed_install_here() {
+  local data_root="${FLOCKS_ROOT:-$HOME/.flocks}"
+  MANAGED_PORT=""
+  if managed_declared_in "$data_root/config/managed-install.json"; then
+    return 0
+  fi
+  MANAGED_AT="$data_root/config/deployment.json"
+  if grep -Eqs '"mode"[[:space:]]*:[[:space:]]*"managed"' "$MANAGED_AT"; then
+    return 0
+  fi
+  managed_declared_in "$MACHINE_DECLARATION" || return 1
+  MANAGED_PORT="$(sed -n 's/^.*"port"[[:space:]]*:[[:space:]]*\([0-9]*\).*$/\1/p' "$MACHINE_DECLARATION" | head -n 1)"
+  MANAGED_PORT="${MANAGED_PORT:-0}"
+}
+
+managed_declared_in() {
+  local text command
+  [[ -r "$1" ]] || return 1
+  text="$(tr -d '\n' <"$1")"
+  MANAGED_AT="$(printf '%s\n' "$text" | sed -n 's/^.*"install_root"[[:space:]]*:[[:space:]]*"\(\/[^"]*\)".*$/\1/p')"
+  command="$(printf '%s\n' "$text" | sed -n 's/^.*"command"[[:space:]]*:[[:space:]]*\[[[:space:]]*"\(\/[^"]*\)".*$/\1/p')"
+  # a program directory this account may not look into says nothing of what is in it
+  [[ -n "$MANAGED_AT" && -n "$command" && -d "$MANAGED_AT" && ( -e "$command" || ! -x "$MANAGED_AT" ) ]]
+}
+
+# The port this copy would be started on (flocks/cli/service_config.py build_service_config).
+configured_port() {
+  printf '%s\n' "${FLOCKS_PORT:-${FLOCKS_PUBLIC_PORT:-${FLOCKS_WEBUI_PORT:-${FLOCKS_FRONTEND_PORT:-${FLOCKS_SERVER_PORT:-${FLOCKS_BACKEND_PORT:-5173}}}}}}"
+}
+
+beside_managed_allowed() {
+  case "$(printf '%s' "${FLOCKS_ALLOW_BESIDE_MANAGED:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+  esac
+  return 1
+}
+
+# One on a port of its own, with data of its own, is in nobody's way.
+refuse_beside_managed_install() {
+  managed_install_here || return 0
+  ! beside_managed_allowed || return 0
+  if [[ -n "$MANAGED_PORT" ]]; then
+    [[ "$MANAGED_PORT" == "$(configured_port)" ]] || return 0
+    if is_zh_install; then
+      fail "这台机器上已经有一份受管安装（企业版，在 ${MANAGED_AT}），它用的就是端口 ${MANAGED_PORT}。再装一份开源版，两份会抢这个端口。企业版打不开时运行 flocks doctor，或者重新运行一次企业版安装包（同一个版本也行）。确实要两份一起用：用 FLOCKS_PORT 给这一份换个端口再安装、启动。本次没有改动。"
+    fi
+    fail "A managed install is already on this machine (${MANAGED_AT}), on port ${MANAGED_PORT}. A second copy would take its port. If it does not open, run flocks doctor or run its installer again (the same version will do). To keep both, give this copy another port with FLOCKS_PORT, here and when you start it. Nothing was changed."
+  fi
+  if is_zh_install; then
+    fail "这台机器的数据目录属于一份受管安装（企业版）：${MANAGED_AT}。再装一份开源版会占它的端口、换掉它的 flocks 命令。企业版打不开时运行 flocks doctor，或者重新运行一次企业版安装包（同一个版本也行）。企业版已经卸载的，把这个目录下的 config/deployment.json 改个名再安装：${FLOCKS_ROOT:-$HOME/.flocks}。本次没有改动。"
+  fi
+  fail "This machine's data directory belongs to a managed install: ${MANAGED_AT}. A second copy would take its port and replace its flocks command. If it does not open, run flocks doctor or run its installer again (the same version will do). If it has been uninstalled, rename config/deployment.json in ${FLOCKS_ROOT:-$HOME/.flocks} and retry. Nothing was changed."
+}
+
 print_clone_hint_and_exit() {
   if is_zh_install; then
     cat <<EOF
@@ -407,6 +467,10 @@ parse_args() {
     case "$1" in
       --with-tui|-t)
         INSTALL_TUI=1
+        ;;
+      --preflight)
+        # asked by the bootstrap scripts (../install.sh) while the install directory is still as it was
+        PREFLIGHT=1
         ;;
       --help|-h)
         print_usage
@@ -855,7 +919,8 @@ list_flocks_process_ids() {
 stop_flocks_processes() {
   info "Checking for Flocks-related processes that may be locking the install directory..."
 
-  if has_cmd flocks; then
+  # beside a managed install the flocks command is that one's
+  if has_cmd flocks && ! managed_install_here; then
     flocks stop >/dev/null 2>&1 || true
     sleep 2
   fi
@@ -919,6 +984,15 @@ install_flocks_cli() {
 
   local link_dir="$HOME/.local/bin"
   mkdir -p "$link_dir"
+  if [[ -e "$link_dir/flocks" && ! "$link_dir/flocks" -ef "$target" ]] && managed_install_here; then
+    # Installed beside a managed install on purpose: the command stays that one's.
+    if is_zh_install; then
+      info "flocks 命令还是原来那份受管安装的，没有改动；这一份用 $target"
+    else
+      info "The flocks command stays the managed install's; run this copy with $target"
+    fi
+    return 0
+  fi
   ln -sf "$target" "$link_dir/flocks"
 
   append_path "$link_dir"
@@ -1122,6 +1196,8 @@ install_agent_browser() {
 
 main() {
   parse_args "$@"
+  refuse_beside_managed_install
+  [[ "$PREFLIGHT" -eq 0 ]] || exit 0
   refresh_path
 
   resolve_root_dir || print_clone_hint_and_exit

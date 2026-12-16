@@ -12,7 +12,9 @@ from flocks.mcp.utils import (
     REMOTE_MCP_TYPES,
     extract_api_key_from_mcp_url,
     get_connect_block_reason,
+    mcp_server_name_error,
     normalize_mcp_config,
+    remote_mcp_url_error,
     should_allow_unconnected_add,
     should_skip_connect_on_add,
 )
@@ -124,9 +126,21 @@ async def flocks_mcp(
 
     if subcommand == "list":
         return await _list()
+    if subcommand in {"add", "remove", "connect", "disconnect"}:
+        # Changing the shared MCP servers is an administrator's task on the
+        # MCP page; this tool keeps that rule.
+        from flocks.tool.management_access import management_denied
+
+        denied = await management_denied(ctx, f"MCP 服务器 {subcommand}")
+        if denied:
+            return ToolResult(success=False, error=denied)
     if subcommand == "add":
         if not name:
             return ToolResult(success=False, error="'add' requires a server name.")
+        name_error = mcp_server_name_error(name)
+        if name_error:
+            return ToolResult(success=False, error=name_error)
+        name = name.strip()
         if not config:
             return ToolResult(success=False, error="'add' requires a config dict.")
         return await _add(ctx, name, config)
@@ -211,6 +225,12 @@ async def _add(ctx: ToolContext, name: str, config: Dict[str, Any]) -> ToolResul
             config = json.loads(config)
         except json.JSONDecodeError as exc:
             return ToolResult(success=False, error=f"config is not valid JSON: {exc}")
+
+    # Same URL rule as the MCP routes (http(s) only, no link-local/metadata),
+    # checked before a credential in the URL is moved into SecretManager.
+    url_error = await asyncio.to_thread(remote_mcp_url_error, normalize_mcp_config(config), for_save=True)
+    if url_error:
+        return ToolResult(success=False, error=url_error)
 
     config = extract_api_key_from_mcp_url(name, normalize_mcp_config(config))
 

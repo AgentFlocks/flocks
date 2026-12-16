@@ -7,6 +7,7 @@ description: >
 category: custom
 enabled: true
 requires_confirmation: false
+side_effect: none
 provider: tdp_api
 
 inputSchema:

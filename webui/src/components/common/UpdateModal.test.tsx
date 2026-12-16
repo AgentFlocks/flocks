@@ -582,6 +582,24 @@ describe('UpdateModal on a machine with an enterprise licence', () => {
     return user;
   };
 
+  it('asks again whether the licence still holds before a check: one lapsed since gets this project\'s releases', async () => {
+    const resolveEnterprise = vi.fn().mockResolvedValue(null);
+    checkUpdate.mockResolvedValue({ ...currentVersion, latest_version: '2026.12.08', has_update: true });
+    const user = await opened({ resolveEnterprise });
+    await user.click(screen.getByRole('button', { name: 'checkUpdate' }));
+    await waitFor(() => expect(checkUpdate).toHaveBeenCalledWith('zh-CN', 'default', true));
+    expect(resolveEnterprise).toHaveBeenCalledTimes(1);
+    expect(enterpriseVersionInfo).not.toHaveBeenCalled();
+  });
+
+  it('opened for a check by hand, asks the same before its first request', async () => {
+    const resolveEnterprise = vi.fn().mockResolvedValue(null);
+    checkUpdate.mockResolvedValue(currentVersion);
+    render(<UpdateModal forceInitialCheck enterprise={enterprise} resolveEnterprise={resolveEnterprise} onClose={vi.fn()} />);
+    await waitFor(() => expect(checkUpdate).toHaveBeenCalledWith('zh-CN', 'default', true));
+    expect(enterpriseVersionInfo).not.toHaveBeenCalled();
+  });
+
   it('checks with Console, not this project\'s releases, and says where the program goes', async () => {
     const user = await opened();
     expect(screen.getByText('enterpriseDesc')).toBeInTheDocument();

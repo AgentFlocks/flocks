@@ -203,6 +203,20 @@ def project_api_service_group(
             merged["group"] = None
 
 
+def legacy_metadata_file(provider_id: str) -> Optional[Path]:
+    """``<legacy metadata dir>/<provider_id>.json``; None for an id that is not one name.
+
+    Service ids and storage keys reach this from requests (a device's
+    ``storage_key``); one with path characters would read a JSON file
+    elsewhere on the host.
+    """
+    from flocks.utils.paths import is_safe_path_segment
+
+    if not is_safe_path_segment(provider_id):
+        return None
+    return _LEGACY_METADATA_DIR / f"{provider_id}.json"
+
+
 def _load_api_service_metadata_data(provider_id: str) -> Optional[Dict[str, Any]]:
     """Load raw API service metadata from config, metadata JSON, or YAML provider."""
     from flocks.config.api_versioning import versioned_storage_key_for
@@ -214,8 +228,8 @@ def _load_api_service_metadata_data(provider_id: str) -> Optional[Dict[str, Any]
     if isinstance(config_data, dict):
         merged.update(config_data)
 
-    meta_file = _LEGACY_METADATA_DIR / f"{provider_id}.json"
-    if meta_file.is_file():
+    meta_file = legacy_metadata_file(provider_id)
+    if meta_file is not None and meta_file.is_file():
         with open(meta_file, "r", encoding="utf-8") as f:
             metadata_data = json.load(f)
         if isinstance(metadata_data, dict):

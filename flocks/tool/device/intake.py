@@ -186,6 +186,11 @@ async def create_device(body: DeviceIntegrationCreate) -> DeviceIntegration:
         raise ValueError("name is required")
     if not storage_key:
         raise ValueError("storage_key is required")
+    from flocks.utils.paths import is_safe_path_segment
+
+    # A storage key names a service (and its metadata file), not a path.
+    if not is_safe_path_segment(storage_key):
+        raise ValueError("storage_key must be a service identifier, not a path")
 
     group_id = DEFAULT_GROUP_ID if not MULTI_GROUP_ENABLED else (body.group_id or DEFAULT_GROUP_ID)
     if not await group_exists(group_id):

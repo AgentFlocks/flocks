@@ -116,7 +116,8 @@ def test_page_runtime_tolerates_a_backend_without_page_services(monkeypatch: pyt
 
     ctx = WebUIPageApiRuntime()._create_context("soc-dashboard", None)
 
-    assert vars(ctx.services) == {}
+    # Only what every installation hands pages: the scene data service.
+    assert list(vars(ctx.services)) == ["scene_data"]
 
 
 @pytest.mark.parametrize("page", ["soc_dashboard", "soc_overview"])

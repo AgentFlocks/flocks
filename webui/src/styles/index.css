@@ -379,10 +379,14 @@
 
 /* Inverted controls (bg-zinc-950 + dark:bg-zinc-100 dark:text-zinc-950, e.g.
    the selected preference option) keep their own light dark-mode fill: forcing
-   the surface here put their dark label on a dark background (1.7:1). */
+   the surface here put their dark label on a dark background (1.7:1).
+   Solid slate buttons and links (bg-slate-900, e.g. the sign-in and
+   change-password buttons) are left to the raised rule below, and anything
+   that names its own dark fill (dark:bg-[#46515e]) keeps it: forcing the
+   surface here made them the color of the card they sit on. */
 .dark .bg-zinc-900,
 .dark .bg-gray-900,
-.dark .bg-slate-900,
+.dark .bg-slate-900:not(button):not(a):not([class*="dark:bg-"]),
 .dark .bg-zinc-950:not(.dark\:bg-zinc-100),
 .dark .bg-gray-950,
 .dark .bg-slate-950 {
@@ -1514,6 +1518,58 @@
 .dark .session-sidebar-scrollbar::-webkit-scrollbar-thumb:hover {
   background: #758292;
   background-clip: padding-box;
+}
+
+/*
+ * Header module tabs: a thin bar under them when they do not all fit. Drawn with
+ * ::-webkit-scrollbar so Chrome, Edge and Safari keep it on screen (macOS hides
+ * overlay scrollbars until one scrolls) and only 6px tall; Firefox gets its thin one.
+ */
+.module-tabs-scrollbar,
+.dark .module-tabs-scrollbar {
+  /* Chrome ignores ::-webkit-scrollbar while scrollbar-color is set (.dark * sets it). */
+  scrollbar-color: auto !important;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar,
+.dark .module-tabs-scrollbar::-webkit-scrollbar {
+  height: 6px;
+  background: transparent;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar-track,
+.dark .module-tabs-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar-thumb {
+  background: #c4c8cc;
+  border-radius: 999px;
+}
+
+.module-tabs-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #a9aeb4;
+}
+
+.dark .module-tabs-scrollbar::-webkit-scrollbar-thumb {
+  background: #626e7c;
+  border: 0;
+  border-radius: 999px;
+}
+
+.dark .module-tabs-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #758292;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .module-tabs-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: #c4c8cc transparent !important;
+  }
+
+  .dark .module-tabs-scrollbar {
+    scrollbar-color: #626e7c transparent !important;
+  }
 }
 
 /* Keep the history gutter stable; show its thumb only while scrolling. */

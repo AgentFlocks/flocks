@@ -1168,18 +1168,32 @@ class SkillInstaller:
         from urllib.parse import urlparse
         from flocks.tool.web.webfetch import _internal_allowlist, _ssrf_error, is_loopback_host
 
-        parsed = urlparse(url)
-        scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower()
-        plain_http_ok = scheme == "http" and (host in _internal_allowlist() or is_loopback_host(host))
-        if scheme != "https" and not plain_http_ok:
-            return SkillInstallResult(
-                success=False,
-                error=f"Skill source URL must use https:// (got {parsed.scheme}://): {url}",
-            )
-        ssrf_error = _ssrf_error(url)
-        if ssrf_error:
-            return SkillInstallResult(success=False, error=ssrf_error)
+        def target_error(target: str) -> Optional[str]:
+            try:
+                parsed_target = urlparse(target)
+                scheme = parsed_target.scheme.lower()
+                target_host = (parsed_target.hostname or "").lower()
+                plain_http_ok = scheme == "http" and (
+                    target_host in _internal_allowlist() or is_loopback_host(target_host)
+                )
+                if scheme != "https" and not plain_http_ok:
+                    return f"Skill source URL must use https:// (got {parsed_target.scheme}://): {target}"
+                return _ssrf_error(target)
+            except ValueError:  # an unterminated IPv6 literal, a port that is not a number
+                return f"Invalid skill source URL: {target}"
+
+        # Resolving the host blocks: off the event loop.
+        first_error = await asyncio.to_thread(target_error, url)
+        if first_error:
+            return SkillInstallResult(success=False, error=first_error)
+        host = (urlparse(url).hostname or "").lower()  # parses: the check above did
+
+        async def check_redirect(request) -> None:
+            # Every hop meets the rule the first URL met: a public https
+            # source must not redirect to an internal or metadata address.
+            hop_error = await asyncio.to_thread(target_error, str(request.url))
+            if hop_error:
+                raise ValueError(hop_error)
 
         try:
             # This machine's loopback is reached directly: through a proxy from
@@ -1191,6 +1205,7 @@ class SkillInstaller:
                 timeout=_NETWORK_TIMEOUT_SEC,
                 follow_redirects=True,
                 transport=direct,
+                event_hooks={"request": [check_redirect]},
             ) as client:
                 resp = await client.get(url)
                 if resp.status_code != 200:

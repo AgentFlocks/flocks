@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from flocks.bus import Bus, BusEvent
 from flocks.config.config import Config
 from flocks.config.config_writer import ConfigWriter
-from flocks.provider.model_catalog import get_raw_catalog
+from flocks.provider.model_catalog import get_raw_catalog, set_new_model_default
 from flocks.provider.model_discovery import THREATBOOK_MODEL_LIST_PROVIDERS, discover_models, is_known_non_chat_model
 from flocks.provider.provider import Provider
 from flocks.provider.tls import MAX_CA_CERT_CHARS
@@ -119,6 +119,7 @@ async def import_provider_models(
         raise HTTPException(404, "Save the provider before importing models")
     current = raw_provider.get("models")
     models = dict(current) if isinstance(current, dict) else {}
+    raw_provider["models"] = models
     for candidate in body.models:
         if candidate.id not in models and is_known_non_chat_model(candidate.id):
             raise HTTPException(422, f"Model '{candidate.id}' is not a chat model and cannot be imported as an LLM")
@@ -131,9 +132,9 @@ async def import_provider_models(
         model = candidate.model_dump(exclude_none=True)
         model.pop("id")
         models[candidate.id] = model
+        set_new_model_default(provider_id, raw_provider, candidate.id)
         added.append(candidate.id)
     if added or raw_provider.get("model_sync") != "manual":
-        raw_provider["models"] = models
         raw_provider["model_sync"] = "manual"
         ConfigWriter._write_raw(data)
         Config.clear_cache()
@@ -203,6 +204,7 @@ async def save_provider_model_inventory(provider_id: str, body: SaveInventoryReq
         if mid not in models:
             continue
         del models[mid]
+        raw.get("model_context_defaults", {}).pop(mid, None)
         deleted.append(mid)
         identity = f"{provider_id}/{mid}"
         settings.pop(identity, None)
@@ -232,6 +234,8 @@ async def save_provider_model_inventory(provider_id: str, body: SaveInventoryReq
                     target[key] = value
             target.setdefault("name", item.id)
             models[item.id] = target
+            if not exists:
+                set_new_model_default(provider_id, raw, item.id)
         (updated if exists else added).append(item.id)
         key = f"{provider_id}/{item.id}"
         settings[key] = {**settings.get(key, {}), "enabled": item.enabled}
@@ -243,7 +247,10 @@ async def save_provider_model_inventory(provider_id: str, body: SaveInventoryReq
     provider = Provider._providers.get(provider_id)
     if provider is not None:
         from flocks.config.config import ProviderConfig as ProviderSettings
-        Provider.apply_provider_config(provider, ProviderSettings.model_validate({"models": models, "model_sync": "manual"}))
+        Provider.apply_provider_config(provider, ProviderSettings.model_validate({
+            "models": models, "model_sync": "manual",
+            "model_context_defaults": raw.get("model_context_defaults", {}),
+        }))
     if provider is not None and hasattr(provider, "_custom_models"):
         provider._custom_models = list(provider._config_models)
     if provider is not None:

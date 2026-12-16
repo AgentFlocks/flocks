@@ -12,7 +12,7 @@ const {
   getActiveNotifications, ackNotification, getNotificationAckStatus,
   productNameContextValue,
   useAuth, useWebUIContractPages, useSceneSuiteUpdates, useTaskDashboard,
-  confirmMock, changeLanguage, updateModalProps, notificationModal,
+  confirmMock, changeLanguage, updateModalProps, updateModalMounts, notificationModal,
 } = vi.hoisted(() => ({
   changeLanguage: vi.fn(),
   checkUpdate: vi.fn(),
@@ -35,6 +35,8 @@ const {
   useTaskDashboard: vi.fn(() => ({ counts: { running: 1, queued: 2 } })),
   confirmMock: vi.fn(() => Promise.resolve(true)),
   updateModalProps: [] as Record<string, unknown>[],
+  // What each dialog started out with (a new one, not new props).
+  updateModalMounts: [] as Record<string, unknown>[],
   notificationModal: vi.fn(),
 }));
 
@@ -73,6 +75,7 @@ vi.mock('./SessionHistoryPanel', () => ({ default: () => <div data-testid="histo
 vi.mock('@/components/common/UpdateModal', () => {
   function UpdateModalMock(props: Record<string, unknown>) {
     updateModalProps.push(props);
+    React.useEffect(() => { updateModalMounts.push({ initialInfo: props.initialInfo, enterprise: props.enterprise }); }, []);
     React.useEffect(() => { (props.onPresented as (() => void) | undefined)?.(); }, [props.onPresented]);
     return <div role="dialog" aria-label="update-modal" />;
   }
@@ -157,6 +160,7 @@ function pinnedSuites(workspaces: any[]) {
 beforeEach(() => {
   vi.clearAllMocks();
   updateModalProps.length = 0;
+  updateModalMounts.length = 0;
   localStorage.clear();
   sessionStorage.clear();
   openTabsHook.real = false;
@@ -1752,9 +1756,63 @@ describe('Layout chrome', () => {
       expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: { installRoot: '/home/me/flockspro', canStart: true } }));
     });
 
-    it('stays with this project\'s releases without a licence, or where the page cannot be asked', async () => {
+    it('checks this project\'s releases when the licence has lapsed: the reminder and a check by hand alike', async () => {
+      enterpriseSituation.mockResolvedValue({ ...licensed, previous: { license_id: 'lic-expired', version: '2026.10.19', license_status: 'expired', lapsed: true } });
+      checkUpdate.mockResolvedValue({ has_update: true, current_version: 'v2026.11.09', latest_version: 'v2026.12.08' });
+      renderAt('/');
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      expect(checkUpdate).toHaveBeenCalledWith('zh-CN', undefined);
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: null }));
+      fireEvent.click(screen.getByRole('button', { name: 'accountAndGlobal:admin' }));
+      fireEvent.click(within(screen.getByRole('menu', { name: 'accountAndGlobal:admin' })).getByRole('menuitem', { name: 'checkUpdate' }));
+      await waitFor(() => expect(enterpriseSituation).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ forceInitialCheck: true })));
+      expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: null }));
+      expect(enterpriseVersionInfo).not.toHaveBeenCalled();
+    });
+
+    it('a reminder still open when the licence lapses is asked again of this project\'s releases', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        renderAt('/');
+        await waitFor(() => expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({ enterprise: expect.any(Object), initialInfo: offered })));
+        enterpriseSituation.mockResolvedValue({ ...licensed, previous: { ...licensed.previous, license_status: 'expired', lapsed: true } });
+        checkUpdate.mockResolvedValue({ has_update: true, current_version: 'v2026.11.09', latest_version: 'v2026.12.08' });
+        const mounted = updateModalMounts.length;
+        clock.mockReturnValue(now + 3_600_000);
+        act(() => { window.dispatchEvent(new Event('focus')); });
+        await waitFor(() => expect(checkUpdate).toHaveBeenCalled());
+        // The dialog showing Console's offer gives way to a new one, which starts from the open
+        // edition's answer or, before it has one, checks for itself.
+        await waitFor(() => expect(updateModalMounts.length).toBe(mounted + 1));
+        expect(updateModalMounts.at(-1)?.enterprise).toBeNull();
+        expect(updateModalMounts.at(-1)?.initialInfo).not.toEqual(offered);
+        await waitFor(() => expect(updateModalProps.at(-1)).toEqual(expect.objectContaining({
+          enterprise: null,
+          initialInfo: expect.objectContaining({ latest_version: 'v2026.12.08' }),
+        })));
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('hands the dialog the question of the licence, for the checks it makes itself', async () => {
+      enterpriseSituation.mockResolvedValue(licensed);
+      enterpriseVersionInfo.mockResolvedValue(offered);
+      renderAt('/');
+      await waitFor(() => expect(screen.getByRole('dialog', { name: 'update-modal' })).toBeInTheDocument());
+      const { resolveEnterprise } = updateModalProps.at(-1) as { resolveEnterprise: () => Promise<unknown> };
+      enterpriseSituation.mockResolvedValue({ ...licensed, previous: { ...licensed.previous, lapsed: true } });
+      await expect(resolveEnterprise()).resolves.toBeNull();
+    });
+
+    it('stays with this project\'s releases without a licence, with a lapsed one, or where the page cannot be asked', async () => {
       for (const situation of [
         () => Promise.resolve({ available: true, previous: { license_id: null, version: '2026.10.19' }, install_root: '/x', can_start: true }),
+        () => Promise.resolve({ available: true, previous: { license_id: 'lic-1', version: '2026.10.19', lapsed: true }, install_root: '/x', can_start: true }),
         () => Promise.resolve({ available: false, previous: { license_id: 'lic-1' }, install_root: '/x', can_start: false }),
         () => Promise.reject(new Error('404')),
       ]) {

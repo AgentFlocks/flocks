@@ -219,6 +219,11 @@ class Modalities(BaseModel):
     )
 
 
+# Only for new models with no declared window. Existing Auto models keep
+# the historical ModelLimits default, including after a restart.
+FALLBACK_CONTEXT_WINDOW = 1_000_000
+
+
 class ModelLimits(BaseModel):
     """模型限制"""
     context_window: int = 128000

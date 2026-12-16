@@ -24,6 +24,7 @@ from flocks.provider.credential import (
     api_key_is_sendable,
     get_api_key,
 )
+from flocks.provider.model_catalog import configured_context_window
 from flocks.provider.provider import (
     BaseProvider,
     ModelCapabilities,
@@ -33,6 +34,7 @@ from flocks.provider.provider import (
 )
 from flocks.provider.sdk.openai_compatible import OpenAICompatibleProvider
 from flocks.provider.tls import CA_CERT_KEY, MAX_CA_CERT_CHARS, VERIFY_SSL_KEY, CACertError, validate_ca_cert
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.server.auth import require_admin
 from flocks.server.config_mutation import serialized_config_mutation
 from flocks.server.routes.provider import _get_inline_provider_api_key
@@ -58,7 +60,6 @@ class CustomProvider(OpenAICompatibleProvider):
 router = APIRouter()
 log = Log.create(service="routes.custom")
 
-FALLBACK_CONTEXT_WINDOW = 128000
 FALLBACK_MAX_OUTPUT_TOKENS = 8192
 MODELS_DEV_URL = "https://models.dev/api.json"
 MODELS_DEV_TIMEOUT_SEC = 5.0
@@ -111,6 +112,7 @@ class ResolvedModelLimits:
     context_window: int
     max_output_tokens: int
     source: str
+    context_fallback: bool = False
 
 
 # ==================== Request / Response ====================
@@ -311,13 +313,14 @@ async def list_models(provider_id: str):
     now_str = raw.get("created_at", "")
     results: List[ModelResp] = []
     for model_id, mcfg in models.items():
+        window, _ = configured_context_window(provider_id, model_id, mcfg, raw.get("model_context_defaults", {}))
         results.append(ModelResp(
             id=model_id,
             provider_id=provider_id,
             model_id=model_id,
             unique_name=f"{provider_id}/{model_id}",
             name=mcfg.get("name", model_id),
-            context_window=mcfg.get("context_window", FALLBACK_CONTEXT_WINDOW),
+            context_window=window if window is not None else 128000,
             max_output_tokens=mcfg.get("max_output_tokens", FALLBACK_MAX_OUTPUT_TOKENS),
             input_price=mcfg.get("input_price", 0.0),
             output_price=mcfg.get("output_price", 0.0),
@@ -336,7 +339,7 @@ async def create_model(provider_id: str, body: CreateModelReq, _admin: object = 
     if raw is None:
         raise HTTPException(404, f"Provider '{provider_id}' not found")
 
-    models = raw.get("models", {})
+    models = raw.get("models") or {}
     existing_model = models.get(body.model_id)
     limits = await _resolve_model_limits(provider_id, body, raw)
     price_fields = ("input_price", "output_price", "cache_read_price", "currency")
@@ -357,7 +360,6 @@ async def create_model(provider_id: str, body: CreateModelReq, _admin: object = 
         # which this form cannot represent (reasoning replay, input limits, etc.).
         **(existing_model or {}),
         "name": body.name,
-        "context_window": limits.context_window,
         "max_output_tokens": limits.max_output_tokens,
         "supports_vision": body.supports_vision,
         "supports_tools": body.supports_tools,
@@ -366,6 +368,11 @@ async def create_model(provider_id: str, body: CreateModelReq, _admin: object = 
         **pricing_config,
         "created_at": existing_model.get("created_at", now) if existing_model else now,
     }
+
+    # Keep the old field (including its absence) unless the user edited it.
+    # A new Auto fallback is stored separately by ConfigWriter.add_model.
+    if body.context_window is not None or (existing_model is None and not limits.context_fallback):
+        model_config["context_window"] = limits.context_window
 
     # Write to flocks.json (upsert — create or update)
     ConfigWriter.add_model(provider_id, body.model_id, model_config)
@@ -377,13 +384,14 @@ async def create_model(provider_id: str, body: CreateModelReq, _admin: object = 
         context_window=limits.context_window,
         max_output_tokens=limits.max_output_tokens,
         model_config=model_config,
+        context_fallback=limits.context_fallback,
     )
 
     # Capture first-model eligibility from the config before the upsert.
     if not models:
         await _maybe_promote_first_model_to_default(provider_id, body.model_id)
 
-    action = "updated" if existing_model else "created"
+    action = "updated" if existing_model is not None else "created"
     log.info(f"custom_model.{action}", {
         "unique": f"{provider_id}/{body.model_id}",
         "limits_source": limits.source,
@@ -509,11 +517,16 @@ def _resolve_catalog_limits(
             return context, max_output
 
     try:
-        from flocks.provider.model_catalog import get_provider_model_definitions
+        from flocks.provider.model_catalog import get_provider_model_definitions, get_raw_catalog
 
         for model_def in get_provider_model_definitions(provider_id):
             if model_def.id == model_id:
-                return _extract_limits_from_model(model_def)
+                context, output = _extract_limits_from_model(model_def)
+                # Typed catalog entries fill absent fields with the legacy 128K.
+                raw = get_raw_catalog().get(provider_id, {}).get("models", {}).get(model_id)
+                if raw is not None:
+                    context = (raw.get("limits") or {}).get("context_window")
+                return context, output
     except Exception as exc:
         log.debug("custom_model.catalog_limits_failed", {
             "provider_id": provider_id,
@@ -523,6 +536,8 @@ def _resolve_catalog_limits(
 
     try:
         model = Provider.resolve_model(provider_id, model_id)
+        if getattr(model, "provider_id", provider_id) != provider_id:
+            return None, None
         return _extract_limits_from_model(model)
     except Exception as exc:
         log.debug("custom_model.runtime_limits_failed", {
@@ -640,6 +655,19 @@ async def _resolve_model_limits(
     if context_window is not None and max_output_tokens is not None:
         return ResolvedModelLimits(context_window, max_output_tokens, "explicit")
 
+    existing = (raw_provider.get("models") or {}).get(body.model_id)
+    if existing is not None and context_window is None:
+        # Do not turn an inherited window or a learned cap into an override on rename.
+        window, fallback = configured_context_window(
+            provider_id, body.model_id, existing, raw_provider.get("model_context_defaults", {}),
+        )
+        output = max_output_tokens or existing.get("max_output_tokens")
+        if window is None or output is None:
+            configured, current_output, _ = Provider._resolve_configured_model_info(provider_id, body.model_id)
+            window = window or configured
+            output = output or current_output or FALLBACK_MAX_OUTPUT_TOKENS
+        return ResolvedModelLimits(window, output, "catalog", fallback)
+
     source = "explicit"
     catalog_context, catalog_max_output = _resolve_catalog_limits(
         provider_id,
@@ -671,6 +699,7 @@ async def _resolve_model_limits(
         if before != (context_window, max_output_tokens):
             source = "models_dev"
 
+    context_fallback = context_window is None
     before = (context_window, max_output_tokens)
     context_window, max_output_tokens = _merge_missing_limits(
         context_window,
@@ -685,6 +714,7 @@ async def _resolve_model_limits(
         context_window=context_window or FALLBACK_CONTEXT_WINDOW,
         max_output_tokens=max_output_tokens or FALLBACK_MAX_OUTPUT_TOKENS,
         source=source,
+        context_fallback=context_fallback,
     )
 
 
@@ -718,6 +748,7 @@ def _add_model_to_runtime(
     context_window: Optional[int] = None,
     max_output_tokens: Optional[int] = None,
     model_config: Optional[dict[str, Any]] = None,
+    context_fallback: bool = False,
 ):
     """Add (or upsert) a model in the runtime Provider registry.
 
@@ -761,6 +792,7 @@ def _add_model_to_runtime(
         ),
         pricing=_pricing,
     )
+    mi._uses_fallback_context = context_fallback
     mi._explicit_keys = {
         "name", "context_window", "max_output_tokens",
         "supports_streaming", "supports_tools", "supports_vision",
@@ -839,6 +871,7 @@ async def load_custom_providers_on_startup():
                 }
                 if _cache_read_price is not None:
                     _pricing["cache_read"] = float(_cache_read_price)
+            window, fallback = configured_context_window(pid, model_id, mcfg, raw.get("model_context_defaults", {}))
             mi = ModelInfo(
                 id=model_id,
                 name=mcfg.get("name", model_id),
@@ -849,11 +882,14 @@ async def load_custom_providers_on_startup():
                     supports_vision=mcfg.get("supports_vision", False),
                     supports_reasoning=mcfg.get("supports_reasoning", True),
                     max_tokens=mcfg.get("max_output_tokens", 4096),
-                    context_window=mcfg.get("context_window", 128000),
+                    context_window=window if window is not None else 128000,
                 ),
                 pricing=_pricing,
             )
             mi._explicit_keys = set(mcfg.keys())
+            mi._uses_fallback_context = fallback
+            if window is not None:
+                mi._explicit_keys.add("context_window")
             Provider._models[model_id] = mi
             p = Provider.get(pid)
             if p and hasattr(p, "_custom_models"):

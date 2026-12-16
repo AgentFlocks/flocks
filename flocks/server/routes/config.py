@@ -55,6 +55,7 @@ from flocks.config.references import (
     quote_bare_references,
     restore_hidden,
 )
+from flocks.security.secrets import recording_secret_changes
 from flocks.server.auth import get_optional_user, require_admin
 from flocks.server.config_mutation import serialized_config_mutation
 from flocks.utils.log import Log
@@ -1148,6 +1149,17 @@ def _restore_unchanged(sent: Any, shown: Any, loaded: Any) -> Any:
     return sent
 
 
+def _stored_channels() -> Dict[str, Any]:
+    """The channels flocks.json stores, references as written; empty when it holds none or cannot be read."""
+    path = Config.get_config_file()
+    try:
+        stored, _ = Config._read_unexpanded(path.read_text(encoding="utf-8"), path)
+    except (OSError, ValueError):
+        return {}
+    channels = stored.get("channels") if isinstance(stored, dict) else None
+    return channels if isinstance(channels, dict) else {}
+
+
 def _raise_if_config_file_unreadable() -> None:
     """Raise ValueError when flocks.json is not JSON(C), templates outside strings allowed."""
     path = ConfigWriter._get_config_path()
@@ -1390,6 +1402,9 @@ async def update_config(
     {secret:channel_<id>_<field>} references before the config is written to
     flocks.json, so that plaintext secrets never land in that file.
     """
+    # The channels as sent, references as the client holds them: restoring
+    # puts the loaded values back in their place.
+    sent_channels = copy.deepcopy(config_data.get("channels")) if isinstance(config_data, dict) else None
     config_data = await _restore_admin_payload(request, config_data)
     config_data = await _restore_member_payload(request, config_data)
     await _guard_model_config_change(request, config_data)
@@ -1400,34 +1415,46 @@ async def update_config(
         _normalize_slack_dm_policy(config_data)
 
         channels_payload = config_data.get("channels")
-        # Extract channel sensitive fields into .secret.json before persisting.
-        # Only fields the caller changed: the Channel page sends back the whole
-        # config it read, and an unchanged credential (an {env:…} one included)
-        # must stay as flocks.json stores it; ``Config.update`` leaves it alone.
-        if isinstance(channels_payload, dict):
-            from flocks.security.channel_secrets import extract_channel_secrets
+        # The secrets written for this save are taken back when it fails
+        # before the config is written: a refused save changes nothing.
+        with recording_secret_changes() as secret_changes:
+            try:
+                # Extract channel sensitive fields into .secret.json before persisting.
+                # Only fields the caller changed: the Channel page sends back the whole
+                # config it read, and an unchanged credential (an {env:…} one included)
+                # must stay as flocks.json stores it; ``Config.update`` leaves it alone.
+                if isinstance(channels_payload, dict):
+                    from flocks.security.channel_secrets import extract_channel_secrets, referenced_secret_ids
 
-            current_channels = (await Config.get()).model_dump(
-                by_alias=True, exclude_none=True, mode="json"
-            ).get("channels") or {}
-            extracted = extract_channel_secrets(drop_unchanged(channels_payload, current_channels))
-            config_data = {**config_data, "channels": Config.merge_deep(channels_payload, extracted)}
+                    current_channels = (await Config.get()).model_dump(
+                        by_alias=True, exclude_none=True, mode="json"
+                    ).get("channels") or {}
+                    extracted = extract_channel_secrets(
+                        drop_unchanged(channels_payload, current_channels),
+                        in_use=referenced_secret_ids(Config.merge_deep(
+                            _stored_channels(), sent_channels if isinstance(sent_channels, dict) else {}
+                        )),
+                    )
+                    config_data = {**config_data, "channels": Config.merge_deep(channels_payload, extracted)}
 
-        # Parse and validate configuration
-        config = ConfigInfoModel.model_validate(config_data)
-        # ``memory`` is typed as Any on ConfigInfo; validate it against the
-        # memory schema here so bad values fail the request instead of the
-        # memory subsystem later.
-        if isinstance(config_data.get("memory"), dict):
-            from flocks.memory.config import MemoryConfig
+                # Parse and validate configuration
+                config = ConfigInfoModel.model_validate(config_data)
+                # ``memory`` is typed as Any on ConfigInfo; validate it against the
+                # memory schema here so bad values fail the request instead of the
+                # memory subsystem later.
+                if isinstance(config_data.get("memory"), dict):
+                    from flocks.memory.config import MemoryConfig
 
-            MemoryConfig.model_validate(config_data["memory"])
+                    MemoryConfig.model_validate(config_data["memory"])
 
-        # Update project config
-        await Config.update(
-            config,
-            channel_allow_from_deletions=channel_allow_from_deletions,
-        )
+                # Update project config
+                await Config.update(
+                    config,
+                    channel_allow_from_deletions=channel_allow_from_deletions,
+                )
+            except BaseException:
+                secret_changes.revert()
+                raise
         
         # Clear cache to reload
         Config.clear_cache()

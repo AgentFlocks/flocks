@@ -607,6 +607,10 @@ export function useSessions(search = '', options?: UseSessionsOptions) {
   };
 }
 
+// Stopping the old run and restoring its file changes normally takes well
+// under this; past it, showing what the server has beats showing nothing new.
+const REWIND_TIMEOUT_MS = 15_000;
+
 export function useSessionMessages(sessionId?: string) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(false);
@@ -626,6 +630,22 @@ export function useSessionMessages(sessionId?: string) {
   const deletedMessageVersionsRef = useRef(new Map<string, number>());
   const activeRequestVersionsRef = useRef(new Map<symbol, { generation: number; mutation: number }>());
   const mutationVersionRef = useRef(0);
+  // Set from a resend / regenerate until the server has dropped the old
+  // replies too: what it returns meanwhile would bring them back.
+  const rewindTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The messages there were when it began. The new run's may arrive before
+  // the request that asked for it returns.
+  const beforeRewindIdsRef = useRef<Set<string> | null>(null);
+  // The messages it cut. Work stopped for it still reports on them, which
+  // would bring them back.
+  const cutMessageIdsRef = useRef<Set<string>>(new Set());
+
+  const endRewind = useCallback((): boolean => {
+    if (rewindTimerRef.current === null) return false;
+    clearTimeout(rewindTimerRef.current);
+    rewindTimerRef.current = null;
+    return true;
+  }, []);
 
   const markMessageMutation = (messageId: string) => {
     mutationVersionRef.current += 1;
@@ -634,6 +654,7 @@ export function useSessionMessages(sessionId?: string) {
 
   const fetchMessages = useCallback(async (mode: 'refresh' | 'older' | 'newer' | 'focus' | 'latest' = 'refresh', target?: string) => {
     if (!sessionId || activeSessionIdRef.current !== sessionId) return;
+    if (rewindTimerRef.current !== null && mode !== 'older') return;
     const extending = mode === 'older' || mode === 'newer';
     if (extending && pendingPageRef.current.has(mode)) return;
     const cursor = mode === 'older' ? pageRef.current.before : pageRef.current.after;
@@ -703,6 +724,7 @@ export function useSessionMessages(sessionId?: string) {
           .map(([messageId]) => messageId),
       );
       messagesData.forEach((message) => {
+        cutMessageIdsRef.current.delete(message.id); // the replay failed: it is still there
         if (!protectedMessageIds.has(message.id)) {
           provisionalMessageIdsRef.current.delete(message.id);
         }
@@ -758,6 +780,9 @@ export function useSessionMessages(sessionId?: string) {
   // to prevent flash of welcome screen (useEffect runs AFTER paint)
   useLayoutEffect(() => {
     activeSessionIdRef.current = sessionId;
+    endRewind();
+    beforeRewindIdsRef.current = null;
+    cutMessageIdsRef.current.clear();
     provisionalMessageIdsRef.current.clear();
     messageMutationVersionsRef.current.clear();
     deletedMessageVersionsRef.current.clear();
@@ -777,11 +802,38 @@ export function useSessionMessages(sessionId?: string) {
     } else {
       setLoading(false);
     }
-  }, [sessionId]);
+    return () => {
+      endRewind();
+    };
+  }, [endRewind, sessionId]);
 
   useEffect(() => {
     fetchMessages();
   }, [fetchMessages]);
+
+  /** Read the history again: the new run has started (``replayed``), or the replay failed. */
+  const historyRewound = useCallback((replayed = false) => {
+    if (!endRewind()) return;
+    if (replayed || beforeRewindIdsRef.current === null) {
+      // The request was accepted. What follows is the new run, and the message
+      // a deep link opened the page around may be gone: go to the latest page.
+      pageRef.current.anchor = null;
+      pageRef.current.after = null;
+      setHasNewer(false);
+    } else {
+      beforeRewindIdsRef.current = new Set(); // nothing to cut if the request still returns
+    }
+    void fetchMessages();
+  }, [endRewind, fetchMessages]);
+
+  /** Call before asking for a resend / regenerate; refetches wait for historyRewound(). */
+  const beginHistoryRewind = useCallback(() => {
+    endRewind();
+    rewindTimerRef.current = setTimeout(() => historyRewound(), REWIND_TIMEOUT_MS);
+    beforeRewindIdsRef.current = new Set(messagesRef.current.map((message) => message.id));
+    requestIdRef.current += 1; // a response already on its way holds the old replies
+    setLoading(false);
+  }, [endRewind, historyRewound]);
 
   return {
     messages,
@@ -803,7 +855,12 @@ export function useSessionMessages(sessionId?: string) {
       setMessages(prev => [...prev, message]);
     },
     updateMessage: (messageInfo: any) => {
+      if (cutMessageIdsRef.current.has(messageInfo.id)) return;
       if (pageRef.current.after && !messagesRef.current.some(message => message.id === messageInfo.id)) return;
+      // A reply that was not there before is the new run's.
+      if (messageInfo.role === 'assistant' && !messagesRef.current.some(message => message.id === messageInfo.id)) {
+        historyRewound(true);
+      }
       markMessageMutation(messageInfo.id);
       setMessages(prev => {
         const existingIndex = prev.findIndex(m => m.id === messageInfo.id);
@@ -891,6 +948,7 @@ export function useSessionMessages(sessionId?: string) {
      * frame-level typing cadence and Markdown parse budget.
      */
     updateMessagePart: (partInfo: any, delta?: string) => {
+      if (cutMessageIdsRef.current.has(partInfo.messageID)) return;
       if (pageRef.current.after && !messagesRef.current.some(message => message.id === partInfo.messageID)) return;
       markMessageMutation(partInfo.messageID);
       setMessages(prev => {
@@ -910,6 +968,7 @@ export function useSessionMessages(sessionId?: string) {
       setMessages(prev => prev.filter((message) => message.id !== messageId));
     },
     clearMessages: () => {
+      endRewind();
       requestIdRef.current += 1;
       provisionalMessageIdsRef.current.clear();
       messageMutationVersionsRef.current.clear();
@@ -954,16 +1013,25 @@ export function useSessionMessages(sessionId?: string) {
         };
       }));
     },
+    beginHistoryRewind,
+    historyRewound,
     truncateAfterMessage: (messageId: string, options?: { includeTarget?: boolean }) => {
+      const beforeRewind = beforeRewindIdsRef.current;
+      beforeRewindIdsRef.current = null;
       setMessages(prev => {
         const targetIndex = prev.findIndex((message) => message.id === messageId);
         if (targetIndex < 0) return prev;
         const keepCount = options?.includeTarget ? targetIndex : targetIndex + 1;
+        const arrivedSince = beforeRewind
+          ? prev.slice(keepCount).filter((message) => !beforeRewind.has(message.id))
+          : [];
         prev.slice(keepCount).forEach((message) => {
+          if (arrivedSince.includes(message)) return;
+          cutMessageIdsRef.current.add(message.id);
           provisionalMessageIdsRef.current.delete(message.id);
           messageMutationVersionsRef.current.delete(message.id);
         });
-        return prev.slice(0, keepCount);
+        return [...prev.slice(0, keepCount), ...arrivedSince];
       });
     },
   };

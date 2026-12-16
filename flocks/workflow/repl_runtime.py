@@ -217,15 +217,22 @@ def _legacy_registry_cancel_scope(registry: Any, checker: Optional[Callable[[], 
 _NODE_GLOBALS = frozenset({"__builtins__", "inputs", "outputs", "cancelled", "is_cancelled", "llm", "tool", "get_path"})
 
 
-def _workflow_services(cancel_checker: Optional[Callable[[], bool]]) -> Dict[str, Any]:
-    """What the backend offers python nodes by name (flocks.coordination.workflow_services)."""
+def _workflow_services(
+    cancel_checker: Optional[Callable[[], bool]], response_limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    """What python nodes are offered by name: the backend's (flocks.coordination.workflow_services)
+    and ``scene_data``, the scene data service every installation has (flocks.scene_data).
+    *response_limit*: the bytes an isolated node's bridge carries in one answer, where it has a limit."""
     from flocks.coordination import workflow_services
+    from flocks.scene_data.client import WorkflowSceneData
 
-    return {
+    services = {
         name: service
         for name, service in workflow_services(cancel_checker).items()
-        if isinstance(name, str) and name.isidentifier() and name not in _NODE_GLOBALS
+        if isinstance(name, str) and name.isidentifier() and name not in _NODE_GLOBALS and name != "scene_data"
     }
+    services["scene_data"] = WorkflowSceneData(cancel_checker, response_limit=response_limit)
+    return services
 
 
 def _exposed_methods(service: Any) -> Tuple[str, ...]:
@@ -237,11 +244,16 @@ def _exposed_methods(service: Any) -> Tuple[str, ...]:
 
 
 def _service_specs(services: Dict[str, Any]) -> Dict[str, Any]:
-    """For an isolated node: each service's name, callable methods and call time limit."""
+    """For an isolated node: each service's name, callable methods, call time limit and whether the
+    node checks its arguments are plain JSON before sending them (``rpc_strict_json``)."""
     specs: Dict[str, Any] = {}
     for name, service in services.items():
         timeout = getattr(service, "rpc_timeout_s", None)
-        specs[name] = [list(_exposed_methods(service)), float(timeout) if timeout else None]
+        specs[name] = [
+            list(_exposed_methods(service)),
+            float(timeout) if timeout else None,
+            bool(getattr(service, "rpc_strict_json", False)),
+        ]
     return specs
 
 
@@ -321,7 +333,7 @@ class PythonExecRuntime(Runtime):
             except Exception:
                 pass
         g.setdefault("tool", ToolFacade(reg) if not isinstance(reg, ToolFacade) else reg)
-        # What the backend offers python nodes by name (flocks.coordination.workflow_services).
+        # What python nodes are offered by name: the backend's services and scene_data.
         for name, service in _workflow_services(self.cancel_checker).items():
             g[name] = service
 
@@ -762,18 +774,56 @@ class _ToolProxy:
     def run_safe(self, name, **kwargs):
         return _rpc_call({{"kind": "tool_safe", "name": name, "kwargs": kwargs}})
 
+# What crosses to the host unchanged: JSON's own types.  A strict service refuses anything else here
+# (a key that is not text, a date, text that is not Unicode) as it would refuse it in-process.
+def _plain_json(value, where):
+    stack, seen = [value], set()
+    while stack:
+        item = stack.pop()
+        if item is None or isinstance(item, (bool, int)):
+            continue
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise RuntimeError("invalid_argument: %s: text holds an unpaired surrogate (U+D800 to U+DFFF)"
+                                   % where) from None
+            continue
+        if isinstance(item, float):
+            if item != item or item in (float("inf"), float("-inf")):
+                raise RuntimeError("invalid_argument: %s: %r is not a JSON number" % (where, item))
+            continue
+        if isinstance(item, (dict, list, tuple)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            if isinstance(item, dict):
+                for key, inner in item.items():
+                    if not isinstance(key, str):
+                        raise RuntimeError("invalid_argument: %s: object keys are strings, not %s"
+                                           % (where, type(key).__name__))
+                    stack.append(key)
+                    stack.append(inner)
+            else:
+                stack.extend(item)
+            continue
+        raise RuntimeError("invalid_argument: %s: a %s is not a JSON value" % (where, type(item).__name__))
+
 # A backend's service, reached through the host: only the methods it exposes.
 class _ServiceProxy:
-    def __init__(self, name, methods, timeout_s):
+    def __init__(self, name, methods, timeout_s, strict=False):
         self._name = name
         self._methods = frozenset(methods)
         self._timeout_s = timeout_s
+        self._strict = strict
 
     def __getattr__(self, method):
         if method.startswith("_") or method not in self._methods:
             raise AttributeError(f"{{self._name}}.{{method}} is not available")
 
         def call(*args, **kwargs):
+            if self._strict:
+                _plain_json([list(args), kwargs], self._name + "." + method)
             return _rpc_call({{"kind": "service", "service": self._name, "method": method,
                               "args": list(args), "kwargs": kwargs}}, timeout_s=self._timeout_s)
 
@@ -842,8 +892,8 @@ g = {{
     "tool": _ToolProxy(),
     "llm": _LLMProxy(),
 }}
-for _service_name, (_service_methods, _service_timeout) in {_service_specs(services or {})!r}.items():
-    g[_service_name] = _ServiceProxy(_service_name, _service_methods, _service_timeout)
+for _service_name, (_service_methods, _service_timeout, _service_strict) in {_service_specs(services or {})!r}.items():
+    g[_service_name] = _ServiceProxy(_service_name, _service_methods, _service_timeout, _service_strict)
 
 _extra_site = {json.dumps(extra_site_packages, ensure_ascii=False)}
 if _extra_site and os.path.isdir(_extra_site) and _extra_site not in sys.path:
@@ -1121,7 +1171,7 @@ class HostProcessPythonExecRuntime(SandboxPythonExecRuntime):
 
         # One set of the backend's services for this execution: the node's
         # calls, one after another, reach the same objects.
-        services = _workflow_services(_rpc_cancel_requested)
+        services = _workflow_services(_rpc_cancel_requested, rpc_response_limit)
 
         inherited_fds = self._resolve_inherited_fds(inputs)
         retained_fds = self._resolve_retained_fds(inputs)

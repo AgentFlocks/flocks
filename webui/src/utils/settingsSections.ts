@@ -4,12 +4,14 @@ import {
   Archive,
   ScrollText,
   Settings as SettingsIcon,
+  ShieldCheck,
   UserCog,
   type LucideIcon,
 } from 'lucide-react';
 import registry, { type ExtensionSettingsSection } from '@ext/registry';
 import { useAuth } from '@/contexts/AuthContext';
 import { useProductName } from '@/contexts/ProductNameContext';
+import { usePluginAccessStatus } from '@/hooks/usePluginAccessStatus';
 
 /** Sections the open product ships. An extension adds its own ids on top. */
 export type SettingsSectionId = string;
@@ -19,6 +21,8 @@ export const BUILT_IN_SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = [
   'account',
   'system-logs',
   'archived-data',
+  // Shown only while the plugin rules are on (an install with accounts).
+  'plugin-access',
 ] as const;
 
 export function isSettingsSectionId(value: string | undefined): value is SettingsSectionId {
@@ -39,6 +43,8 @@ export interface SettingsSection {
   gate?: ExtensionSettingsSection['gate'];
   /** Position within its group; built-in and registered sections share one scale. */
   order?: number;
+  /** What waits there for the user, shown next to the name (权限审批's to-dos). */
+  count?: number;
 }
 
 export interface SettingsGroup {
@@ -128,6 +134,9 @@ export function useSettingsSectionGroups(): { groups: SettingsGroup[]; ready: bo
   const { user } = useAuth();
   const { productName } = useProductName();
   const isAdmin = user?.role === 'admin';
+  const pluginAccess = usePluginAccessStatus();
+  const pluginAccessOn = Boolean(pluginAccess?.enabled);
+  const accessTodos = pluginAccessOn ? pluginAccess?.pending ?? 0 : 0;
 
   // A registered section may gate itself on a check of its own (a licence, a
   // reachable service). Undefined means "not answered yet", which shows the
@@ -150,6 +159,8 @@ export function useSettingsSectionGroups(): { groups: SettingsGroup[]; ready: bo
       system: [
         { id: 'account', name: t('accountManagement'), icon: UserCog, order: 0 },
         { id: 'system-logs', name: t('systemLog'), icon: ScrollText, order: 15 },
+        // 权限审批 (the v0.5 prototype): everyone has requests to see; the count is what waits for them.
+        ...(pluginAccessOn ? [{ id: 'plugin-access', name: t('pluginAccess'), icon: ShieldCheck, order: 5, count: accessTodos || undefined }] : []),
       ],
     };
     for (const section of registry.settingsSections) {
@@ -176,7 +187,7 @@ export function useSettingsSectionGroups(): { groups: SettingsGroup[]; ready: bo
       { id: 'system', name: t('settingsGroupSystem'), items: byGroup.system },
       { id: 'data', name: t('settingsGroupData'), items: byGroup.data },
     ];
-  }, [i18n, productName, t]);
+  }, [accessTodos, i18n, pluginAccessOn, productName, t]);
 
   // Not memoised on purpose: gate results live in module state and change
   // underneath the listener-driven re-render; the filter is a handful of items.

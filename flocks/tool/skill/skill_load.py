@@ -86,8 +86,10 @@ async def skill_tool_impl(
     skill = await Skill.get(name)
 
     if not skill:
+        from flocks.plugin_access.runtime import usable_names
+
         all_skills = await Skill.list_enabled()
-        available = ", ".join(s.name for s in all_skills) or "none"
+        available = ", ".join(await usable_names(ctx, "skill", (s.name for s in all_skills))) or "none"
         return ToolResult(
             success=False,
             error=f'Skill "{name}" not found. Available skills: {available}'

@@ -4,9 +4,11 @@ Channel HTTP routes: webhook callbacks, health/status, and outbound send APIs.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import json
+import re
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -50,19 +52,110 @@ def _require_message_content(text: str, media_url: Optional[str]) -> None:
         raise HTTPException(status_code=422, detail="text or media_url is required")
 
 
+def _signed_in_caller(request: Optional[Request]):
+    """The person signed in behind *request*.
+
+    None for the API-token service identity (the channel_message tool and
+    out-of-process bridges) and for in-process callers without an HTTP user.
+    """
+    from flocks.auth.context import API_TOKEN_SERVICE_USER_ID
+    from flocks.server.auth import get_optional_user
+
+    if request is None:
+        return None
+    user = get_optional_user(request)
+    if user is None or getattr(user, "id", None) == API_TOKEN_SERVICE_USER_ID:
+        return None
+    return user
+
+
+_ADMIN_ONLY_DETAIL = "仅管理员可执行该操作"
+_WINDOWS_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+_FEISHU_MEDIA_REF_PREFIXES = ("lark://image/", "lark://file/")
+
+
+async def _authorize_caller_media(media_url: Optional[str], caller) -> Optional[str]:
+    """The media a signed-in person may send, as the channel will read it.
+
+    A host file must pass the same guard as ``/api/file/download`` (allowed
+    roots, private paths, workspace ownership) and is sent from the path the
+    guard resolved. A URL is fetched by the server, redirects included, from
+    its own network: only an administrator may give one, and the download
+    refuses link-local and cloud-metadata targets on every hop
+    (``flocks.channel.media_fetch``) while loopback and the internal network
+    stay reachable. The service identity (channel_message tool, bridges)
+    keeps its full reach (``caller`` is None), with the same download checks.
+    """
+    if caller is None or not media_url:
+        return media_url
+    value = media_url.strip()
+    if value.startswith(_FEISHU_MEDIA_REF_PREFIXES):
+        # An image or file already uploaded to Feishu, sent by its key: no
+        # host file is read and nothing is fetched.
+        return value
+    try:
+        scheme = "" if _WINDOWS_DRIVE_PATH.match(value) else urlparse(value).scheme.lower()
+        path = None
+        if scheme == "file":
+            from flocks.session.utils.file_extractor import file_url_to_path
+
+            path = file_url_to_path(value)
+    except ValueError:  # e.g. an unterminated IPv6 literal
+        raise HTTPException(status_code=422, detail="media_url is not a valid URL or path") from None
+    if scheme in ("http", "https"):
+        if getattr(caller, "role", None) != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail="media_url must be a file here; a URL is fetched by the server and only an administrator may give one",
+            )
+        import httpx
+
+        from flocks.channel.media_fetch import MediaFetchBlocked, check_media_request
+
+        try:
+            # The first hop, checked here for a clear answer; the download
+            # checks it again, and every redirect, when it is made.
+            await check_media_request(httpx.Request("GET", value))
+        except MediaFetchBlocked as exc:
+            raise HTTPException(status_code=403, detail=f"media_url is not allowed: {exc}") from None
+        except (httpx.InvalidURL, ValueError):
+            raise HTTPException(status_code=422, detail="media_url is not a valid URL or path") from None
+        return value
+    if not scheme:
+        path = value
+    elif scheme != "file":
+        raise HTTPException(status_code=422, detail=f"Unsupported media_url scheme: {scheme}")
+
+    from flocks.config.config import Config
+    from flocks.utils.http_file_read_guard import resolve_path_for_http_file_access
+
+    try:
+        return await resolve_path_for_http_file_access(path, await Config.get())
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=f"media_url is not allowed: {exc}") from None
+
+
 @router.post("/send")
-async def channel_send(req: SendMessageRequest):
-    """向指定渠道的指定目标（chat_id / user_id）主动发送消息。"""
+async def channel_send(req: SendMessageRequest, request: Request = None):
+    """向指定渠道的指定目标（chat_id / user_id）主动发送消息。
+
+    Any chat the bot can reach is a target here, so a signed-in person needs
+    to be an administrator; the service identity keeps using it.
+    """
     from flocks.channel.base import OutboundContext
     from flocks.channel.outbound.deliver import OutboundDelivery
 
     _require_message_content(req.text, req.media_url)
+    caller = _signed_in_caller(request)
+    if caller is not None and getattr(caller, "role", None) != "admin":
+        raise HTTPException(status_code=403, detail=_ADMIN_ONLY_DETAIL)
+    media_url = await _authorize_caller_media(req.media_url, caller)
     out_ctx = OutboundContext(
         channel_id=req.channel_id,
         account_id=req.account_id,
         to=req.to,
         text=req.text,
-        media_url=req.media_url,
+        media_url=media_url,
         reply_to_id=req.reply_to_id,
     )
     results = await OutboundDelivery.deliver(out_ctx, session_id=req.session_id)
@@ -109,6 +202,7 @@ async def channel_session_send(req: SessionSendRequest, request: Request):
 
     _require_message_content(req.text, req.media_url)
     await _assert_session_send_allowed(request, req.session_id)
+    media_url = await _authorize_caller_media(req.media_url, _signed_in_caller(request))
     svc = SessionBindingService()
     all_bindings = await svc.list_bindings()
     matched = [b for b in all_bindings if b.session_id == req.session_id]
@@ -163,7 +257,7 @@ async def channel_session_send(req: SessionSendRequest, request: Request):
             account_id=binding.account_id,
             to=binding.chat_id,
             text=req.text,
-            media_url=req.media_url,
+            media_url=media_url,
         )
         results = await OutboundDelivery.deliver(
             out_ctx,
@@ -323,7 +417,7 @@ class BindSessionRequest(BaseModel):
 
 
 @router.post("/{channel_id}/bind")
-async def bind_session(channel_id: str, req: BindSessionRequest):
+async def bind_session(channel_id: str, req: BindSessionRequest, request: Request = None):
     """Register a (channel, conversation) → session mapping in ``channel_bindings``.
 
     For Feishu/WeCom/Telegram this row is written automatically inside
@@ -337,6 +431,13 @@ async def bind_session(channel_id: str, req: BindSessionRequest):
     """
     from flocks.channel.base import ChatType
     from flocks.channel.inbound.session_binding import SessionBindingService
+
+    # A binding decides which chat ``/session-send`` replies reach and which
+    # session takes the chat's inbound messages: bridges (service identity)
+    # and administrators set it, not any signed-in user.
+    caller = _signed_in_caller(request)
+    if caller is not None and getattr(caller, "role", None) != "admin":
+        raise HTTPException(status_code=403, detail=_ADMIN_ONLY_DETAIL)
 
     default_registry.init()
     if not default_registry.get(channel_id):
@@ -459,8 +560,16 @@ def _resolve_ilink_base_url(raw: Optional[str]) -> str:
     base_url = (raw or "").strip()
     if not base_url:
         return ILINK_BASE_URL
-    parsed = urlparse(base_url)
-    host = (parsed.hostname or "").strip().lower()
+    try:
+        parsed = urlparse(base_url)
+        host = (parsed.hostname or "").strip().lower()
+        parsed.port  # a port that is not a number raises here, not at the fetch
+    except ValueError:  # e.g. an unterminated IPv6 literal
+        raise HTTPException(status_code=422, detail="baseUrl must be an https URL") from None
+    # The endpoint path is appended to the base: a query, a fragment or
+    # credentials in it would change which URL is fetched, not just the host.
+    if parsed.query or parsed.fragment or "#" in base_url or "?" in base_url or "@" in parsed.netloc:
+        raise HTTPException(status_code=422, detail="baseUrl must not contain credentials, a query or a fragment")
     if parsed.scheme in ("http", "https") and host and is_loopback_host(host):
         return base_url.rstrip("/")
     if parsed.scheme != "https" or not host:
@@ -477,6 +586,28 @@ def _resolve_ilink_base_url(raw: Optional[str]) -> str:
     return base_url.rstrip("/")
 
 
+async def _checked_ilink_base_url(raw: Optional[str]) -> str:
+    """:func:`_resolve_ilink_base_url`, plus what the name resolves to.
+
+    A public-looking https name can still resolve to an internal address; it is
+    refused as an internal IP written out would be (webfetch's rule, so this
+    machine's loopback and ``FLOCKS_WEBFETCH_ALLOW_INTERNAL`` hosts pass).
+    """
+    from flocks.channel.builtin.weixin.config import ILINK_BASE_URL
+    from flocks.tool.web.webfetch import _ssrf_error, is_loopback_host
+
+    base_url = _resolve_ilink_base_url(raw)
+    if base_url == ILINK_BASE_URL or is_loopback_host(urlparse(base_url).hostname):
+        return base_url
+    try:
+        error = await asyncio.to_thread(_ssrf_error, base_url)
+    except ValueError:  # e.g. a port that is not a number
+        raise HTTPException(status_code=422, detail="baseUrl must be an https URL") from None
+    if error:
+        raise HTTPException(status_code=422, detail="baseUrl must not point at a private address")
+    return base_url
+
+
 @router.post("/weixin/qr-login/start")
 async def weixin_qr_login_start(req: WeixinQrStartRequest):
     """Request a fresh iLink Bot QR code for WeChat account login.
@@ -486,7 +617,7 @@ async def weixin_qr_login_start(req: WeixinQrStartRequest):
     """
     from flocks.channel.builtin.weixin.qr_login import start_qr_login
 
-    base_url = _resolve_ilink_base_url(req.baseUrl)
+    base_url = await _checked_ilink_base_url(req.baseUrl)
     try:
         result = await start_qr_login(base_url=base_url)
         return {"ok": True, **result}
@@ -504,7 +635,7 @@ async def weixin_qr_login_status(qrcode: str, baseUrl: Optional[str] = None):
     """
     from flocks.channel.builtin.weixin.qr_login import poll_qr_status
 
-    base_url = _resolve_ilink_base_url(baseUrl)
+    base_url = await _checked_ilink_base_url(baseUrl)
     try:
         result = await poll_qr_status(qrcode_value=qrcode, base_url=base_url)
         return {"ok": True, **result}
@@ -560,8 +691,19 @@ def _resolve_whatsapp_path(raw: Optional[str], *, field: str) -> Optional[Path]:
     return resolved
 
 
+def _require_channel_admin(request: Optional[Request]) -> None:
+    """Pairing sets which account the shared WhatsApp channel speaks as and runs
+    the bridge program: an administrator's task, like the channel config itself.
+    The service identity (an admin) and in-process callers keep access."""
+    from flocks.server.auth import get_optional_user, require_admin
+
+    if request is None or get_optional_user(request) is None:
+        return
+    require_admin(request)
+
+
 @router.post("/whatsapp/pair/start")
-async def whatsapp_pair_start(req: WhatsAppPairStartRequest):
+async def whatsapp_pair_start(req: WhatsAppPairStartRequest, request: Request = None):
     """Start a WhatsApp Web QR pairing process.
 
     The helper starts the bundled Node bridge in pair-only mode and returns a
@@ -569,6 +711,8 @@ async def whatsapp_pair_start(req: WhatsAppPairStartRequest):
     QR code is available or pairing completes.
     """
     from flocks.channel.builtin.whatsapp.pairing import start_pairing
+
+    _require_channel_admin(request)
 
     session_path = _resolve_whatsapp_path(req.sessionPath, field="sessionPath")
     bridge_dir = _resolve_whatsapp_path(req.bridgeDir, field="bridgeDir")
@@ -602,8 +746,11 @@ async def whatsapp_session_status(sessionPath: Optional[str] = None):
 
 
 @router.get("/whatsapp/pair/{pairing_id}/status")
-async def whatsapp_pair_status(pairing_id: str):
+async def whatsapp_pair_status(pairing_id: str, request: Request = None):
     from flocks.channel.builtin.whatsapp.pairing import get_pairing
+
+    # The QR code links a phone to the shared session: only for whoever may pair.
+    _require_channel_admin(request)
 
     pairing = get_pairing(pairing_id)
     if pairing is None:
@@ -620,8 +767,10 @@ async def whatsapp_pair_status(pairing_id: str):
 
 
 @router.post("/whatsapp/pair/{pairing_id}/cancel")
-async def whatsapp_pair_cancel(pairing_id: str):
+async def whatsapp_pair_cancel(pairing_id: str, request: Request = None):
     from flocks.channel.builtin.whatsapp.pairing import cancel_pairing
+
+    _require_channel_admin(request)
 
     cancelled = await cancel_pairing(pairing_id)
     if not cancelled:

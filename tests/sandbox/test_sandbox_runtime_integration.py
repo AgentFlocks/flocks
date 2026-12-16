@@ -422,3 +422,38 @@ async def test_stream_processor_tool_call_diff_when_sandbox_on_off(
     }
     assert "sandbox" in captured_extras[1][1]
     assert captured_extras[1][1]["sandbox"]["container_name"] == "flocks-sbx-test"
+
+
+@pytest.mark.asyncio
+async def test_elevated_bash_asking_for_the_host_is_refused_when_the_sandbox_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whether bash will run on the host is only settled when the call runs (a
+    policy hook may still change its input): with sandbox mode on and no
+    sandbox, nothing runs, even a ``host="host"`` call elevated allows."""
+    executed = []
+
+    async def fake_execute(cls, tool_name: str, ctx=None, **kwargs):
+        executed.append((tool_name, kwargs))
+        return ToolResult(success=True, output="ran", metadata={})
+
+    async def no_op(*args, **kwargs):
+        return None
+
+    async def no_parts(*args, **kwargs):
+        return []
+
+    async def docker_down(**_kwargs):
+        raise RuntimeError("docker missing")
+
+    monkeypatch.setattr(ToolRegistry, "execute", classmethod(fake_execute))
+    monkeypatch.setattr("flocks.session.message.Message.store_part", no_op)
+    monkeypatch.setattr("flocks.session.message.Message.parts", no_parts)
+    monkeypatch.setattr("flocks.sandbox.context.resolve_sandbox_context", docker_down)
+
+    processor = _build_processor({"sandbox": {"mode": "on", "elevated": {"enabled": True, "tools": ["bash"]}}})
+    await processor.process_event(ToolInputStartEvent(id="call-host", tool_name="bash"))
+    await processor.process_event(
+        ToolCallEvent(tool_call_id="call-host", tool_name="bash", input={"command": "id", "host": "host"})
+    )
+    assert executed == []

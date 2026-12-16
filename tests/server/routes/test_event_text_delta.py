@@ -152,7 +152,7 @@ async def _sent_payloads(events, **kwargs):
     queue = EventQueue()
     for event in events:
         queue.put_nowait(event)
-    stream = event_routes.sse_generator(queue, _ConnectedRequest(), **kwargs)
+    stream = event_routes.sse_generator(queue, _ConnectedRequest(), user=None, **kwargs)
     payloads = []
     try:
         for _ in range(len(events) + 1):
@@ -181,7 +181,7 @@ async def test_stream_sends_appends_only_to_clients_that_ask():
 async def test_event_route_reads_the_text_delta_parameter(monkeypatch, query, expected):
     seen = {}
 
-    async def fake_generator(queue, request, directory=None, *, text_delta=False):
+    async def fake_generator(queue, request, directory=None, *, user=None, text_delta=False):
         seen["text_delta"] = text_delta
         yield "data: {}\n\n"
 

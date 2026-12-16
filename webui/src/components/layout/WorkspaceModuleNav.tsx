@@ -20,6 +20,15 @@ interface WorkspaceModuleNavProps {
 
 const ORDER_SCOPE = 'header-modules';
 const DRAG_TYPE = 'application/x-flocks-header-module';
+// Pixels per line for a wheel that reports lines (Firefox with a mouse).
+const WHEEL_LINE_PX = 40;
+
+/** How far a vertical wheel turn moves the tabs sideways, in pixels. */
+function wheelStep(event: WheelEvent, pageWidth: number) {
+  if (event.deltaMode === 1) return event.deltaY * WHEEL_LINE_PX;
+  if (event.deltaMode === 2) return event.deltaY * pageWidth;
+  return event.deltaY;
+}
 
 export default function WorkspaceModuleNav({
   workspaces, currentWorkspace, onSelectWorkspace, hasUnseenSuites,
@@ -32,6 +41,7 @@ export default function WorkspaceModuleNav({
   const [announcement, setAnnouncement] = useState('');
   const activeDrag = useRef<string | null>(null);
   const suppressClick = useRef(false);
+  const navRef = useRef<HTMLElement>(null);
   const entries = applyOrderByKey<HeaderWorkspace>([
     ...workspaces,
     { id: SCENE_MANAGEMENT, name: t('sceneManagement'), icon: Layers, separated: true },
@@ -45,6 +55,25 @@ export default function WorkspaceModuleNav({
     };
     window.addEventListener('storage', syncOrder);
     return () => window.removeEventListener('storage', syncOrder);
+  }, []);
+
+  // A mouse wheel only turns up and down: when the tabs do not all fit, that moves
+  // along them, so the ones past the edge can be reached without a trackpad.
+  // Sideways scrolling (trackpad, Shift+wheel, which the browser turns sideways) and pinch zoom are left to it.
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return undefined;
+    const scrollTabs = (event: WheelEvent) => {
+      if (event.ctrlKey || event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      const furthest = nav.scrollWidth - nav.clientWidth;
+      if (furthest <= 0) return;
+      const before = nav.scrollLeft;
+      nav.scrollLeft = Math.min(furthest, Math.max(0, before + wheelStep(event, nav.clientWidth)));
+      // At either end (zoomed, the end can sit a fraction short of furthest) the wheel is not taken.
+      if (nav.scrollLeft !== before) event.preventDefault();
+    };
+    nav.addEventListener('wheel', scrollTabs, { passive: false });
+    return () => nav.removeEventListener('wheel', scrollTabs);
   }, []);
 
   const resetDrag = () => {
@@ -125,9 +154,12 @@ export default function WorkspaceModuleNav({
   });
 
   return (
-    <nav aria-label={t('modules')} className="flex h-full min-w-0 items-stretch overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+    // A thin scrollbar under the tabs shows there are more of them when they do not all fit.
+    <nav ref={navRef} aria-label={t('modules')} className="module-tabs-scrollbar flex h-full min-w-0 items-stretch overflow-x-auto overflow-y-hidden">
       <span id={hintId} className="sr-only">{t('reorderModulesHint')}</span>
       <span role="status" className="sr-only">{announcement}</span>
+      {/* As wide as the tabs even while the nav clips them: the header watches it to know when they crowd. */}
+      <div data-module-tabs className="flex h-full shrink-0 items-stretch">
       {entries.map((entry, index) => {
         const isScenes = entry.id === SCENE_MANAGEMENT;
         const selected = entry.id === currentWorkspace;
@@ -156,6 +188,7 @@ export default function WorkspaceModuleNav({
           </button>
         );
       })}
+      </div>
     </nav>
   );
 }

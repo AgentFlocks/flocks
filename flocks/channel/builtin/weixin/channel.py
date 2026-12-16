@@ -670,14 +670,18 @@ class WeixinChannel(ChannelPlugin):
 
     async def _resolve_media_to_path(self, media_url: str) -> tuple[Optional[str], bool]:
         """Resolve *media_url* to an on-disk path. Returns ``(path, should_cleanup)``."""
-        parsed = urlparse(media_url)
-        scheme = parsed.scheme.lower()
+        from flocks.channel.media_fetch import local_media_path
 
-        if scheme in ("", "file"):
-            path = parsed.path if scheme == "file" else media_url
+        local = local_media_path(media_url)
+        if local is not None:
+            # A plain path (a Windows one too) or a file:// URI.
+            path = str(local)
             if not os.path.isabs(path):
                 path = os.path.abspath(path)
             return (path, False) if os.path.exists(path) else (None, False)
+
+        parsed = urlparse(media_url)
+        scheme = parsed.scheme.lower()
 
         if scheme in ("http", "https"):
             try:

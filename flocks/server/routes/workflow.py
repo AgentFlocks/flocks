@@ -81,6 +81,7 @@ from flocks.workflow.store import WorkflowStore
 from flocks.workflow.definition_io import parse_definition, write_definition
 from flocks.workflow.ownership import abandon_execution, execution_cancelled
 from flocks.workflow.tool_context import build_workflow_tool_context, cleanup_workflow_tool_context
+from flocks.plugin_access import guards as plugin_access_guards
 from flocks.workflow.tools import get_tool_registry
 from flocks.workflow.visibility import is_hidden_workflow_data
 from flocks.workflow.triggers import (
@@ -1659,6 +1660,10 @@ async def list_workflows(
             status=status,
             exclude_id=exclude_id,
         )
+        # Not the workflows the plugin rules hide from this user.
+        filtered_data = await plugin_access_guards.visible_only(
+            "workflow", filtered_data, key=lambda item: str(item.get("id") or "")
+        )
 
         semaphore = asyncio.Semaphore(_WORKFLOW_LIST_ENRICH_CONCURRENCY)
 
@@ -1704,6 +1709,10 @@ async def list_workflow_summaries(
             category=category,
             status=status,
             exclude_id=exclude_id,
+        )
+        # Not the workflows the plugin rules hide from this user.
+        filtered_data = await plugin_access_guards.visible_only(
+            "workflow", filtered_data, key=lambda item: str(item.get("id") or "")
         )
         semaphore = asyncio.Semaphore(_WORKFLOW_LIST_ENRICH_CONCURRENCY)
 
@@ -1808,6 +1817,8 @@ async def create_workflow(req: WorkflowCreateRequest):
             "source": source,
         }
 
+        # What a user creates is theirs (plugin rules: a personal workflow).
+        await plugin_access_guards.claim("workflow", workflow_id, new=True)
         log.info("workflow.created", {"id": workflow_id, "name": req.name})
         await publish_event("workflow.created", {"id": workflow_id, "name": req.name})
         return WorkflowResponse(**data)
@@ -2071,6 +2082,7 @@ async def delete_workflow(workflow_id: str):
             log.warning("workflow.delete.hub_record_remove_failed", {"id": workflow_id, "error": str(exc)})
 
         await _cleanup_workflow_storage(workflow_id)
+        await plugin_access_guards.forget("workflow", workflow_id)
 
         log.info("workflow.deleted", {"id": workflow_id})
         await publish_event("workflow.deleted", {"id": workflow_id})
@@ -2309,6 +2321,9 @@ async def workflow_center_list():
     """List workflow center registry entries."""
     try:
         items = await list_registry_entries()
+        items = await plugin_access_guards.visible_only(
+            "workflow", items, key=lambda item: str((item or {}).get("workflowId") or (item or {}).get("id") or "")
+        )
         return {"count": len(items), "items": items}
     except Exception as e:
         log.error("workflow.center.list.error", {"error": str(e)})
@@ -2661,6 +2676,7 @@ async def import_workflow(workflow_json: Dict[str, Any]):
             "source": "global",
         }
 
+        await plugin_access_guards.claim("workflow", workflow_id, new=True)
         log.info("workflow.imported", {"id": workflow_id, "name": name})
         await publish_event("workflow.created", {"id": workflow_id, "name": name})
         return WorkflowResponse(**data)
@@ -3250,11 +3266,12 @@ async def unpublish_workflow_api(workflow_id: str):
         raise HTTPException(status_code=500, detail=f"Failed to stop workflow service: {str(e)}")
 
 
-def _redact_service_api_key_for_user(
+async def _redact_service_api_key_for_user(
     service: Optional[Dict[str, Any]],
     request: Optional[Request],
 ) -> Optional[Dict[str, Any]]:
-    """Only administrators (incl. the API-token service identity) see the plaintext key.
+    """Only administrators (incl. the API-token service identity) see the plaintext key, and
+    only of a workflow they may run: the key runs it (not a colleague's whose share waits).
 
     ``request`` is ``None`` for in-process callers (tests / internal reuse), which
     keep the full record.
@@ -3263,7 +3280,11 @@ def _redact_service_api_key_for_user(
         return service
     user = get_optional_user(request)
     if user is not None and user.role == "admin":
-        return service
+        try:
+            await plugin_access_guards.require_runtime("workflow", str(service.get("workflowId") or ""))
+            return service
+        except HTTPException:
+            pass
     redacted = dict(service)
     redacted.pop("apiKey", None)
     redacted["apiKeyConfigured"] = True
@@ -3279,7 +3300,7 @@ async def get_workflow_service(workflow_id: str, request: Request = None):
     try:
         service = await WorkflowStore.kv_get(_api_service_key(workflow_id))
         normalized = await _normalize_listed_api_service(_api_service_key(workflow_id), service)
-        return _redact_service_api_key_for_user(normalized, request)
+        return await _redact_service_api_key_for_user(normalized, request)
     except Exception as e:
         log.error("workflow.service.get.error", {"id": workflow_id, "error": str(e)})
         raise HTTPException(status_code=500, detail=f"Failed to get service info: {str(e)}")
@@ -3447,7 +3468,12 @@ async def list_workflow_services(request: Request = None):
             entry = await WorkflowStore.kv_get(key)
             service = await _normalize_listed_api_service(key, entry)
             if service:
-                services.append(_redact_service_api_key_for_user(service, request))
+                services.append(service)
+        # A colleague's workflow shared with nobody is not listed (flocks.plugin_access).
+        services = await plugin_access_guards.visible_only(
+            "workflow", services, key=lambda s: str(s.get("workflowId") or ""),
+        )
+        services = [await _redact_service_api_key_for_user(service, request) for service in services]
         services.sort(key=lambda s: s.get("publishedAt", 0), reverse=True)
         return services
     except Exception as e:

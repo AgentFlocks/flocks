@@ -75,11 +75,14 @@ async def _api_get(base_url: str, endpoint: str) -> dict:
     async with aiohttp.ClientSession(
         trust_env=not is_loopback_host(urlparse(url).hostname), connector=connector
     ) as session:
+        # No HTTP redirects: the base URL was checked before the call, a
+        # redirect could lead anywhere. iLink moves an account to a regional
+        # node in its JSON answer ("scaned_but_redirect"), not with a 3xx.
         async with session.get(
-            url, headers=_login_headers(), timeout=timeout
+            url, headers=_login_headers(), timeout=timeout, allow_redirects=False
         ) as resp:
             raw = await resp.text()
-            if not resp.ok:
+            if not resp.ok or 300 <= resp.status < 400:
                 raise RuntimeError(
                     f"iLink GET {endpoint} HTTP {resp.status}: {raw[:200]}"
                 )
@@ -141,9 +144,11 @@ async def poll_qr_status(
 
     The caller (route handler) is responsible for looping / error handling.
     """
+    from urllib.parse import quote
+
     resp = await _api_get(
         base_url,
-        f"{EP_GET_QR_STATUS}?qrcode={qrcode_value}",
+        f"{EP_GET_QR_STATUS}?qrcode={quote(str(qrcode_value), safe='')}",
     )
     status: str = str(resp.get("status") or "waiting").lower()
 

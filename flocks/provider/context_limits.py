@@ -1,15 +1,16 @@
 """Context windows learned from the provider's own "prompt too long" errors.
 
 A model the catalogs do not know (a self-hosted vLLM, a gateway, a local
-server) is saved with a 128K fallback window.  When its real window is smaller,
-nothing the agent does is sized for it: compaction waits for 85 % of 128K, the
-output limit assumes room the prompt already took, and the provider rejects the
-request ("This model's maximum context length is 81920 tokens. However, you
-requested 82957 tokens ...").
+server) runs with a fallback window (types.FALLBACK_CONTEXT_WINDOW).  When its
+real window is smaller, nothing the agent does is sized for it: compaction
+waits for 85 % of the fallback, the output limit assumes room the prompt
+already took, and the provider rejects the request ("This model's maximum
+context length is 81920 tokens. However, you requested 82957 tokens ...").
 
-Those errors usually name the real window.  Remember the smallest one seen per
-model, and per endpoint and configured limits it ran under, for the life of the
-process; :func:`flocks.provider.provider.Provider.resolve_model_info` caps the
+Only new models using the Auto fallback also learn from a refusal without
+a number. Remember the smallest upper bound for the life of the process,
+scoped to the model, endpoint, configured limits and window source.
+:func:`flocks.provider.provider.Provider.resolve_model_info` caps the
 configured window with it, so compaction, the output limit and tool-output
 truncation all follow the real window from the next request on.  Nothing is
 written to the user's model configuration.
@@ -58,6 +59,8 @@ _LIMIT_PATTERNS = (
     re.compile(r"context window (?:is|of)\s*" + _NUMBER + r"\s*tokens", re.IGNORECASE),
 )
 
+_BODY_SIZE_MARKERS = ("request entity too large", "payload too large")
+
 # Wordings providers use when a request is too long for the model's window.
 # Kept with the patterns above so classification and parsing agree.
 _OVERFLOW_MARKERS = (
@@ -72,8 +75,7 @@ _OVERFLOW_MARKERS = (
     "input length should be",
     "maximum number of tokens allowed",
     "prompt exceeds max length",
-    "request entity too large",
-    "payload too large",
+    *_BODY_SIZE_MARKERS,
 )
 
 _lock = threading.Lock()
@@ -92,6 +94,12 @@ def looks_like_context_overflow(message: str, status_code: Optional[int] = None)
         return True
     lowered = (message or "").lower()
     return any(marker in lowered for marker in _OVERFLOW_MARKERS)
+
+
+def is_body_size_refusal(message: str, status_code: Optional[int] = None) -> bool:
+    """Whether the request was refused for its size in bytes, which says nothing about tokens."""
+    lowered = (message or "").lower()
+    return status_code == 413 or any(marker in lowered for marker in _BODY_SIZE_MARKERS)
 
 
 def parse_context_limit(message: str) -> Optional[int]:
@@ -169,6 +177,7 @@ def reset() -> None:
 
 
 __all__ = [
+    "is_body_size_refusal",
     "learned_context_limit",
     "looks_like_context_overflow",
     "parse_context_limit",

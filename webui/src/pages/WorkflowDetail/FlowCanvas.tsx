@@ -244,6 +244,22 @@ function summarizeTrigger(trigger: WorkflowTrigger): string {
 // Compact view node
 // ─────────────────────────────────────────────
 
+/**
+ * A line under a node and the colour of its frame, from whoever shows the
+ * canvas: the plugin drawer says whether the viewer may use what the node calls.
+ */
+export interface FlowNodeNote {
+  text: string;
+  /** ok: what it calls is usable; warn: something it calls is not; muted: it calls nothing. */
+  tone: 'ok' | 'warn' | 'muted';
+}
+
+const NOTE_STYLE: Record<FlowNodeNote['tone'], { border: string; text: string }> = {
+  ok: { border: 'border-teal-500', text: 'text-gray-500' },
+  warn: { border: 'border-amber-500', text: 'text-amber-600' },
+  muted: { border: 'border-gray-300', text: 'text-gray-400' },
+};
+
 interface ViewNodeData {
   label: string;
   nodeType: string;
@@ -253,6 +269,7 @@ interface ViewNodeData {
   join?: boolean;
   joinMode?: string;
   outputHandles?: WorkflowGraphOutputHandle[];
+  note?: FlowNodeNote;
   onNodeClick?: (nodeId: string) => void;
 }
 
@@ -262,6 +279,7 @@ const ViewNode = memo(function ViewNode({ data, selected }: NodeProps) {
   const cfg = TYPE_CONFIG[d.nodeType] ?? TYPE_CONFIG.python;
   const icon = TYPE_ICONS[d.nodeType];
   const typeLabel = TYPE_LABELS[d.nodeType] ?? d.nodeType;
+  const noteStyle = d.note ? NOTE_STYLE[d.note.tone] : null;
   const outputHandles =
     d.outputHandles && d.outputHandles.length > 0
       ? d.outputHandles
@@ -270,7 +288,7 @@ const ViewNode = memo(function ViewNode({ data, selected }: NodeProps) {
   return (
     <div
       className={`
-        ${cfg.bg} ${cfg.border} border-2 rounded-xl shadow-sm
+        ${cfg.bg} ${noteStyle?.border ?? cfg.border} border-2 rounded-xl shadow-sm
         w-[220px] cursor-pointer select-none
         transition-all duration-150
         ${selected ? 'shadow-md ring-2 ring-offset-1 ring-red-300' : 'hover:shadow-md'}
@@ -317,6 +335,11 @@ const ViewNode = memo(function ViewNode({ data, selected }: NodeProps) {
           <div className="mt-2 inline-flex rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
             Join: {d.joinMode || 'flat'}
           </div>
+        )}
+        {d.note && noteStyle && (
+          <p data-flow-note={d.note.tone} className={`mt-1.5 truncate text-[11px] leading-snug ${noteStyle.text}`} title={d.note.text}>
+            {d.note.text}
+          </p>
         )}
       </div>
 
@@ -539,7 +562,8 @@ const DARK_EDGE_THEME: FlowEdgeTheme = {
 function buildLayout(
   workflowJson: WorkflowJSON,
   onNodeClick: (nodeId: string) => void,
-  edgeTheme: FlowEdgeTheme
+  edgeTheme: FlowEdgeTheme,
+  notes?: Record<string, FlowNodeNote>,
 ): { nodes: Node[]; edges: Edge[] } {
   const diagram = buildWorkflowGraphLayout(workflowJson);
   const startId = workflowJson.start || workflowJson.nodes[0]?.id;
@@ -558,6 +582,7 @@ function buildLayout(
       joinMode: node.join_mode,
       outputHandles: diagram.outputHandles[node.id],
       isTrigger: false,
+      note: notes?.[node.id],
       onNodeClick,
     },
     style: { width: WORKFLOW_GRAPH_NODE_WIDTH },
@@ -679,9 +704,11 @@ export interface FlowCanvasProps {
    * 父组件点击「自动布局」时递增此值即可。
    */
   layoutKey?: number;
+  /** A line under each node it names, and its frame's colour; they may come after the workflow. */
+  nodeNotes?: Record<string, FlowNodeNote>;
 }
 
-function FlowCanvasInner({ workflowJson, editable = false, onNodeClick: externalOnNodeClick, layoutKey }: FlowCanvasProps) {
+function FlowCanvasInner({ workflowJson, editable = false, onNodeClick: externalOnNodeClick, layoutKey, nodeNotes }: FlowCanvasProps) {
   const { t } = useTranslation('workflow');
   const { theme } = useContext(ThemeContext);
   const { fitView, zoomIn, zoomOut } = useReactFlow();
@@ -729,9 +756,12 @@ function FlowCanvasInner({ workflowJson, editable = false, onNodeClick: external
 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges] = useEdgesState<Edge>([]);
+  // Read by the layout, not a reason for one: notes that come later go onto the nodes as they are.
+  const nodeNotesRef = useRef(nodeNotes);
+  nodeNotesRef.current = nodeNotes;
 
   const applyLayout = useCallback((options: { reveal?: boolean } = {}) => {
-    const { nodes: newNodes, edges: newEdges } = buildLayout(workflowJson, handleNodeClick, edgeTheme);
+    const { nodes: newNodes, edges: newEdges } = buildLayout(workflowJson, handleNodeClick, edgeTheme, nodeNotesRef.current);
     setNodes(newNodes);
     setEdges(newEdges);
     if (options.reveal) {
@@ -749,6 +779,14 @@ function FlowCanvasInner({ workflowJson, editable = false, onNodeClick: external
   useEffect(() => {
     applyLayout();
   }, [applyLayout, layoutKey]);
+
+  useEffect(() => {
+    setNodes((current) => current.map((node) => (
+      (node.data as unknown as ViewNodeData).note === nodeNotes?.[node.id]
+        ? node
+        : { ...node, data: { ...node.data, note: nodeNotes?.[node.id] } }
+    )));
+  }, [nodeNotes, setNodes]);
 
   const onInit = useCallback(() => {
     setTimeout(() => fitView({ padding: 0.2 }), 50);

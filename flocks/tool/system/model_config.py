@@ -10,6 +10,7 @@ Provides tools for:
 from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.tool.registry import (
     ToolCategory,
     ToolContext,
@@ -174,6 +175,15 @@ async def add_provider_tool(
         from flocks.provider.provider import Provider, ProviderConfig, ModelInfo
         from flocks.security import get_secret_manager
 
+        from flocks.provider.base_url import BaseURLValidationError, validate_provider_base_url
+        from flocks.tool.management_access import management_denied
+
+        # Adding a provider changes the models every user's sessions run on:
+        # an administrator's task, as on the model page.
+        denied = await management_denied(ctx, "添加模型供应商")
+        if denied:
+            return ToolResult(success=False, error=denied)
+
         name = (name or "").strip()
         if not name:
             return ToolResult(success=False, error="Provider name is required.")
@@ -183,6 +193,19 @@ async def add_provider_tool(
             return ToolResult(success=False, error=UNSENDABLE_API_KEY_MESSAGE)
 
         pid = "custom-" + name.lower().replace(" ", "-").replace("_", "-")
+        # The checks the custom provider route applies to the same request.
+        from fastapi import HTTPException
+
+        from flocks.server.routes.custom_provider import _validate_custom_provider_id
+
+        try:
+            _validate_custom_provider_id(pid)
+        except HTTPException as exc:
+            return ToolResult(success=False, error=str(exc.detail))
+        try:
+            base_url = validate_provider_base_url(base_url)
+        except BaseURLValidationError as exc:
+            return ToolResult(success=False, error=str(exc))
 
         if ConfigWriter.get_provider_raw(pid) is not None:
             return ToolResult(
@@ -286,7 +309,7 @@ Examples:
         ToolParameter(
             name="context_window",
             type=ParameterType.INTEGER,
-            description="Context window size in tokens (default: 128000)",
+            description=f"Context window size in tokens (default: {FALLBACK_CONTEXT_WINDOW})",
             required=False,
         ),
         ToolParameter(
@@ -314,7 +337,7 @@ async def add_model_tool(
     provider_id: str,
     model_id: str,
     name: Optional[str] = None,
-    context_window: int = 128000,
+    context_window: Optional[int] = None,
     max_output_tokens: int = 4096,
     supports_tools: bool = True,
     supports_vision: bool = False,
@@ -327,7 +350,13 @@ async def add_model_tool(
             ModelInfo,
         )
 
-        if context_window <= 0 or max_output_tokens <= 0:
+        from flocks.tool.management_access import management_denied
+
+        denied = await management_denied(ctx, "为模型供应商添加模型")
+        if denied:
+            return ToolResult(success=False, error=denied)
+
+        if (context_window is not None and context_window <= 0) or max_output_tokens <= 0:
             return ToolResult(
                 success=False,
                 error=(
@@ -381,6 +410,14 @@ async def add_model_tool(
             "created_at": now,
         }
 
+        fallback = False
+        if context_window is None:
+            from flocks.provider.model_catalog import catalog_context_window
+
+            del model_config["context_window"]
+            declared = catalog_context_window(provider_id, model_id)
+            fallback = declared is None
+            context_window = declared or FALLBACK_CONTEXT_WINDOW
         ConfigWriter.add_model(provider_id, model_id, model_config)
 
         mi = ModelInfo(
@@ -395,6 +432,8 @@ async def add_model_tool(
                 context_window=context_window,
             ),
         )
+        mi._explicit_keys = {*model_config, "context_window"}
+        mi._uses_fallback_context = fallback
         Provider._models[model_id] = mi
         p = Provider.get(provider_id)
         if p:

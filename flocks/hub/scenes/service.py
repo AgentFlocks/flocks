@@ -515,8 +515,13 @@ async def _detail_once(suite_id: str, user: Any) -> SceneDetail:
         root = scene_root(suite_id, installed=entry.installed)
         readme = scene_meta_mod.read_text_file(root, scene_meta_mod.README_FILE)
         changelog = scene_meta_mod.parse_changelog(scene_meta_mod.read_text_file(root, scene_meta_mod.CHANGELOG_FILE))
-        # The catalog's copy may be newer than the installed one: its history lists the update.
-        if entry.installed and entry.state == "updateAvailable":
+        # The catalog's copy may be newer than the installed one: its history lists the update.  So
+        # for an installed copy left incomplete by a newer version (one adding parts): its update too.
+        newer_offered = entry.state == "updateAvailable" or (
+            entry.state == "partial" and bool(entry.installedVersion)
+            and scene_meta_mod.version_key(entry.version) > scene_meta_mod.version_key(entry.installedVersion)
+        )
+        if entry.installed and newer_offered:
             catalog_root = scene_root(suite_id, installed=False)
             newer = scene_meta_mod.parse_changelog(scene_meta_mod.read_text_file(catalog_root, scene_meta_mod.CHANGELOG_FILE))
             if newer:
@@ -1106,6 +1111,7 @@ async def _prepare_target(suite_id: str, target_version: str, user: Any) -> scen
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     _require_idle(suite_id)
     if not entry.installed:
         raise SceneError(409, "场景尚未安装", "scene_not_installed")
@@ -1174,10 +1180,11 @@ async def delete_suite(suite_id: str, user: Any) -> None:
     and, with the suite's operation claimed and its lock held (no install, update or uninstall
     runs on it meanwhile), no copy of it is installed.  What the scene manager keeps of it goes as
     after an uninstall: an instance left behind is removed, its configuration archive and
-    operation records stay.
+    operation records stay.  The records it kept in the scene data service are deleted.
     """
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
+    await _require_user_may_manage(suite_id, user)
     if not entry.deletable:
         raise SceneError(409, NOT_DELETABLE, "scene_not_deletable")
     # Asked before: once the scene is deleted nothing hides it, and a private scene's id stays unsaid.
@@ -1198,9 +1205,34 @@ async def delete_suite(suite_id: str, user: Any) -> None:
             if not deleted:
                 raise SceneError(409, NOT_DELETABLE, "scene_not_deletable")
             await store.delete_instance(suite_id)
+            await _drop_scene_data(suite_id)
     finally:
         release_operation(suite_id, operation_id)
     await notify_changed(suite_id, "delete", named=named)
+
+
+async def _drop_scene_data(suite_id: str) -> None:
+    """The records the deleted scene kept in the scene data service go too (卸载并删除; an uninstall
+    keeps them).  The scene is already gone when this runs: a failure is logged, not raised."""
+    from flocks.scene_data import client as scene_data_client
+    from flocks.scene_data.protocol import SceneDataError, check_scene, drop_scene
+
+    try:
+        check_scene(suite_id)
+    except SceneDataError:
+        return  # not an id the service takes: nothing was kept under it
+    data_store = scene_data_client.local_store()
+    if data_store is None:
+        log.warning("hub.scenes.scene_data_not_dropped", {
+            "suiteId": suite_id, "error": "the scene data service is not running",
+        })
+        return
+    try:
+        deleted = await asyncio.to_thread(drop_scene, data_store, suite_id)
+    except Exception as exc:
+        log.warning("hub.scenes.scene_data_not_dropped", {"suiteId": suite_id, "error": str(exc)})
+        return
+    log.info("hub.scenes.scene_data_dropped", {"suiteId": suite_id, "records": deleted})
 
 
 def _installed_version(suite_id: str) -> Optional[str]:
@@ -1253,6 +1285,7 @@ async def set_enabled(suite_id: str, enabled: bool, user: Any) -> SceneSuiteEntr
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     if not entry.installed:
         raise SceneError(409, "场景尚未安装", "scene_not_installed")
     async with scene_lock(suite_id):
@@ -1413,6 +1446,7 @@ async def save_config(
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     if not entry.installed:
         raise SceneError(409, "场景安装后才能配置", "scene_not_installed")
     async with scene_lock(suite_id):
@@ -1486,6 +1520,7 @@ async def set_config_secret(suite_id: str, key: str, value: str, user: Any) -> S
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     if not entry.installed:
         raise SceneError(409, "场景安装后才能配置", "scene_not_installed")
     async with scene_lock(suite_id):
@@ -1533,6 +1568,7 @@ async def restore_config(suite_id: str, version: int, user: Any) -> SceneConfigV
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     async with scene_lock(suite_id):
         _require_idle(suite_id)
         entry = await _current_installed(suite_id, user, message="场景安装后才能配置")
@@ -1568,6 +1604,7 @@ async def validate(suite_id: str, user: Any) -> SceneValidationResult:
     _require_maintainer(user)
     entry = await get_suite(suite_id, user)
     _require_open(entry)
+    await _require_user_may_manage(suite_id, user)
     async with scene_lock(suite_id):
         _require_idle(suite_id)
         result = await _run_validation(suite_id, user)
@@ -1880,10 +1917,26 @@ async def prepare_use(suite_id: str, user: Any) -> SceneUse:
     return await _visibly(lambda: _prepare_use_once(suite_id, user))
 
 
+async def _require_user_may_manage(suite_id: str, user: Any) -> None:
+    """Seeing a scene is not maintaining it: a colleague's scene whose share waits for a decision
+    is looked at, not configured, switched or deleted (flocks.hub.access.manage_refusal)."""
+    refusal = await hub_access.manage_refusal("component", suite_id, user)
+    if refusal:
+        raise SceneError(403, refusal, "scene_not_managed_by_user")
+
+
+async def _require_user_may_use(suite_id: str, user: Any) -> None:
+    """Seeing a scene is not using it: 立即使用 needs what the policies (plugin rules) allow."""
+    refusal = await hub_access.use_refusal("component", suite_id, user)
+    if refusal:
+        raise SceneError(403, refusal, "scene_not_open_to_user")
+
+
 async def _prepare_use_once(suite_id: str, user: Any) -> SceneUse:
     entry = await get_suite(suite_id, user)
     _require_open(entry)
     _require_usable(entry)
+    await _require_user_may_use(suite_id, user)
     # The same gate the workspace's pages answer by: 立即使用 does not open what then refuses.
     block = await runtime_block(suite_id)
     if block is not None:
@@ -1915,6 +1968,7 @@ async def attach_session(suite_id: str, session_id: str, user: Any) -> None:
     entry = await get_suite(suite_id, user)
     _require_open(entry)
     _require_usable(entry)
+    await _require_user_may_use(suite_id, user)
     # The same gate as 立即使用 (a stored instance that cannot be read is not an old install's).
     block, seen = await runtime_gate(suite_id)
     if block is not None:

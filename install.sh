@@ -202,6 +202,11 @@ main() {
 
   project_dir="$(resolve_project_dir)" || fail "Archive extracted, but scripts/install.sh was not found."
 
+  # A version with no such question is installed as it always was.
+  if grep -q -e '--preflight)' "$project_dir/scripts/install.sh"; then
+    bash "$project_dir/scripts/install.sh" --preflight
+  fi
+
   install_parent="$(dirname "$INSTALL_DIR")"
   mkdir -p "$install_parent"
   prepare_install_dir

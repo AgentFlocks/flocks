@@ -442,9 +442,14 @@ class ConfigWriter:
         if pconfig is None:
             return False
 
-        if "models" not in pconfig:
+        if pconfig.get("models") is None:
             pconfig["models"] = {}
+        is_new = model_id not in pconfig["models"]
         pconfig["models"][model_id] = model_config
+        if is_new and model_config.get("context_window") is None:
+            from flocks.provider.model_catalog import set_new_model_default
+
+            set_new_model_default(provider_id, pconfig, model_id)
         data["provider"][provider_id] = pconfig
         cls._write_raw(data)
         log.info("config_writer.model_added", {
@@ -475,6 +480,7 @@ class ConfigWriter:
             return False
 
         del models[model_id]
+        pconfig.get("model_context_defaults", {}).pop(model_id, None)
         pconfig["models"] = models
         pconfig["model_sync"] = "manual"
 

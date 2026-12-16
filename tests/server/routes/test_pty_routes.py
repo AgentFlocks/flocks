@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
@@ -206,6 +206,8 @@ async def test_pty_websocket_keeps_authenticated_context_for_full_connection(
         "pty_123",
         websocket,
         use_action_lifecycle=False,
+        # Input is written only while the browser session behind the socket stands.
+        still_allowed=ANY,
     )
 
 

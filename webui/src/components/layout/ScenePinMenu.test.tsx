@@ -39,11 +39,14 @@ describe('ScenePinMenu', () => {
     setScenePinned.mockResolvedValue(undefined);
   });
 
-  it('says what it is for in words until a scene is pinned, then shows the plus alone', () => {
+  it('says what it is for in words whether or not a scene is pinned; the words give way when the tabs are crowded', () => {
     const view = renderMenu([suite('a')]);
     expect(screen.getByRole('button', { name: 'pinScenes' })).toHaveTextContent('pinScenes');
     view.rerender(<MemoryRouter><ScenePinMenu suites={[suite('a', { pinOrder: 0 })]} /></MemoryRouter>);
-    expect(screen.getByRole('button', { name: 'pinScenes' })).toHaveTextContent('');
+    const trigger = screen.getByRole('button', { name: 'pinScenes' });
+    expect(trigger).toHaveTextContent('pinScenes');
+    expect(trigger).toHaveAttribute('title', 'pinScenesHint');
+    expect(within(trigger).getByText('pinScenes')).toHaveClass('max-md:hidden', 'group-data-[crowded]/modules:hidden');
   });
 
   it('is not there when no scene can be pinned', () => {

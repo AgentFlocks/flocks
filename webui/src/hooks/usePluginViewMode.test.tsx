@@ -15,6 +15,18 @@ describe('usePluginViewMode', () => {
     expect(window.localStorage.length).toBe(1);
   });
 
+  it("follows a page default that changes until the user picks a view, then keeps theirs", () => {
+    const { result, rerender } = renderHook(({ fallback }) => usePluginViewMode('skill', fallback), { initialProps: { fallback: 'list' as 'list' | 'cards' } });
+    expect(result.current[0]).toBe('list');
+    // The skills page learns the plugin rules are on: the prototype's cards lead.
+    rerender({ fallback: 'cards' });
+    expect(result.current[0]).toBe('cards');
+    expect(window.localStorage.length).toBe(0);
+    act(() => result.current[1]('list'));
+    rerender({ fallback: 'cards' });
+    expect(result.current[0]).toBe('list');
+  });
+
   it('restores valid view preferences and ignores untrusted stored values', () => {
     window.localStorage.setItem('flocks:plugin-view:skill', 'cards');
     const { result, rerender } = renderHook(({ key }) => usePluginViewMode(key, 'list'), { initialProps: { key: 'skill' } });

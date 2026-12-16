@@ -648,6 +648,180 @@ describe('updateMessagePart scheduling', () => {
     expect(result.current.messages.map((msg) => msg.id)).toEqual(['msg-1']);
   });
 
+  describe('while the server rewinds the history for a resend', () => {
+    const page = (...ids: string[]) => ({
+      data: {
+        items: ids.map((id, index) => ({
+          info: { id, sessionID: 'sess-1', role: id.startsWith('q') ? 'user' : 'assistant', time: { created: index + 1 } },
+          parts: [],
+        })),
+        hasMore: false,
+        nextBefore: null,
+      },
+    });
+    const shown = (result: { current: ReturnType<typeof useSessionMessages> }) => (
+      result.current.messages.map((message) => message.id)
+    );
+
+    async function renderHistory(...ids: string[]) {
+      vi.mocked(client.get).mockResolvedValueOnce(page(...ids));
+      const view = renderHook(() => useSessionMessages('sess-1'));
+      await act(async () => {});
+      expect(shown(view.result)).toEqual(ids);
+      return view.result;
+    }
+
+    it('a refetch does not bring the dropped replies back', async () => {
+      const result = await renderHistory('q1', 'a1', 'q2', 'a2');
+      act(() => result.current.beginHistoryRewind());
+      act(() => result.current.truncateAfterMessage('q1'));
+      expect(shown(result)).toEqual(['q1']);
+
+      vi.mocked(client.get).mockResolvedValue(page('q1', 'a1', 'q2', 'a2'));
+      await act(async () => { await result.current.refetch(); });
+      expect(shown(result)).toEqual(['q1']);
+
+      vi.mocked(client.get).mockResolvedValue(page('q1', 'b1'));
+      await act(async () => { result.current.historyRewound(true); });
+      expect(shown(result)).toEqual(['q1', 'b1']);
+
+      // From then on a refetch is an ordinary one.
+      vi.mocked(client.get).mockResolvedValue(page('q1', 'b1', 'q3'));
+      await act(async () => { await result.current.refetch(); });
+      expect(shown(result)).toEqual(['q1', 'b1', 'q3']);
+    });
+
+    it('a response already on its way is dropped', async () => {
+      const result = await renderHistory('q1', 'a1');
+      const pending = deferred<ReturnType<typeof page>>();
+      vi.mocked(client.get).mockReturnValueOnce(pending.promise as any);
+      let refetched!: Promise<unknown>;
+      act(() => { refetched = result.current.refetch(); });
+      act(() => result.current.beginHistoryRewind());
+      act(() => result.current.truncateAfterMessage('q1'));
+      await act(async () => {
+        pending.resolve(page('q1', 'a1'));
+        await refetched;
+      });
+      expect(shown(result)).toEqual(['q1']);
+      expect(result.current.loading).toBe(false);
+    });
+
+    it('keeps the new reply when it arrives before the request for it returns', async () => {
+      const result = await renderHistory('q1', 'a1');
+      act(() => result.current.beginHistoryRewind());
+      const pending = deferred<ReturnType<typeof page>>();
+      vi.mocked(client.get).mockReturnValueOnce(pending.promise as any);
+      act(() => {
+        result.current.historyRewound(true); // the new run started
+        result.current.updateMessage({ id: 'b1', sessionID: 'sess-1', role: 'assistant', parentID: 'q1', time: { created: 9 } });
+      });
+      act(() => result.current.truncateAfterMessage('q1'));
+      expect(shown(result)).toEqual(['q1', 'b1']);
+      await act(async () => { pending.resolve(page('q1', 'b1')); });
+      expect(shown(result)).toEqual(['q1', 'b1']);
+    });
+
+    it('late reports on the dropped messages do not bring them back', async () => {
+      const result = await renderHistory('q1', 'a1');
+      act(() => result.current.beginHistoryRewind());
+      act(() => result.current.truncateAfterMessage('q1'));
+      vi.mocked(client.get).mockClear();
+      act(() => {
+        // The sub-agent a1 had started is stopped and closes its card there.
+        result.current.updateMessagePart({ id: 'p1', messageID: 'a1', sessionID: 'sess-1', type: 'tool', tool: 'delegate_task' });
+        result.current.updateMessage({ id: 'a1', sessionID: 'sess-1', role: 'assistant', parentID: 'q1', time: { created: 2 } });
+      });
+      expect(shown(result)).toEqual(['q1']);
+      expect(client.get).not.toHaveBeenCalled();
+
+      vi.mocked(client.get).mockResolvedValue(page('q1', 'b1'));
+      await act(async () => {
+        result.current.updateMessagePart({ id: 'p2', messageID: 'b1', sessionID: 'sess-1', type: 'text', text: 'new' });
+        result.current.updateMessage({ id: 'b1', sessionID: 'sess-1', role: 'assistant', parentID: 'q1', time: { created: 9 } });
+      });
+      expect(client.get).toHaveBeenCalledTimes(1);
+      expect(shown(result)).toEqual(['q1', 'b1']);
+    });
+
+    it('brings the old messages back, live ones included, when the replay fails', async () => {
+      const result = await renderHistory('q1', 'a1');
+      act(() => result.current.beginHistoryRewind());
+      act(() => result.current.truncateAfterMessage('q1'));
+      vi.mocked(client.get).mockResolvedValue(page('q1', 'a1'));
+      await act(async () => { result.current.historyRewound(); });
+      expect(shown(result)).toEqual(['q1', 'a1']);
+      act(() => result.current.updateMessagePart({ id: 'p1', messageID: 'a1', sessionID: 'sess-1', type: 'text', text: 'late' }));
+      expect(result.current.messages[1].parts).toHaveLength(1);
+    });
+
+    it('does not cut what a failure reported before the request returned brought back', async () => {
+      const result = await renderHistory('q1', 'a1');
+      act(() => result.current.beginHistoryRewind());
+      vi.mocked(client.get).mockResolvedValue(page('q1', 'a1'));
+      await act(async () => { result.current.historyRewound(); });
+      act(() => result.current.truncateAfterMessage('q1'));
+      expect(shown(result)).toEqual(['q1', 'a1']);
+    });
+
+    describe('on a page a deep link opened', () => {
+      const around = (after: string | null, ...ids: string[]) => {
+        const response = page(...ids);
+        return { data: { ...response.data, hasNewer: after !== null, nextAfter: after } };
+      };
+      const params = () => vi.mocked(client.get).mock.calls[0][1]?.params;
+
+      async function renderFocused() {
+        const result = await renderHistory('q9', 'a9');
+        vi.mocked(client.get).mockResolvedValueOnce(around('a2', 'q1', 'a1', 'q2', 'a2'));
+        await act(async () => { await result.current.focusMessage('a2'); });
+        expect(result.current.hasNewer).toBe(true);
+        vi.mocked(client.get).mockClear();
+        act(() => result.current.beginHistoryRewind());
+        return result;
+      }
+
+      it('goes to the latest page once the new run starts', async () => {
+        const result = await renderFocused();
+        act(() => result.current.truncateAfterMessage('q2'));
+        // A sub-agent further down, on a page not loaded, closes its card.
+        act(() => result.current.updateMessagePart({ id: 'p9', messageID: 'a9', sessionID: 'sess-1', type: 'tool', tool: 'delegate_task' }));
+        expect(shown(result)).toEqual(['q1', 'a1', 'q2']);
+
+        vi.mocked(client.get).mockResolvedValue(page('q1', 'a1', 'q2', 'b2'));
+        await act(async () => { result.current.historyRewound(true); });
+        expect(params()).not.toHaveProperty('around'); // a2 is gone
+        expect(result.current.hasNewer).toBe(false);
+        expect(shown(result)).toEqual(['q1', 'a1', 'q2', 'b2']);
+        act(() => result.current.updateMessage({ id: 'b3', sessionID: 'sess-1', role: 'assistant', time: { created: 99 } }));
+        expect(shown(result)).toEqual(['q1', 'a1', 'q2', 'b2', 'b3']);
+      });
+
+      it('stays there when the request is refused', async () => {
+        const result = await renderFocused();
+        vi.mocked(client.get).mockResolvedValue(around('a2', 'q1', 'a1', 'q2', 'a2'));
+        await act(async () => { result.current.historyRewound(); });
+        expect(params()).toHaveProperty('around', 'a2');
+        expect(result.current.hasNewer).toBe(true);
+        expect(shown(result)).toEqual(['q1', 'a1', 'q2', 'a2']);
+      });
+    });
+
+    it('shows what the server has when nothing says the history was rewound', async () => {
+      const result = await renderHistory('q1', 'a1');
+      vi.useFakeTimers();
+      try {
+        act(() => result.current.beginHistoryRewind());
+        act(() => result.current.truncateAfterMessage('q1'));
+        vi.mocked(client.get).mockResolvedValue(page('q1', 'a1'));
+        await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+        expect(shown(result)).toEqual(['q1', 'a1']);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('markMessageStopped keeps partial text and freezes running tools', async () => {
     const { result } = renderHook(() => useSessionMessages('sess-1'));
     await act(async () => {});

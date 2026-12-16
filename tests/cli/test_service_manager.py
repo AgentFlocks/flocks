@@ -1247,6 +1247,7 @@ def test_restart_server_requests_backend_restart(monkeypatch) -> None:
 
     monkeypatch.setattr(service_manager, "ensure_runtime_dirs", lambda: paths)
     monkeypatch.setattr(service_manager, "supervisor_is_running", lambda _paths: True)
+    monkeypatch.setattr(service_manager, "read_supervisor_status", lambda **_kwargs: status)
     monkeypatch.setattr(
         service_manager,
         "request_restart_backend",

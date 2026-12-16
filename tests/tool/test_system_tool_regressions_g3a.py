@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -252,6 +253,30 @@ async def test_run_workflow_node_resolves_registered_workflow_id(tmp_path: Path,
 async def test_channel_message_refuses_sensitive_local_media(_isolated_root: Path, media: str):
     path = str(_isolated_root / media) if not media.startswith(("~", "/")) else media
     result = await ToolRegistry.execute("channel_message", _ctx(), session_id="s", message="x", media=path)
+
+    assert result.success is False and "拒绝发送" in result.error
+
+
+@pytest.mark.parametrize(
+    "media",
+    ["config/.secret.json", "data/flocks.db", "vendor-state/keys/license.json", "~/.ssh/id_rsa", "/somewhere/server.pem"],
+)
+async def test_channel_message_refuses_sensitive_media_given_as_a_file_uri(_isolated_root: Path, media: str):
+    """The channels read a ``file://`` URI from disk like a plain path."""
+    path = Path(media).expanduser() if media.startswith(("~", "/")) else _isolated_root / media
+    result = await ToolRegistry.execute("channel_message", _ctx(), session_id="s", message="x", media=path.as_uri())
+
+    assert result.success is False and "拒绝发送" in result.error
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot contain ':'")
+async def test_channel_message_refuses_a_sensitive_relative_name_with_a_colon(
+    _isolated_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The email channel opens a relative name such as ``keys:2026-12-08.pem`` as a file."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "keys:2026-12-08.pem").write_bytes(b"x")
+    result = await ToolRegistry.execute("channel_message", _ctx(), session_id="s", message="x", media="keys:2026-12-08.pem")
 
     assert result.success is False and "拒绝发送" in result.error
 

@@ -104,7 +104,11 @@ def _selected_key(settings: dict[str, Any], stored: dict[str, str]) -> str | Non
     credential_id = settings.get("credential_id")
     if not isinstance(credential_id, str) or not credential_id or "{" in credential_id or "}" in credential_id:
         return None
-    return stored.get(credential_id)
+    # Kept sealed by an edition that seals them (flocks.security.sealed):
+    # opened here, never sent as it is stored.
+    from flocks.security.sealed import open_value
+
+    return open_value(stored.get(credential_id))
 
 
 def get_connection() -> dict[str, Any]:

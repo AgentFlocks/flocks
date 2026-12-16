@@ -22,4 +22,8 @@ def register_builtin_hooks() -> None:
     attachment_guard.register()
     # REA's tools follow an uninstall or new registration another Flocks process made.
     service_guard.register()
+    # Plugin rules: who may change a plugin's files, and use its tools, skills and agents.
+    from flocks import plugin_access
+
+    plugin_access.register()
     log.info("hooks.builtin.registered")

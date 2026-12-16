@@ -126,7 +126,7 @@ async def device_manage(
     """List devices/templates, update non-secret config, or run a probe."""
     normalized_action = (action or "").strip()
     if normalized_action == "list":
-        return await _list_devices()
+        return await _list_devices(ctx)
     if normalized_action == "list_templates":
         return await _list_device_templates()
     if normalized_action == "create":
@@ -156,11 +156,12 @@ async def device_manage(
     )
 
 
-async def _list_devices() -> ToolResult:
+async def _list_devices(ctx: ToolContext) -> ToolResult:
     try:
+        from flocks.plugin_access.runtime import hidden_tool_names
         from flocks.tool.device.prompt import build_device_manage_list_section
 
-        content = await build_device_manage_list_section()
+        content = await build_device_manage_list_section(await hidden_tool_names(ctx))
         if not content:
             return ToolResult(
                 success=True,

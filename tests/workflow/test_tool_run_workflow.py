@@ -810,6 +810,9 @@ class TestRunWorkflowToolExecution:
                 "source": "run_workflow_tool",
                 "action_name": "run_workflow",
             },
+            # An inline definition is no stored workflow: its node calls get no
+            # workflow's plugin rules, not even an outer workflow's.
+            "plugin_access": {},
         }
         assert nested_ctx.abort is tool_context_with_permission.abort
         assert nested_ctx.event_publish_callback == tool_context_with_permission.event_publish_callback

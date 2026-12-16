@@ -21,3 +21,17 @@ export function sceneSuiteErrorMessage(error: unknown, fallback: string): string
   }
   return error instanceof Error && error.message ? error.message : fallback;
 }
+
+/** The code of a scene route's structured refusal (`{ code, message }`), from a request or a stream. */
+export function sceneSuiteErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null;
+  // A stream keeps the refusal as `detail`; a request has it under `message` (the service's handler)
+  // or `detail` (plain FastAPI).
+  const data = (error as { response?: { data?: { message?: unknown; detail?: unknown } } }).response?.data;
+  for (const value of [(error as { detail?: unknown }).detail, data?.message, data?.detail]) {
+    if (value && typeof value === 'object' && typeof (value as { code?: unknown }).code === 'string') {
+      return (value as { code: string }).code;
+    }
+  }
+  return null;
+}
