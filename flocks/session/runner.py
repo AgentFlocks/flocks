@@ -83,10 +83,11 @@ from flocks.session.streaming.timeouts import (
 from flocks.session.callable_schema import list_session_callable_tool_infos
 from flocks.agent.registry import Agent
 from flocks.agent.agent import AgentInfo
-from flocks.agent.toolset import agent_declares_tool
+from flocks.agent.toolset import agent_declares_tool, uses_declared_tool_scope
 from flocks.provider.llm_budget import llm_slot
 from flocks.provider import output_limits
 from flocks.provider.context_limits import (
+    is_body_size_refusal,
     looks_like_context_overflow,
     parse_context_limit,
     record_context_limit,
@@ -915,10 +916,7 @@ class SessionRunner:
         # The step's mode once _process_step resolved it (continuations defer
         # to the user's newest message), else the latest user message's.
         execution_mode = getattr(self, "_turn_execution_mode", None) or self._execution_mode_from_messages(messages)
-        strict_declared_tools = (
-            agent.name != "rex"
-            or getattr(agent, "prompt_profile", "standard") == "isolated"
-        )
+        strict_declared_tools = uses_declared_tool_scope(agent)
         from flocks.agent.tool_permissions import QUESTION_TOOL_NAME
         from flocks.permission.next import PermissionNext
 
@@ -999,29 +997,38 @@ class SessionRunner:
             return False
         return any(getattr(part, "type", None) in ("text", "file") for part in parts)
 
+    async def _deciding_user_message(
+        self,
+        last_user: MessageInfo,
+        messages: Optional[List[MessageInfo]],
+    ) -> MessageInfo:
+        """The user message whose choices a step runs with.
+
+        The newest one that decides (_decides_execution_mode); it gives the
+        step its execution mode and its reasoning-effort choice (``variant``).
+        A message the system appended after the user queued a new one (a
+        DSML resend, a compaction or goal follow-up, a sub-agent's report)
+        copied the older turn's choices; the user's newer message wins, so a
+        Plan request is never run in an older turn's Build mode.  Without any
+        such message, ``last_user`` itself.
+        """
+        if await self._decides_execution_mode(last_user):
+            return last_user
+        for message in reversed(messages or []):
+            if self._message_role_value(message) != "user" or message.id == last_user.id:
+                continue
+            if await self._decides_execution_mode(message):
+                return message
+        return last_user
+
     async def _step_execution_mode(
         self,
         last_user: MessageInfo,
         messages: Optional[List[MessageInfo]],
     ) -> SessionExecutionMode:
-        """The execution mode a step runs in.
-
-        The newest user message that decides it (_decides_execution_mode).
-        A message the system appended after the user queued a new one (a
-        DSML resend, a compaction or goal follow-up, a sub-agent's report)
-        copied the older turn's mode; the user's newer message wins, so a Plan
-        request is never run in an older turn's Build mode.  Without any such
-        message the step keeps ``last_user``'s own mode.
-        """
-        mode = runtime_execution_mode(getattr(last_user, "executionMode", None))
-        if await self._decides_execution_mode(last_user):
-            return mode
-        for message in reversed(messages or []):
-            if self._message_role_value(message) != "user" or message.id == last_user.id:
-                continue
-            if await self._decides_execution_mode(message):
-                return runtime_execution_mode(getattr(message, "executionMode", None))
-        return mode
+        """The execution mode a step runs in: its deciding message's (_deciding_user_message)."""
+        deciding = await self._deciding_user_message(last_user, messages)
+        return runtime_execution_mode(getattr(deciding, "executionMode", None))
 
     @staticmethod
     def _execution_mode_from_messages(
@@ -1940,8 +1947,14 @@ class SessionRunner:
     ) -> StepResult:
         """Process a single step in the loop with retry logic."""
         self._attempt_state = LlmAttemptState()
-        turn_execution_mode = await self._step_execution_mode(last_user, messages)
+        from flocks.provider.options import normalize_reasoning_effort
+
+        deciding_user = await self._deciding_user_message(last_user, messages)
+        turn_execution_mode = runtime_execution_mode(getattr(deciding_user, "executionMode", None))
         self._turn_execution_mode = turn_execution_mode
+        # The reasoning effort the user picked in the composer for this turn;
+        # None keeps the model's configured level.
+        self._turn_reasoning_effort = normalize_reasoning_effort(getattr(deciding_user, "variant", None))
         from flocks.project.instance import Instance
 
         self._turn_plan_file = session_plan_file(
@@ -1969,6 +1982,20 @@ class SessionRunner:
         # Resolve agent
         agent_name = last_user.agent or self.agent_name
         agent = await Agent.get(agent_name) or await Agent.get("rex")
+        # Plugin rules: a session keeps its agent only while its user may use it.
+        from flocks.plugin_access.runtime import agent_refusal as _plugin_access_agent_refusal
+
+        refusal = await _plugin_access_agent_refusal(agent.name, self.session.id)
+        if refusal:
+            error_dict = self._build_session_error_dict(
+                refusal, name="PluginAccessDenied", display_message=refusal, data={"agent": agent.name},
+            )
+            await self._create_error_assistant_message(
+                last_user=last_user, agent=agent, error_message=refusal, error_dict=error_dict, visible_text=refusal,
+            )
+            if self.callbacks.on_error:
+                await self.callbacks.on_error(refusal)
+            return StepResult(action="stop", error=refusal)
         self._turn_permission_ruleset = self._permission_ruleset_for_agent(agent)
         self._turn_delegating_sessions = None
 
@@ -2079,12 +2106,19 @@ class SessionRunner:
         # ``PromptRequest.system`` is a per-turn override of the agent prompt;
         # the rest of the system prompt (environment, tools, memory) stays.
         system_override = getattr(last_user, "system", None)
+        from flocks.plugin_access.runtime import (
+            agent_prompt as _plugin_access_agent_prompt,
+            agent_skill_names as _plugin_access_agent_skills,
+        )
+
         system_prompts = await SessionPrompt.build_system_prompt_blocks(
             session_id=self.session.id,
             session_directory=self.session.directory,
             agent_name=agent.name,
-            agent_prompt=system_override or getattr(agent, "prompt", None),
-            agent_skill_names=getattr(agent, "skills", ()) or (),
+            # Without the skills, agents and workflows the session's user may not use.
+            agent_prompt=system_override or await _plugin_access_agent_prompt(agent, self.session.id),
+            # A personal agent's skills only as far as the session's user may use them.
+            agent_skill_names=await _plugin_access_agent_skills(agent, self.session.id),
             prompt_profile=getattr(agent, "prompt_profile", "standard"),
             provider_id=self.provider_id,
             model_id=self.model_id,
@@ -2727,6 +2761,17 @@ class SessionRunner:
         return total
 
     @staticmethod
+    def _has_uncounted_content(messages: List[Any]) -> bool:
+        """Whether a request carries blocks _estimate_request_tokens leaves out (images)."""
+        for message in messages:
+            content = message.get("content") if isinstance(message, dict) else getattr(message, "content", None)
+            if isinstance(content, list) and not all(
+                isinstance(block, dict) and isinstance(block.get("text"), str) for block in content
+            ):
+                return True
+        return False
+
+    @staticmethod
     def _serialize_chat_message_for_langfuse(message: ChatMessage) -> Dict[str, Any]:
         """Serialize the exact provider-bound message payload for Langfuse."""
         if hasattr(message, "model_dump"):
@@ -3051,7 +3096,9 @@ class SessionRunner:
                 workspace_dir=self.session.directory,
             )
         except Exception as e:
-            log.debug("runner.sandbox_prompt.error", {"error": str(e)})
+            from flocks.sandbox.tool_context import sandbox_failure_log
+
+            log.debug("runner.sandbox_prompt.error", sandbox_failure_log(e))
             return None
 
     async def _build_channel_context_prompt(self) -> Optional[str]:
@@ -3886,18 +3933,29 @@ class SessionRunner:
             return None
 
     def _learn_context_window(self, error_dict: Dict[str, Any]) -> Optional[int]:
-        """Record the window a "prompt too long" error names for this model."""
+        """Record the window a "prompt too long" error names for this model.
+
+        For new Auto models using the fallback, a refusal without a number
+        also bounds the window. Ignore byte limits and uncounted images.
+        Explicit or legacy windows still require a provider-reported number.
+        Returns only a window the error named.
+        """
         data = error_dict.get("data") or {}
-        window = parse_context_limit(
-            str(data.get("message") or error_dict.get("message") or "")
-        )
-        if window:
-            # Under what the refused request ran with, captured as it was
-            # sent: the model may have been reconfigured since.
-            basis = self._context_limit_basis
-            if basis is None:
-                basis = Provider.context_limit_basis(self.provider_id, self.model_id)
-            record_context_limit(self.provider_id, self.model_id, window, basis=basis)
+        message = str(data.get("message") or error_dict.get("message") or "")
+        window = parse_context_limit(message)
+        # Under what the refused request ran with, captured as it was
+        # sent: the model may have been reconfigured since.
+        basis = self._context_limit_basis
+        if basis is None:
+            basis = Provider.context_limit_basis(self.provider_id, self.model_id)
+        limit = window
+        if limit is None and not is_body_size_refusal(message, data.get("statusCode")):
+            _endpoint, _configured_window, _max_input, uses_fallback = basis
+            sent = getattr(self, "_sent_request", None) or {}
+            if uses_fallback and sent.get("counted_in_full"):
+                limit = sent["request_tokens"] + max([0, *(sent.get("output_limits") or [])])
+        if limit:
+            record_context_limit(self.provider_id, self.model_id, limit, basis=basis)
         return window
 
     async def _context_overflow_recovery_result(
@@ -4861,7 +4919,13 @@ class SessionRunner:
         
         # Build provider options (thinking / reasoning / max_tokens)
         from flocks.provider.options import build_provider_options
-        provider_options = build_provider_options(self.provider_id, self.model_id)
+        # A turn without its own choice builds exactly the request it built before.
+        turn_reasoning_effort = getattr(self, "_turn_reasoning_effort", None)
+        provider_options = build_provider_options(
+            self.provider_id,
+            self.model_id,
+            **({"turn_reasoning_effort": turn_reasoning_effort} if turn_reasoning_effort else {}),
+        )
         provider_tools = None if self._should_use_text_tool_call_mode() else (tools if tools else None)
 
         # Clean up any leftover reasoning state from a previous (failed) call
@@ -5134,6 +5198,7 @@ class SessionRunner:
         self._cap_output_limits(provider_options)
         self._sent_request = {
             "request_tokens": request_tokens_estimate,
+            "counted_in_full": bool(request_tokens_estimate) and not self._has_uncounted_content(messages),
             # Every place a limit travels in, as configured and as sent: the
             # next request starts from the configured ones again.
             "configured_output_limits": configured_limits,

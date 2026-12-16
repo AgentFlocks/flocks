@@ -418,7 +418,15 @@ def _find_yaml_file(name: str, *, include_project: bool = True, include_user: bo
 
     Search order follows API edit precedence, not full runtime scan order:
     user-level plugins first, then project-level plugins.
+
+    *name* is one directory or file name under a plugin root: a name holding
+    a separator, a drive or ``..`` (``../x``, ``..\\x`` on Windows) never names
+    an agent there, so update and delete cannot reach files outside the roots.
     """
+    from flocks.utils.paths import is_safe_path_segment
+
+    if not is_safe_path_segment(name):
+        return None
     search_roots: List[Path] = []
     if include_user:
         search_roots.append(_PLUGIN_AGENTS_DIR)

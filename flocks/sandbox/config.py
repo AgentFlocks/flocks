@@ -28,18 +28,45 @@ from .types import (
 )
 
 
-def resolve_sandbox_mode(mode: Optional[str] = None) -> SandboxMode:
+class SandboxConfigError(ValueError):
+    """A sandbox setting that cannot be understood.
+
+    Its message names the setting, never its value, so it can be logged.
+    """
+
+
+def resolve_sandbox_mode(mode: Any = None) -> SandboxMode:
     """
     解析 sandbox mode，统一为 off/on。
 
     兼容历史值:
     - all -> on
     - non-main -> on
+
+    省略（None）和空字符串是 off，布尔值 true / false 按 on / off。写了却认
+    不出的值（拼错的 on、数字、列表……）抛 SandboxConfigError，不当成 off：
+    需要沙箱的调用方把它当作“无法判定”，拒绝在主机上运行。
     """
-    normalized = (mode or "").strip().lower()
+    if mode is None:
+        return "off"
+    if isinstance(mode, bool):
+        return "on" if mode else "off"
+    if not isinstance(mode, str):
+        raise SandboxConfigError("Unsupported sandbox.mode: expected on or off")
+    normalized = mode.strip().lower()
     if normalized in ("on", "all", "non-main"):
         return "on"
-    return "off"
+    if normalized in ("", "off"):
+        return "off"
+    raise SandboxConfigError("Unsupported sandbox.mode: expected on or off")
+
+
+def _configured_mode(agent_sandbox: Dict[str, Any], global_sandbox: Dict[str, Any]) -> Any:
+    """The agent's own sandbox.mode when it sets one, else the global one."""
+    agent_mode = agent_sandbox.get("mode")
+    if agent_mode is None or (isinstance(agent_mode, str) and not agent_mode.strip()):
+        return global_sandbox.get("mode")
+    return agent_mode
 
 
 def resolve_sandbox_scope(
@@ -203,9 +230,7 @@ def resolve_sandbox_config_for_agent(
     )
 
     return SandboxConfig(
-        mode=resolve_sandbox_mode(
-            agent_sandbox.get("mode") or global_sandbox.get("mode", "off")
-        ),
+        mode=resolve_sandbox_mode(_configured_mode(agent_sandbox, global_sandbox)),
         scope=scope,
         workspace_access=(
             agent_sandbox.get("workspace_access")

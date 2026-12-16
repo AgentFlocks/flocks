@@ -38,6 +38,9 @@ class FeishuChannel(ChannelPlugin):
         self._webhook_chat_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._webhook_dedup_flush_tasks: dict[str, asyncio.Task] = {}
         self._webhook_dedup_warmed: set[str] = set()
+        # account_id -> error of each websocket account that is down now
+        self._failed_accounts: dict[str, str] = {}
+        self._websocket_account_count = 0
 
     def _get_webhook_chat_lock(self, chat_id: str) -> asyncio.Lock:
         if chat_id in self._webhook_chat_locks:
@@ -208,9 +211,36 @@ class FeishuChannel(ChannelPlugin):
             for account in list_account_configs(config, require_credentials=True)
             if account.get("connectionMode", "websocket") == "websocket"
         ]
+        self._failed_accounts.clear()
+        self._websocket_account_count = len(websocket_accounts)
         if websocket_accounts:
             from flocks.channel.builtin.feishu.monitor import start_websocket
-            await start_websocket(config, on_message, abort_event)
+            await start_websocket(
+                config, on_message, abort_event, on_account_state=self._on_account_state,
+            )
+
+    def _on_account_state(self, account_id: str, state: str, error: Optional[str]) -> None:
+        """Show on the channel status what one of several accounts went through."""
+        if state == "failed":
+            self._failed_accounts[account_id] = error or "connection failed"
+            self._status.error_count += 1
+        elif state == "retrying":
+            self._status.reconnect_count += 1
+        elif self._failed_accounts.pop(account_id, None) is None:
+            return
+        self._show_failed_accounts()
+
+    def _show_failed_accounts(self) -> None:
+        """Connected while any account is up, with the errors of those that are not."""
+        self._status.connected = len(self._failed_accounts) < self._websocket_account_count
+        self._status.last_error = "\n".join(
+            f"{account_id}: {error}" for account_id, error in self._failed_accounts.items()
+        ) or None
+
+    def mark_connected(self) -> None:
+        super().mark_connected()
+        if self._failed_accounts:
+            self._show_failed_accounts()
 
     async def _ensure_webhook_dedup_ready(self, account_id: str, dedup) -> None:
         if account_id not in self._webhook_dedup_warmed:

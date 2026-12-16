@@ -320,7 +320,9 @@ export interface WorkflowService {
   workflowName: string;
   serviceUrl: string;
   invokeUrl: string;
-  apiKey: string;
+  /** Left out for users who may not see it; apiKeyConfigured then says one is set. */
+  apiKey?: string;
+  apiKeyConfigured?: boolean;
   status: 'publishing' | 'running' | 'stopped' | 'error';
   publishedAt: number;
   containerName?: string;

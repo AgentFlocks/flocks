@@ -4,16 +4,18 @@ PTY routes - API endpoints for PTY session management
 Matches Flocks' ported src/server/routes/pty.ts
 """
 
+import asyncio
 import os
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel, Field
 
 from flocks.server.auth import apply_auth_for_request, clear_auth_context, require_admin
+from flocks.server.session_watch import close_when_session_ends, identity_of, session_to_watch
 from flocks.hooks.execution import execution_context_scope, execution_lifecycle_scope
 from flocks.identity import reset_current_subject, set_current_subject
 from flocks.utils.log import Log
-from flocks.pty.pty import Pty, PtyInfo, PtyLimitExceeded, CreateInput, UpdateInput, PtyStatus
+from flocks.pty.pty import Pty, PtyInfo, PtyInputRefused, PtyLimitExceeded, CreateInput, UpdateInput, PtyStatus
 from flocks.updater.deploy import declared_managed
 
 
@@ -180,6 +182,7 @@ async def connect_session(websocket: WebSocket, pty_id: str):
             subject = getattr(websocket.state, "subject", None)
             subject_token = set_current_subject(subject) if subject is not None else None
             handlers = None
+            watcher = None
             try:
                 extension_context = getattr(websocket.state, "extension_context", None)
                 with execution_context_scope(extension_context):
@@ -205,25 +208,45 @@ async def connect_session(websocket: WebSocket, pty_id: str):
 
                     await websocket.accept()
 
+                    # The terminal ends with the browser session that opened it, or
+                    # once the account is no longer the administrator it was. Input
+                    # is written only until then: checked when it is read and again
+                    # at the write, after any policy decision it waited for.
+                    session_ended = asyncio.Event()
                     handlers = await Pty.connect(
                         pty_id,
                         websocket,
                         use_action_lifecycle=managed,
+                        still_allowed=lambda: not session_ended.is_set(),
                     )
                     if not handlers:
                         await websocket.close(code=4004, reason="Session not found")
                         return
 
+                    session_id = session_to_watch(websocket, _user)
+                    if session_id:
+                        watcher = asyncio.create_task(close_when_session_ends(
+                            websocket, session_id, identity=identity_of(_user), ended=session_ended,
+                        ))
+
                     while True:
                         try:
                             data = await websocket.receive_text()
+                            if session_ended.is_set():
+                                # Input read after the session ended is not the terminal's.
+                                break
                             await handlers["onMessage"](data)
                         except WebSocketDisconnect:
+                            break
+                        except PtyInputRefused:
+                            # The session ended while the input waited on a policy decision.
                             break
                         except Exception as exc:
                             log.error("pty.ws.error", {"id": pty_id, "error": str(exc)})
                             break
             finally:
+                if watcher is not None:
+                    watcher.cancel()
                 if handlers is not None:
                     handlers["onClose"]()
                 if subject_token is not None:

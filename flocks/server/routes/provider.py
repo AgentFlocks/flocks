@@ -147,8 +147,8 @@ def _load_api_service_metadata_data(provider_id: str) -> Optional[Dict[str, Any]
     if isinstance(config_data, dict):
         merged.update(config_data)
 
-    meta_file = api_service_schema_helpers._LEGACY_METADATA_DIR / f"{provider_id}.json"
-    if meta_file.is_file():
+    meta_file = api_service_schema_helpers.legacy_metadata_file(provider_id)
+    if meta_file is not None and meta_file.is_file():
         with open(meta_file, "r", encoding="utf-8") as f:
             metadata_data = api_service_schema_helpers.json.load(f)
         if isinstance(metadata_data, dict):
@@ -181,8 +181,8 @@ def _provider_yaml_cache_key(provider_id: str) -> tuple[str, int]:
 
 
 def _legacy_metadata_cache_key(provider_id: str) -> tuple[str, int]:
-    meta_file = api_service_schema_helpers._LEGACY_METADATA_DIR / f"{provider_id}.json"
-    if not meta_file.is_file():
+    meta_file = api_service_schema_helpers.legacy_metadata_file(provider_id)
+    if meta_file is None or not meta_file.is_file():
         return "", 0
     try:
         return str(meta_file), meta_file.stat().st_mtime_ns
@@ -259,8 +259,8 @@ def _load_api_service_summary_metadata_data(provider_id: str) -> Optional[Dict[s
     if isinstance(config_data, dict):
         merged.update(config_data)
 
-    meta_file = api_service_schema_helpers._LEGACY_METADATA_DIR / f"{provider_id}.json"
-    if meta_file.is_file():
+    meta_file = api_service_schema_helpers.legacy_metadata_file(provider_id)
+    if meta_file is not None and meta_file.is_file():
         with open(meta_file, "r", encoding="utf-8") as f:
             metadata_data = api_service_schema_helpers.json.load(f)
         if isinstance(metadata_data, dict):
@@ -2197,14 +2197,16 @@ async def set_provider_credentials(
                 and raw_provider.get("model_sync") != "manual"
                 and provider_id in _THREATBOOK_LLM_PROVIDER_IDS
             ):
-                from flocks.provider.model_catalog import get_provider_model_definitions
+                from flocks.provider.model_catalog import get_provider_model_definitions, set_new_model_default
 
-                existing_models = raw_provider.get("models") or {}
-                models = dict(existing_models)
-                for model in get_provider_model_definitions(provider_id):
-                    models.setdefault(model.id, {"name": model.name})
-                if models != existing_models:
-                    ConfigWriter.update_provider_field(provider_id, "models", models)
+                models = dict(raw_provider.get("models") or {})
+                raw_provider["models"] = models
+                missing = [m for m in get_provider_model_definitions(provider_id) if m.id not in models]
+                for model in missing:
+                    models[model.id] = {"name": model.name}
+                    set_new_model_default(provider_id, raw_provider, model.id)
+                if missing:
+                    ConfigWriter.add_provider(provider_id, raw_provider)
             # Provider already exists — update base_url and name if provided
             if request.base_url is not None:
                 ConfigWriter.update_provider_field(
@@ -2258,6 +2260,9 @@ async def set_provider_credentials(
                     if sdk_provider:
                         for m in sdk_provider.get_models():
                             models[m.id] = {"name": m.name}
+                            window = getattr(getattr(m, "capabilities", None), "context_window", None)
+                            if isinstance(window, int) and window > 0:
+                                models[m.id]["context_window"] = window
                 except Exception:
                     pass
 
@@ -2286,6 +2291,10 @@ async def set_provider_credentials(
                 models = {}
                 config_dict["models"] = {}
                 config_dict["model_sync"] = "manual"
+            from flocks.provider.model_catalog import set_new_model_default
+
+            for model_id in models:
+                set_new_model_default(provider_id, config_dict, model_id)
             if request.provider_name:
                 config_dict["name"] = request.provider_name
             if tls_updates is not None:

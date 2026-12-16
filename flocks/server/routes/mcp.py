@@ -9,7 +9,6 @@ MCP state is instance-scoped for project isolation.
 
 import asyncio
 import copy
-import re
 from typing import Dict, Optional, List, Any
 from urllib.parse import parse_qs, urlparse
 
@@ -37,6 +36,8 @@ from flocks.mcp.installer import preflight_install, preflight_uninstall
 from flocks.mcp.utils import (
     LOCAL_MCP_TYPES,
     REMOTE_MCP_TYPES,
+    mcp_server_name_error,
+    remote_mcp_url_error,
     extract_api_key_from_mcp_url,
     extract_auth_value_from_mcp_config,
     extract_sensitive_headers_from_mcp_config,
@@ -65,11 +66,6 @@ from flocks.utils.log import Log
 router = APIRouter()
 log = Log.create(service="routes.mcp")
 
-# Server names become flocks.json keys and YAML file stems under
-# ``~/.flocks/plugins/tools/mcp``; keep them to a safe identifier charset so a
-# name like ``../../evil`` can never escape that directory.
-_MCP_NAME_MAX_LENGTH = 128
-_MCP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MCP_TYPE_REQUIRED_MESSAGE = (
     "MCP config field 'type' is required (one of: stdio, local, remote, sse)"
 )
@@ -77,65 +73,18 @@ _MCP_TYPE_REQUIRED_MESSAGE = (
 
 def _validate_mcp_server_name(name: str) -> str:
     """Return the stripped name or raise HTTP 400 for unsafe / oversized names."""
-    candidate = (name or "").strip()
-    if not candidate:
-        raise HTTPException(status_code=400, detail="MCP server name must not be empty")
-    if len(candidate) > _MCP_NAME_MAX_LENGTH:
-        raise HTTPException(
-            status_code=400,
-            detail=f"MCP server name too long (max {_MCP_NAME_MAX_LENGTH} characters)",
-        )
-    if not _MCP_NAME_PATTERN.match(candidate) or ".." in candidate:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Invalid MCP server name: only letters, digits, '.', '_' and '-' are "
-                "allowed and it must start with a letter or digit"
-            ),
-        )
-    return candidate
+    error = mcp_server_name_error(name)
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    return name.strip()
 
 
 def _config_type_missing(config: Dict[str, Any]) -> bool:
     return not str(config.get("type", "") or "").strip()
 
 
-def _remote_mcp_url_error(config: Dict[str, Any]) -> Optional[str]:
-    """Reject remote MCP URLs that are not http(s) or point at link-local /
-    cloud-metadata addresses (SSRF surface). Loopback stays allowed because
-    local MCP servers commonly listen on 127.0.0.1.
-    """
-    if config.get("type") not in REMOTE_MCP_TYPES:
-        return None
-    raw_url = str(config.get("url", "") or "").strip()
-    if not raw_url:
-        return None
-    from urllib.parse import urlparse
-    import ipaddress
-    import socket
-
-    parsed = urlparse(raw_url)
-    if parsed.scheme.lower() not in ("http", "https"):
-        return "MCP server url must use http:// or https://"
-    host = parsed.hostname
-    if not host:
-        return "MCP server url is missing a host"
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or 80, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return None  # unresolvable: let the connect attempt report the real error
-    for info in infos:
-        ip_text = info[4][0].split("%", 1)[0]
-        try:
-            ip = ipaddress.ip_address(ip_text)
-        except ValueError:
-            continue
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            return (
-                f"MCP server url resolves to a link-local/reserved address ({ip_text}); "
-                "metadata and link-local targets are not allowed"
-            )
-    return None
+# Shared with the flocks_mcp tool (flocks.mcp.utils).
+_remote_mcp_url_error = remote_mcp_url_error
 
 
 def _read_stored_mcp_group(value: Any) -> Optional[str]:
@@ -376,10 +325,13 @@ async def add_mcp_server(request: McpAddRequest, _admin: object = Depends(requir
         # Extract any API key embedded in the URL and move it to .secret.json.
         # The URL is rewritten to use a {secret:...} reference so that the
         # plain-text credential is never written to flocks.json.
-        clean_config = _prepare_mcp_config_for_save(request.name, request.config)
-        url_error = _remote_mcp_url_error(clean_config)
+        # Checked before any credential is moved into SecretManager: a
+        # refused URL must not overwrite the stored secret of a server of
+        # the same name.
+        url_error = await asyncio.to_thread(_remote_mcp_url_error, normalize_mcp_config(request.config), for_save=True)
         if url_error:
             raise HTTPException(status_code=400, detail=url_error)
+        clean_config = _prepare_mcp_config_for_save(request.name, request.config)
 
         if should_skip_connect_on_add(clean_config):
             _persist_mcp_server_config(request.name, clean_config)
@@ -488,7 +440,7 @@ async def test_mcp_connection(
         return {"success": False, "message": _MCP_TYPE_REQUIRED_MESSAGE}
     try:
         normalized_config = normalize_mcp_config(request.config)
-        url_error = _remote_mcp_url_error(normalized_config)
+        url_error = await asyncio.to_thread(_remote_mcp_url_error, normalized_config)
         if url_error:
             return {"success": False, "message": url_error}
         success = await MCP.connect(temp_name, normalized_config)
@@ -686,7 +638,7 @@ async def test_existing_mcp_connection(
         merged_config = dict(base_config)
         merged_config.update(normalize_mcp_config(request.config))
         merged_config = restore_masked_mcp_config_secrets(base_config, merged_config)
-        url_error = _remote_mcp_url_error(merged_config)
+        url_error = await asyncio.to_thread(_remote_mcp_url_error, merged_config)
         if url_error:
             return {"success": False, "message": url_error}
 
@@ -828,10 +780,11 @@ async def update_mcp_server(
         updated_config = restore_masked_mcp_config_secrets(
             existing_config, updated_config
         )
-        clean_config = _prepare_mcp_config_for_save(name, updated_config)
-        url_error = _remote_mcp_url_error(clean_config)
+        # Checked before any credential is moved into SecretManager (see add).
+        url_error = await asyncio.to_thread(_remote_mcp_url_error, updated_config, for_save=True)
         if url_error:
             raise HTTPException(status_code=400, detail=url_error)
+        clean_config = _prepare_mcp_config_for_save(name, updated_config)
         _persist_mcp_server_config(name, clean_config)
 
         status = await MCP.status()

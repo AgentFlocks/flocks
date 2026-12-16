@@ -424,7 +424,11 @@ async def test_tool_context_carries_abort_event_execution_mode_and_model():
 
 @pytest.mark.asyncio
 async def test_sandbox_meta_only_for_sandboxed_tools():
-    """SES-0505: non-sandbox tools only get the policy metadata, bash also gets the container extra."""
+    """SES-0505: non-sandbox tools only get the policy metadata, bash also gets the container extra.
+
+    (grep was the example of a non-sandbox tool; it resolves its paths in the
+    sandbox workspace now, so a tool without file access stands in for it.)
+    """
     proc = _make_processor()
     runtime = MagicMock()
     runtime.sandboxed = True

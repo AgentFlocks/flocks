@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { Bot, Home, Shield } from 'lucide-react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -86,5 +86,54 @@ describe('header module ordering from dev', () => {
     localStorage.setItem(storageKey, JSON.stringify(['scene-management', 'agent-workshop', 'agent']));
     fireEvent(window, new StorageEvent('storage', { key: storageKey }));
     expect(order(view.container)).toEqual(['scene-management', 'agent-workshop', 'agent', 'scene:sample']);
+  });
+});
+
+describe('header module tabs that do not all fit', () => {
+  beforeEach(() => localStorage.clear());
+
+  /** The tab strip, laid out `scrollWidth` wide in `clientWidth` of room, scrolled to `scrollLeft`. */
+  function strip(scrollWidth: number, clientWidth: number, scrollLeft = 0) {
+    const nav = within(render(navigation()).container).getByRole('navigation', { name: 'modules' });
+    let left = scrollLeft;
+    Object.defineProperty(nav, 'scrollWidth', { configurable: true, value: scrollWidth });
+    Object.defineProperty(nav, 'clientWidth', { configurable: true, value: clientWidth });
+    Object.defineProperty(nav, 'scrollLeft', { configurable: true, get: () => left, set: (value: number) => { left = value; } });
+    return nav;
+  }
+
+  it('moves along the tabs with a vertical mouse wheel', () => {
+    const nav = strip(900, 400);
+    expect(fireEvent.wheel(nav, { deltaY: 120 })).toBe(false);
+    expect(nav.scrollLeft).toBe(120);
+    expect(fireEvent.wheel(nav, { deltaY: 3, deltaMode: 1 })).toBe(false);
+    expect(nav.scrollLeft).toBe(240);
+    expect(fireEvent.wheel(nav, { deltaY: 1000 })).toBe(false);
+    expect(nav.scrollLeft).toBe(500);
+    expect(fireEvent.wheel(nav, { deltaY: -50 })).toBe(false);
+    expect(nav.scrollLeft).toBe(450);
+  });
+
+  it('leaves the wheel alone when the tabs fit, at the end, sideways or zooming', () => {
+    expect(fireEvent.wheel(strip(400, 400), { deltaY: 120 })).toBe(true);
+    const nav = strip(900, 400, 500);
+    expect(fireEvent.wheel(nav, { deltaY: 120 })).toBe(true);
+    expect(fireEvent.wheel(nav, { deltaX: -80, deltaY: 10 })).toBe(true);
+    expect(fireEvent.wheel(nav, { deltaY: -120, ctrlKey: true })).toBe(true);
+    expect(nav.scrollLeft).toBe(500);
+  });
+
+  it('leaves Shift+wheel to the browser, which turns it sideways itself', () => {
+    const nav = strip(900, 400, 100);
+    expect(fireEvent.wheel(nav, { deltaX: 0, deltaY: 120, shiftKey: true })).toBe(true);
+    expect(nav.scrollLeft).toBe(100);
+    expect(fireEvent.wheel(nav, { deltaX: 0, deltaY: 120 })).toBe(false);
+    expect(nav.scrollLeft).toBe(220);
+  });
+
+  it('shows a scrollbar under the tabs instead of hiding it', () => {
+    const nav = strip(900, 400);
+    expect(nav).toHaveClass('module-tabs-scrollbar', 'overflow-x-auto');
+    expect(nav.className).not.toContain('scrollbar-width:none');
   });
 });

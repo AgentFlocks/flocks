@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
 
+from flocks.plugin_access import guards as plugin_access_guards
 from flocks.server.auth import require_admin
 from flocks.server.config_mutation import serialized_config_mutation
 from flocks.server.routes._timing import log_route_timing
@@ -243,6 +244,13 @@ def _tool_summary_cache_current_key() -> tuple[Any, ...]:
 # Internal sentinels: registered so the runtime can name them, but not tools a
 # user lists, groups or enables (catalogs and callable schemas skip them too).
 _INTERNAL_TOOL_NAMES = frozenset({"invalid", "_noop"})
+
+
+async def _hidden_tool_names() -> set[str]:
+    """Tools of plugins the signed-in user may not see (plugin rules; empty when they are off)."""
+    from flocks.plugin_access.guards import hidden_tool_names
+
+    return await hidden_tool_names()
 
 
 def _get_tool_summary_items() -> List[ToolListIndexItem]:
@@ -742,7 +750,10 @@ async def _attach_session_sandbox(ctx: ToolContext, *, tool_name: str, session_i
         sandbox_config = resolve_sandbox_config_for_agent(config_data, agent_id) if runtime.sandboxed else None
         allowed = not runtime.sandboxed or await may_act_as(agent_id, get_current_auth_user())
     except Exception as exc:
-        log.warn("tool.execute.sandbox_unresolved", {"tool": tool_name, "session": session_id, "error": str(exc)})
+        from flocks.sandbox.tool_context import sandbox_failure_log
+
+        # Not the message: a configuration error can quote configuration values.
+        log.warn("tool.execute.sandbox_unresolved", {"tool": tool_name, "session": session_id, **sandbox_failure_log(exc)})
         return refusal(
             "Whether this session runs in a sandbox could not be determined; the tool was not run. "
             f"({type(exc).__name__})"
@@ -807,8 +818,12 @@ async def _execute_with_http_context(
         refused = await _attach_session_sandbox(ctx, tool_name=tool_name, session_id=validated_session_id)
         if refused is not None:
             return refused
+    from flocks.plugin_access.hook import scoped as plugin_access_scoped
+
     try:
-        result = await ToolRegistry.execute(tool_name=tool_name, ctx=ctx, **params)
+        # A call made over HTTP is the caller's own: it borrows no agent's or workflow's plugins (S3).
+        with plugin_access_scoped({"direct": True}):
+            result = await ToolRegistry.execute(tool_name=tool_name, ctx=ctx, **params)
     except (DeniedError, PermissionError) as exc:
         raise _permission_denied_http_error(exc) from exc
     denied = ctx.extra.get(_HTTP_PERMISSION_DENIED_KEY) or {}
@@ -1058,7 +1073,12 @@ async def list_tools(
     
     tools = ToolRegistry.list_tools(category=cat_filter)
     services = _ServiceLookup()
-    result = [_build_tool_response(t, services=services) for t in tools if t.name not in _INTERNAL_TOOL_NAMES]
+    hidden = await _hidden_tool_names()
+    result = [
+        _build_tool_response(t, services=services)
+        for t in tools
+        if t.name not in _INTERNAL_TOOL_NAMES and t.name not in hidden
+    ]
     
     # Apply source filter if specified
     if source:
@@ -1107,6 +1127,9 @@ async def list_tools_page(
     query = (q or "").strip().lower()
 
     all_items = _get_tool_summary_items()
+    hidden = await _hidden_tool_names()
+    if hidden:
+        all_items = [item for item in all_items if item.name not in hidden]
 
     try:
         group_filter = normalize_tool_group(group)
@@ -1185,7 +1208,7 @@ async def get_tool(tool_name: str):
     ToolRegistry.init()
     
     tool = ToolRegistry.get(tool_name)
-    if not tool:
+    if not tool or tool_name in await _hidden_tool_names():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Tool not found: {tool_name}"
@@ -1800,6 +1823,8 @@ async def create_tool(request: CreateToolRequest, _admin: object = Depends(requi
         log.warning("tool.create.invalid_definition", {"error": str(e), "name": request.name})
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid tool definition: {e}")
 
+    # A tool of its own, or the first of its provider's directory, is a new plugin.
+    new_plugin = plugin_access_guards.new_tool_plugin(target_path)
     try:
         yaml_path = create_yaml_tool(data, provider=request.provider, tool_type=TOOL_TYPE_API)
     except ValueError as e:
@@ -1809,6 +1834,10 @@ async def create_tool(request: CreateToolRequest, _admin: object = Depends(requi
     except Exception as e:
         log.error("tool.create.error", {"error": str(e)})
         raise HTTPException(status_code=500, detail=str(e))
+    if new_plugin is not None:
+        # Who may use it follows the install policy, as for a plugin from the hub;
+        # a tool added to a plugin already there keeps that plugin's rule.
+        await plugin_access_guards.installed("tool", new_plugin, install_path=str(yaml_path))
 
     try:
         tool = yaml_to_tool(data, yaml_path)
@@ -1953,6 +1982,10 @@ async def delete_tool(name: str, _admin: object = Depends(require_admin)):
     from flocks.tool.tool_loader import delete_yaml_tool, delete_python_tool, find_yaml_tool
 
     ToolRegistry.init()
+    # The plugin the tool belongs to (a provider holds several), read while the tool is there.
+    from flocks.plugin_access import resolve as plugin_access_resolve
+
+    plugin = plugin_access_resolve.tool_plugins().get(name)
 
     deleted = False
     if find_yaml_tool(name):
@@ -1973,6 +2006,8 @@ async def delete_tool(name: str, _admin: object = Depends(require_admin)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Plugin tool not found: {name}",
         )
+    if plugin is not None and plugin.type == "tool":
+        await plugin_access_guards.forget_tool_plugin_if_gone(plugin.id)
 
     # The file deletion is already committed at this point. Keep the Hub
     # installation record consistent even when the in-memory refresh fails.

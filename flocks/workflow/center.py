@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
 import signal
 import socket
 import sys
@@ -1308,12 +1309,15 @@ async def _publish_workflow_docker(
             )
         else:
             install_cmd = f"{uv_bootstrap_cmd} && uv pip install --system /app"
+        # A shell runs this line: every value that comes from the workflow is
+        # quoted, so an id such as ``a;id`` stays one argument instead of a
+        # second command.
         service_cmd = (
             f"{install_cmd} && "
             "python -m flocks.workflow.service_runtime "
-            f"--workflow /runtime/{release_snapshot_file.name} "
-            f"--workflow-id {workflow_id} "
-            f"--release-id {release_id} "
+            f"--workflow {shlex.quote(f'/runtime/{release_snapshot_file.name}')} "
+            f"--workflow-id {shlex.quote(str(workflow_id))} "
+            f"--release-id {shlex.quote(str(release_id))} "
             "--host 0.0.0.0 "
             f"--port {_SERVICE_CONTAINER_PORT}"
         )

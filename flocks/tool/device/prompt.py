@@ -8,7 +8,7 @@ multiple instances of the same device type are connected.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 
 from flocks.utils.log import Log
 
@@ -18,10 +18,11 @@ from .store import list_all_device_tool_settings, list_devices, list_groups
 log = Log.create(service="tool.device.prompt")
 
 
-async def build_device_manage_list_section() -> Optional[str]:
+async def build_device_manage_list_section(hidden_tools: Collection[str] = ()) -> Optional[str]:
     """Return a Markdown block describing the device inventory.
 
     Returns None when no devices are registered, so the caller can skip injection.
+    *hidden_tools* are left out: the caller's user may not see their plugin.
 
     Tool descriptions are deduplicated globally: when multiple devices of the
     same type are connected, the per-tool description and action list appear
@@ -50,7 +51,7 @@ async def build_device_manage_list_section() -> Optional[str]:
         log.warn("tool.device.prompt.per_device_load_failed", {"error": str(exc)})
         per_device_overrides = {}
 
-    tool_map = _build_tool_map()
+    tool_map = _build_tool_map(hidden_tools)
     group_map: Dict[str, DeviceGroup] = {g.id: g for g in groups}
 
     by_group: Dict[str, List[DeviceIntegration]] = {}
@@ -98,7 +99,8 @@ async def build_device_manage_list_section() -> Optional[str]:
                 # Show per-device disabled tools so the Agent knows not to call them.
                 overrides = per_device_overrides.get(d.id, {})
                 disabled_tools = sorted(
-                    name for name, enabled in overrides.items() if not enabled
+                    name for name, enabled in overrides.items()
+                    if not enabled and name not in hidden_tools
                 )
                 if disabled_tools:
                     lines.append(
@@ -143,7 +145,7 @@ async def build_device_manage_list_section() -> Optional[str]:
     return "\n".join(lines)
 
 
-def _build_tool_map() -> Dict[str, List[Dict[str, Any]]]:
+def _build_tool_map(hidden_tools: Collection[str] = ()) -> Dict[str, List[Dict[str, Any]]]:
     """Return {storage_key: [tool_meta_dict, ...]} from the live ToolRegistry.
 
     Only ``source == "device"`` tools are included; intelligence/cloud API
@@ -163,7 +165,7 @@ def _build_tool_map() -> Dict[str, List[Dict[str, Any]]]:
         from flocks.tool.registry import ToolRegistry
 
         for tool in ToolRegistry.list_tools():
-            if not tool.provider or not tool.enabled:
+            if not tool.provider or not tool.enabled or tool.name in hidden_tools:
                 continue
             # Only include device-type tools; intelligence/cloud API tools
             # (fofa, virustotal, …) live in tools/api/ and are source='api'.

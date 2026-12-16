@@ -158,6 +158,7 @@
     "driverDocker": "Docker",
     "showKey": "显示",
     "hideKey": "隐藏",
+    "keyWithheld": "已配置，你没有查看权限",
     "quickCall": "快速调用（curl）",
     "restartService": "重启服务",
     "restarting": "重启中...",

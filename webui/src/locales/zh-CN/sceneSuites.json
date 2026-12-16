@@ -1,7 +1,7 @@
 {
   "title": "场景管理",
   "subtitle": "管理和配置场景套件",
-  "pinHint": "点顶部导航末尾的「+」，把常用场景放到顶部",
+  "pinHint": "点顶部导航末尾的「+ 添加场景」，把常用场景放到顶部",
   "searchPlaceholder": "搜索场景...",
   "source": {
     "all": "全部",
@@ -148,6 +148,7 @@
     "enabled": "已启用 {{name}}",
     "disabled": "已停用 {{name}}",
     "actionFailed": "操作失败",
+    "busy": "{{name}} 有另一项操作正在进行，这次没有开始",
     "groupFailed": "分组操作失败",
     "useFailed": "无法打开场景"
   },
@@ -256,6 +257,7 @@
     "success": "成功",
     "failed": "失败",
     "cancelled": "已取消",
+    "busy": "未开始",
     "installSuccess": "安装成功",
     "updateSuccess": "更新成功",
     "uninstallSuccess": "卸载成功",

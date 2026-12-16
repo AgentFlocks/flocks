@@ -512,6 +512,11 @@ class Agent:
             available_skills,
             available_workflows,
         )
+        # Plugin rules rebuild these prompts for a user who may not use some
+        # of what they list (flocks.plugin_access.runtime.agent_prompt).
+        from flocks.plugin_access.runtime import remember_prompt_inputs
+
+        remember_prompt_inputs(available_agents, categorized_tools, available_skills, available_workflows)
 
         # Merge runtime-registered custom agents -- except over a managed name,
         # which no in-process registration may take over either.

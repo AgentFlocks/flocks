@@ -94,6 +94,31 @@ def load_jsonc(text: str) -> Any:
     return json.loads(cleaned)
 
 
+def _read_secrets(path: Path) -> tuple[dict, bool]:
+    """.secret.json with its sealed values opened; True when some did not open.
+
+    A sealed value opens through the edition's codec (the enterprise core): the
+    runtime is imported for it only when there is one to open.
+    """
+    secrets = _read_json(path)
+    sealed = [value for value in secrets.values() if isinstance(value, str) and value.startswith("enc:v1:")]
+    if not sealed:
+        return secrets, False
+    try:
+        from flocks.security.sealed import open_values
+
+        opened = open_values(sealed)
+    except Exception:  # noqa: BLE001 - the runtime is what may not import
+        opened = {}
+    out = {
+        key: (opened.get(value) if isinstance(value, str) and value in sealed else value)
+        for key, value in secrets.items()
+    }
+    return {key: value for key, value in out.items() if value is not None}, any(
+        opened.get(value) is None for value in sealed
+    )
+
+
 def _read_json(path: Path, *, jsonc: bool = False) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
@@ -116,6 +141,23 @@ def _config(config_dir: Path) -> dict:
         if path.is_file():
             return _read_json(path, jsonc=True)
     return {}
+
+
+def _unreadable_config(config_dir: Path) -> str:
+    """Why the configuration the model is named in cannot be read, or ``""``: a broken
+    flocks.json is itself a reason the service does not start."""
+    for name in CONFIG_FILE_NAMES:
+        path = config_dir / name
+        if not path.is_file():
+            continue
+        try:
+            data = load_jsonc(path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            return f"{name} 读不了（{exc.strerror or exc}）"
+        except ValueError as exc:
+            return f"{name} 解析不了（{exc}）"
+        return "" if isinstance(data, dict) else f"{name} 不是一个 JSON 对象"
+    return ""
 
 
 def _resolve_refs(value: str, secrets: dict, env) -> str:
@@ -156,7 +198,7 @@ def resolve_endpoint(config_dir: Path, environ: Optional[dict] = None) -> ModelE
         return ModelEndpoint(provider or "custom", model, api, explicit_url.rstrip("/"), explicit_key)
 
     config = _config(config_dir)
-    secrets = _read_json(config_dir / ".secret.json")
+    secrets, unopened = _read_secrets(config_dir / ".secret.json")
     catalog = _catalog()
     providers = config.get("provider") if isinstance(config.get("provider"), dict) else {}
 
@@ -177,6 +219,12 @@ def resolve_endpoint(config_dir: Path, environ: Optional[dict] = None) -> ModelE
         if isinstance(models, dict) and models:
             candidates.append((provider_id, next(iter(models))))
     if not candidates:
+        broken = _unreadable_config(config_dir)
+        if broken:
+            raise ModelUnavailable(
+                f"{broken}，读不到配好的模型：先改正这个文件，或者设置 FLOCKS_DOCTOR_MODEL、"
+                "FLOCKS_DOCTOR_BASE_URL、FLOCKS_DOCTOR_API_KEY 指一个 OpenAI 兼容的接口再运行"
+            )
         raise ModelUnavailable(
             "这份安装还没有配模型：在页面的「模型」里配一个默认模型；或者设置 FLOCKS_DOCTOR_MODEL、"
             "FLOCKS_DOCTOR_BASE_URL、FLOCKS_DOCTOR_API_KEY 指一个 OpenAI 兼容的接口"
@@ -206,7 +254,10 @@ def resolve_endpoint(config_dir: Path, environ: Optional[dict] = None) -> ModelE
                     key = env[name]
                     break
         if not base_url or not key:
-            problems.append(f"{provider_id} 缺{'接口地址' if not base_url else '密钥'}")
+            missing = "接口地址" if not base_url else "密钥"
+            if key == "" and unopened:
+                missing += "（密钥加密存放，企业版核心没在跑时解不开）"
+            problems.append(f"{provider_id} 缺{missing}")
             continue
         return ModelEndpoint(provider_id, model, api, base_url, key)
     raise ModelUnavailable(

@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Literal, Optional, Union
 
 from flocks.config.config import Config
+from flocks.sandbox.config import resolve_sandbox_mode
 from flocks.sandbox.context import resolve_sandbox_context
 from ._async_runtime import DEFAULT_LLM_MAX_CONCURRENCY, configure_llm_concurrency
 from .errors import FlocksWorkflowError, RunCancelledError, RunTimeoutError, WorkflowValidationError
@@ -37,7 +38,6 @@ from .logging_config import setup_workflow_logging
 _logger = logging.getLogger("flocks.workflow.runner")
 
 
-_SANDBOX_MODE_ON_VALUES = {"on", "all", "non-main"}
 
 # ---------------------------------------------------------------------------
 # Config cache – avoids spawning a new event-loop (and its self-pipe FDs) on
@@ -70,6 +70,15 @@ def _run_coro_sync(coro):
         return future.result()
 
 
+class _ConfigUnavailable(dict):
+    """An empty configuration standing in for one that could not be read.
+
+    Callers that only read optional settings use it as the empty mapping it
+    is; one deciding where code may run tells it apart from a configuration
+    that really sets nothing.
+    """
+
+
 def _load_config_data() -> Dict[str, Any]:
     """Load merged config data with a short-lived TTL cache.
 
@@ -89,8 +98,10 @@ def _load_config_data() -> Dict[str, Any]:
     try:
         cfg = _run_coro_sync(Config.get())
     except Exception as exc:
-        _logger.debug("workflow runtime: failed to load config: %s", exc)
+        _logger.debug("workflow runtime: failed to load config (%s)", type(exc).__name__)
         with _config_cache_lock:
+            if not _config_cache:
+                return _ConfigUnavailable()
             return dict(_config_cache)
 
     result: Dict[str, Any] = {}
@@ -100,7 +111,9 @@ def _load_config_data() -> Dict[str, Any]:
             if isinstance(dumped, dict):
                 result = dumped
         except Exception as exc:
-            _logger.debug("workflow runtime: failed to dump config: %s", exc)
+            # Not cached, and not an empty configuration: the next call tries again.
+            _logger.debug("workflow runtime: failed to dump config (%s)", type(exc).__name__)
+            return _ConfigUnavailable()
 
     with _config_cache_lock:
         _config_cache = result
@@ -135,20 +148,27 @@ def _apply_workflow_llm_concurrency() -> int:
 
 
 def _resolve_workflow_runtime_preference(tool_context: Optional[Any]) -> Literal["sandbox", "host"]:
-    """Resolve workflow runtime preference only from sandbox.mode."""
+    """Resolve workflow runtime preference only from the global sandbox.mode.
+
+    Omitted, empty or off runs on the host; on runs in the sandbox. When the
+    mode cannot be told -- a value that is not understood, a malformed
+    ``sandbox`` section, a configuration that cannot be read -- the sandbox is
+    required, and missing it refuses the run instead of using the host.
+    """
     _ = tool_context
     config_data = _load_config_data()
-    sandbox_cfg = config_data.get("sandbox") or {}
-    if isinstance(sandbox_cfg, dict):
-        mode = sandbox_cfg.get("mode")
-        if isinstance(mode, str):
-            normalized_mode = mode.strip().lower()
-            if normalized_mode in _SANDBOX_MODE_ON_VALUES:
-                return "sandbox"  # type: ignore[return-value]
-            if normalized_mode == "off":
-                return "host"  # type: ignore[return-value]
-    # sandbox.mode omitted: default to host for explicitness and consistency.
-    return "host"  # type: ignore[return-value]
+    if isinstance(config_data, _ConfigUnavailable):
+        return "sandbox"  # type: ignore[return-value]
+    sandbox_cfg = config_data.get("sandbox")
+    if sandbox_cfg is None:
+        return "host"  # type: ignore[return-value]
+    if not isinstance(sandbox_cfg, dict):
+        return "sandbox"  # type: ignore[return-value]
+    try:
+        mode = resolve_sandbox_mode(sandbox_cfg.get("mode"))
+    except ValueError:
+        return "sandbox"  # type: ignore[return-value]
+    return "sandbox" if mode == "on" else "host"  # type: ignore[return-value]
 
 
 def _resolve_workflow_node_timeout(
@@ -223,7 +243,9 @@ def _resolve_sandbox_payload_from_config(tool_context: Optional[Any]) -> Optiona
             )
         )
     except Exception as exc:
-        _logger.warning("workflow runtime: failed to resolve sandbox context: %s", exc)
+        from flocks.sandbox.tool_context import sandbox_failure_log
+
+        _logger.warning("workflow runtime: failed to resolve sandbox context: %s", sandbox_failure_log(exc))
         return None
 
     if sandbox_ctx is None:

@@ -554,6 +554,17 @@ class BackgroundManager:
             cancelled += self.cancel(task_id=tid)
         return cancelled
 
+    def unfinished_by_parent_session_id(self, parent_session_id: str) -> set[asyncio.Task]:
+        """The asyncio tasks of a parent session's runs that have not ended.
+
+        A cancelled run is among them until it has written its receipt to the
+        parent session.
+        """
+        return {
+            self._task_handles[t.id] for t in self._tasks.values()
+            if t.parent_session_id == parent_session_id and t.id in self._task_handles
+        }
+
     def _build_activity_callbacks(self, task: BackgroundTask):
         """构建带活跃时间更新的 LoopCallbacks，用于不活跃超时检测。"""
         from flocks.session.session_loop import LoopCallbacks
@@ -845,3 +856,12 @@ def cancel_background_runs_for_parent(parent_session_id: str) -> int:
         manager.cancel_by_parent_session_id(parent_session_id)
         for manager in all_background_managers()
     )
+
+
+def unfinished_background_runs_for_parent(parent_session_id: str) -> set[asyncio.Task]:
+    """The asyncio tasks of the background runs a session spawned that have not ended."""
+    return {
+        handle
+        for manager in all_background_managers()
+        for handle in manager.unfinished_by_parent_session_id(parent_session_id)
+    }

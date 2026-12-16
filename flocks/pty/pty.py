@@ -31,6 +31,11 @@ DEFAULT_MAX_SESSIONS = 32
 MAX_SESSIONS_ENV = "FLOCKS_PTY_MAX_SESSIONS"
 
 
+
+class PtyInputRefused(Exception):
+    """An input not written: the connection it came through may no longer write
+    (the browser session behind it ended while the input waited)."""
+
 class PtyLimitExceeded(RuntimeError):
     """Raised when creating a PTY would exceed the running-session cap."""
 
@@ -496,10 +501,23 @@ class Pty:
         data: str,
         *,
         use_action_lifecycle: bool = True,
+        still_allowed: Optional[Callable[[], bool]] = None,
     ) -> None:
-        """Write terminal bytes, optionally applying execution policy hooks."""
+        """Write terminal bytes, optionally applying execution policy hooks.
+
+        ``still_allowed`` is asked at the moment of writing, after any policy
+        decision: an input whose connection lost its session meanwhile is not
+        written.
+        """
+        async def _write(text: str) -> None:
+            if still_allowed is not None and not still_allowed():
+                # Raised, not swallowed: the execution lifecycle records it as
+                # not done (an audit trail does not read it as a success).
+                raise PtyInputRefused("the session behind the connection has ended")
+            await cls._write_async(pty_id, text)
+
         if not use_action_lifecycle:
-            await cls._write_async(pty_id, data)
+            await _write(data)
             return
 
         from flocks.session.tool_execution import (
@@ -534,11 +552,11 @@ class Pty:
             patched_data = patch.get("data", data)
             if not isinstance(patched_data, str):
                 raise ValueError("PTY hook patch must contain string data")
-            await cls._write_async(pty_id, patched_data)
+            await _write(patched_data)
 
         await run_tool_execution_lifecycle(
             payload,
-            lambda: cls._write_async(pty_id, data),
+            lambda: _write(data),
             patched_effect=_patched_effect,
         )
 
@@ -569,6 +587,7 @@ class Pty:
         ws: Any,
         *,
         use_action_lifecycle: bool = True,
+        still_allowed: Optional[Callable[[], bool]] = None,
     ) -> Optional[Dict[str, Callable]]:
         """
         Connect WebSocket to PTY session - matches Flocks's Pty.connect()
@@ -608,6 +627,7 @@ class Pty:
                 pty_id,
                 message,
                 use_action_lifecycle=use_action_lifecycle,
+                still_allowed=still_allowed,
             )
         
         def on_close() -> None:

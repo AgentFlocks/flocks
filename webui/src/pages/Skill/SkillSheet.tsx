@@ -12,6 +12,7 @@ import { requestConfirm } from '@/components/common/ConfirmDialog';
 import { useTranslation } from 'react-i18next';
 import { BookOpen, Lock, Pencil, Eye, Save, Loader2, Trash2 } from 'lucide-react';
 import { isSkillDefinitionReadOnly, skillAPI, Skill } from '@/api/skill';
+import { usePluginEditBlock } from '@/components/pluginAccess/PluginAccessSummaries';
 import { useToast } from '@/components/common/Toast';
 import EntitySheet from '@/components/common/EntitySheet';
 import { buildGuidedCreateGroups } from '@/components/common/GuidedCreatePanel';
@@ -97,7 +98,9 @@ export default function SkillSheet({ skill, onClose, onSaved, onDeleted }: Skill
   const toast = useToast();
   const isEdit = !!skill;
   // User definitions remain editable; bundled/core definitions are always read-only.
-  const isUserSkill = isEdit && !isSkillDefinitionReadOnly(skill);
+  // With the plugin rules on, a skill the user may only use opens read-only.
+  const accessBlock = usePluginEditBlock(isEdit ? skill?.name : null);
+  const isUserSkill = isEdit && !isSkillDefinitionReadOnly(skill) && !accessBlock;
   const isReadonly = isEdit && !isUserSkill;
 
   // Strip YAML front matter — name/description are already shown as separate fields
@@ -213,7 +216,7 @@ export default function SkillSheet({ skill, onClose, onSaved, onDeleted }: Skill
           type="button"
           onClick={handleDelete}
           disabled={deleting || !isUserSkill}
-          title={!isUserSkill ? t('sheet.deleteBuiltinTip') : undefined}
+          title={!isUserSkill ? (accessBlock ?? t('sheet.deleteBuiltinTip')) : undefined}
           className={`flex items-center gap-1.5 px-3 py-1.5 text-sm border rounded-lg transition-colors
             ${isUserSkill
               ? 'text-red-500 border-red-200 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed'
@@ -230,7 +233,7 @@ export default function SkillSheet({ skill, onClose, onSaved, onDeleted }: Skill
         {isReadonly && (
           <div className="flex items-center gap-2 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-700">
             <Lock className="w-3.5 h-3.5 shrink-0" />
-            {t('sheet.readonlyNote')}
+            {accessBlock ?? t('sheet.readonlyNote')}
           </div>
         )}
 

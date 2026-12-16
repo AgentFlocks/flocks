@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Optional
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -210,6 +210,22 @@ async def _serving_lifespan(app: FastAPI):
     
     # Initialize storage
     await _run_startup_phase(log, "storage.init", Storage.init)
+    # The scene data service (flocks.scene_data): scenes keep their records
+    # there, on whichever database this installation uses.  Where that is not
+    # SQLite, plugin code may not keep data in SQLite files of its own
+    # (flocks.scene_data.guard).  A start that cannot set these up still
+    # serves; the checks before install still apply.
+    from flocks.scene_data import guard as scene_data_guard
+    from flocks.scene_data import server as scene_data_server
+
+    for phase, step in (
+        ("scene_data.install", scene_data_server.install),
+        ("scene_data.guard", scene_data_guard.install),
+    ):
+        try:
+            await _run_startup_phase(log, phase, step)
+        except Exception as exc:
+            log.error(f"{phase}.failed", {"error": str(exc)})
     # Let flocks.session.ownership abort the sessions this process runs.
     from flocks.server.routes.session import install_remote_abort_handler
 
@@ -359,6 +375,19 @@ async def _serving_lifespan(app: FastAPI):
         )
     except Exception as e:
         log.warning("credential.env_migration.failed", {"error": str(e)})
+
+    # Channel secrets flocks.json still holds in plaintext move to .secret.json (idempotent)
+    try:
+        from flocks.security.channel_secrets import migrate_plaintext_channel_secrets
+
+        _schedule_startup_phase(
+            app,
+            log,
+            "channel_secrets.migrate_plaintext",
+            migrate_plaintext_channel_secrets,
+        )
+    except Exception as e:
+        log.warning("channel_secrets.migration.failed", {"error": str(e)})
 
     # Sync new catalog models into flocks.json for existing providers (idempotent)
     try:
@@ -1310,11 +1339,15 @@ app.add_middleware(_StaticWebUIMiddleware)
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     """Handle validation errors"""
-    # ``exc.errors()`` echoes the offending ``input`` back; for a malformed
-    # body that is raw ``bytes``, which ``JSONResponse`` cannot serialise and
-    # would turn this 422 into a 500.  Encode it first (an exception in an
-    # error's ``ctx`` by its message).
-    details = jsonable_encoder(exc.errors(), custom_encoder={Exception: str})
+    # ``exc.errors()`` echoes the offending ``input`` back. It is left out of
+    # the answer and the log: a password too long for its field would
+    # otherwise be written to the log and shown in the browser console (and a
+    # malformed body's raw ``bytes`` would not serialise, turning the 422 into
+    # a 500). An exception in an error's ``ctx`` is rendered by its message.
+    details = jsonable_encoder(
+        [{key: value for key, value in error.items() if key != "input"} for error in exc.errors()],
+        custom_encoder={Exception: str},
+    )
     log.warning("validation.error", {
         "path": request.url.path,
         "errors": details,
@@ -1430,6 +1463,8 @@ from flocks.server.routes.workflow import router as workflow_router, webhook_rou
 # WebUI: Skill & Command routes
 from flocks.server.routes.skill import router as skill_router
 from flocks.server.routes.hub import router as hub_router
+from flocks.server.routes.plugin_access import router as plugin_access_router
+from flocks.plugin_access.guards import workflow_guard as plugin_access_workflow_guard
 from flocks.server.routes.hub_scenes import router as hub_scenes_router
 # REA reverse-analysis component install and session work
 from flocks.server.routes.rea import router as rea_router
@@ -1465,6 +1500,7 @@ from flocks.server.routes.license import router as license_router
 from flocks.server.routes.enterprise_upgrade import router as enterprise_upgrade_router
 from flocks.server.routes.webui import router as webui_pages_router
 from flocks.server.routes.contracts import router as contracts_router
+from flocks.scene_data.server import router as scene_data_router
 # Original routes with /api/ prefix
 app.include_router(health_router, prefix="/api", tags=["Health"])
 app.include_router(public_health_router, tags=["Health"])
@@ -1487,13 +1523,17 @@ app.include_router(lsp_router, prefix="/api/lsp", tags=["LSP"])
 # Note: MCP status endpoint must be at root level for TUI compatibility
 app.include_router(mcp_router, prefix="/api/mcp", tags=["MCP"])
 # WebUI: Workflow routes
-app.include_router(workflow_router, prefix="/api", tags=["Workflow"])
+# Each workflow route asks the plugin rules for the level it needs (view, use, edit).
+app.include_router(
+    workflow_router, prefix="/api", tags=["Workflow"], dependencies=[Depends(plugin_access_workflow_guard)],
+)
 app.include_router(workflow_webhook_router, tags=["WorkflowWebhook"])
 # WebUI: Skill & Command routes
 app.include_router(skill_router, prefix="/api", tags=["Skill"])
 # WebUI: Hub routes
 app.include_router(hub_router, prefix="/api", tags=["Hub"])
 app.include_router(hub_scenes_router, prefix="/api", tags=["Hub"])
+app.include_router(plugin_access_router, prefix="/api/plugin-access", tags=["PluginAccess"])
 app.include_router(rea_router, prefix="/api", tags=["REA"])
 # WebUI: Hook management routes
 app.include_router(hooks_router, prefix="/api/hooks", tags=["Hooks"])
@@ -1535,6 +1575,8 @@ app.include_router(device_router, prefix="/api/devices", tags=["Device"])
 app.include_router(plugin_groups_router, prefix="/api/plugin-groups", tags=["PluginGroups"])
 app.include_router(webui_pages_router, prefix="/api", tags=["WebUI"])
 app.include_router(contracts_router, prefix="/api", tags=["AccessContracts"])
+# The scene data service, for processes holding its token (flocks.scene_data.server)
+app.include_router(scene_data_router, prefix="/api", tags=["SceneData"])
 
 # ============================================================
 # TUI Compatible Routes (without /api/ prefix)

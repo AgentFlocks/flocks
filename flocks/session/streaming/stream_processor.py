@@ -1568,7 +1568,12 @@ class StreamProcessor:
             )
 
     async def _load_config_data(self) -> Dict[str, Any]:
-        """Load and cache config as plain dict."""
+        """Load and cache config as plain dict.
+
+        A failure is raised, not cached as an empty config: an empty config
+        reads as "sandbox off", which would let sandboxed tools onto the host.
+        The next call tries again.
+        """
         if isinstance(self._config_data, dict):
             return self._config_data
         try:
@@ -1577,8 +1582,10 @@ class StreamProcessor:
             cfg = await Config.get()
             self._config_data = cfg.model_dump(by_alias=True, exclude_none=True)
         except Exception as e:
-            log.warn("stream.sandbox.config_load_failed", {"error": str(e)})
-            self._config_data = {}
+            from flocks.sandbox.tool_context import sandbox_failure_log
+
+            log.warn("stream.sandbox.config_load_failed", sandbox_failure_log(e))
+            raise
         return self._config_data or {}
 
     async def _resolve_sandbox_meta(self, tool_name: str) -> Dict[str, Any]:
@@ -1590,12 +1597,24 @@ class StreamProcessor:
             - blocked: bool
             - error: Optional[str]
             - extra: Dict[str, Any]
+
+        A tool that works on files or runs code (``SANDBOX_CONTEXT_TOOLS``) is
+        blocked when sandbox mode applies and the sandbox cannot be prepared,
+        or when whether it applies cannot be determined: without the sandbox
+        in its context it would run on the host.
         """
+        from flocks.sandbox.tool_context import (
+            SANDBOX_CONTEXT_TOOLS,
+            sandbox_failure_detail,
+            sandbox_failure_log,
+            sandbox_policy_unknown_error,
+            tool_sandbox_meta,
+        )
+
         result: Dict[str, Any] = {"blocked": False, "error": None, "extra": {}}
         try:
             from flocks.sandbox.config import resolve_sandbox_config_for_agent
             from flocks.sandbox.runtime_status import resolve_sandbox_runtime_status
-            from flocks.sandbox.tool_context import tool_sandbox_meta
 
             if self._sandbox_runtime_cache is None:
                 config_data = await self._load_config_data()
@@ -1610,46 +1629,50 @@ class StreamProcessor:
             if not runtime.sandboxed:
                 return result
 
-            # Sandbox tool constraints are policy input owned by the policy
-            # extension.  Flocks does not normalize, merge, or decide against
-            # this raw metadata.
-            result["extra"]["sandbox_tool_policy"] = runtime.tool_policy_metadata
-
             if self._sandbox_config_cache is None:
                 config_data = await self._load_config_data()
                 self._sandbox_config_cache = resolve_sandbox_config_for_agent(
                     config_data=config_data,
                     agent_id=self.agent.name,
                 )
-
-            # Which tools get the sandbox, and refusing the call when none can
-            # be prepared, is shared with the tool HTTP route. A failure is
-            # not cached: the next call tries again.
-            async def sandbox_context():
-                if not self._sandbox_context_resolved:
-                    from flocks.sandbox.context import resolve_sandbox_context
-
-                    config_data = await self._load_config_data()
-                    self._sandbox_context_cache = await resolve_sandbox_context(
-                        config_data=config_data,
-                        session_key=self._session_key,
-                        agent_id=self.agent.name,
-                        main_session_key=self._main_session_key,
-                        workspace_dir=self._workspace_dir,
-                    )
-                    self._sandbox_context_resolved = True
-                return self._sandbox_context_cache
-
-            return await tool_sandbox_meta(
-                tool_name,
-                runtime=runtime,
-                sandbox_config=self._sandbox_config_cache,
-                sandbox_context=sandbox_context,
-            )
         except Exception as e:
-            log.warn("stream.sandbox.resolve_failed", {"tool": tool_name, "error": str(e)})
+            # The config could not be read or the sandbox settings are
+            # malformed: whether the sandbox applies is unknown. Only the
+            # exception type is passed on: the message can carry config values.
+            log.warn("stream.sandbox.policy_unknown", {"tool": tool_name, **sandbox_failure_log(e)})
+            if tool_name in SANDBOX_CONTEXT_TOOLS:
+                return {
+                    "blocked": True,
+                    "error": sandbox_policy_unknown_error(sandbox_failure_detail(e)),
+                    "extra": {},
+                }
             return result
-    
+
+        # Which tools get the sandbox, and refusing the call when none can be
+        # prepared, is shared with the tool HTTP route. A failure is not
+        # cached: the next call tries again.
+        async def sandbox_context():
+            if not self._sandbox_context_resolved:
+                from flocks.sandbox.context import resolve_sandbox_context
+
+                config_data = await self._load_config_data()
+                self._sandbox_context_cache = await resolve_sandbox_context(
+                    config_data=config_data,
+                    session_key=self._session_key,
+                    agent_id=self.agent.name,
+                    main_session_key=self._main_session_key,
+                    workspace_dir=self._workspace_dir,
+                )
+                self._sandbox_context_resolved = True
+            return self._sandbox_context_cache
+
+        return await tool_sandbox_meta(
+            tool_name,
+            runtime=runtime,
+            sandbox_config=self._sandbox_config_cache,
+            sandbox_context=sandbox_context,
+        )
+
     async def _handle_text_start(self, event: TextStartEvent) -> None:
         """Handle text block start"""
         log.info("stream.text.start", {"session_id": self.session_id})

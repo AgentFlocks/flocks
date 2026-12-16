@@ -1432,3 +1432,207 @@ async def test_channel_send_media_passes_reply_to_id(monkeypatch) -> None:
 
     assert result.success is True
     assert captured["reply_to_id"] == "reply_1"
+
+
+def _received(message_type: str, content: dict, **message) -> dict:
+    """An im.message.receive_v1 event as Feishu pushes it."""
+    return {
+        "header": {"event_type": "im.message.receive_v1"},
+        "event": {
+            "sender": {"sender_id": {"open_id": "ou_user"}},
+            "message": {
+                "message_id": "om_1", "chat_id": "oc_1", "chat_type": "p2p", "message_type": message_type,
+                "content": json.dumps(content, ensure_ascii=False), **message,
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(("content", "text", "media_url"), [
+    # Picture with text: Feishu pushes no locale level around title/content.
+    (
+        {"title": "", "content": [
+            [{"tag": "img", "image_key": "img_1", "width": 300, "height": 200}],
+            [{"tag": "text", "text": "看下这张图", "style": []}],
+        ]},
+        "[image]\n看下这张图", "lark://image/img_1",
+    ),
+    (
+        {"title": "周报", "content": [[
+            {"tag": "text", "text": "见", "style": ["bold"]},
+            {"tag": "a", "href": "https://example.com", "text": "链接", "style": []},
+        ]]},
+        "周报\n见链接", None,
+    ),
+    (
+        {"title": "", "content": [[{"tag": "code_block", "language": "PYTHON", "text": "print(1)"}]]},
+        "```python\nprint(1)\n```", None,
+    ),
+    ({"title": "", "content": [[{"tag": "emotion", "emoji_type": "SMILE"}]]}, "[SMILE]", None),
+    # The locale-wrapped shape a post is sent in.
+    (
+        {"en_us": {"title": "", "content": [[{"tag": "text", "text": "hi"}]]},
+         "zh_cn": {"title": "标题", "content": [[{"tag": "text", "text": "你好"}]]}},
+        "标题\n你好", None,
+    ),
+])
+def test_parse_event_reads_received_posts(content: dict, text: str, media_url: str | None) -> None:
+    msg = _parse_event(_received("post", content), {})
+
+    assert msg is not None
+    assert (msg.text, msg.media_url) == (text, media_url)
+
+
+@pytest.mark.parametrize("user_id", ["@_user_1", "ou_bot"])
+@pytest.mark.parametrize(("element", "mention_text"), [
+    ({"tag": "text", "text": " /new"}, "/new"),
+    ({"tag": "text", "text": "Hello"}, "Hello"),
+    # The same name written by the sender is not a mention.
+    ({"tag": "text", "text": " 翻译「@助手，早上好」"}, "翻译「@助手，早上好」"),
+    ({"tag": "code_block", "language": "PYTHON", "text": 'print("@助手")'}, '```python\nprint("@助手")\n```'),
+])
+def test_parse_event_strips_mentions_from_a_group_post(user_id: str, element: dict, mention_text: str) -> None:
+    content = {"title": "", "content": [[
+        {"tag": "at", "user_id": user_id, "user_name": "助手", "style": []}, element,
+    ]]}
+    data = _received("post", content, chat_type="group", mentions=[
+        {"key": "@_user_1", "id": {"open_id": "ou_bot"}, "name": "助手"},
+    ])
+
+    msg = _parse_event(data, {}, bot_open_id="ou_bot")
+
+    assert msg is not None and msg.mentioned is True
+    assert msg.text.startswith("@助手")
+    assert msg.mention_text == mention_text
+
+
+def test_accounts_connecting_together_keep_their_own_event_loop(monkeypatch) -> None:
+    """The SDK's client reads the module-level ``loop`` again after its handshake."""
+    ws_module = types.ModuleType("lark_oapi.ws.client")
+    loops: dict[str, list[asyncio.AbstractEventLoop]] = {}
+    handshaking: set[str] = set()
+    received = threading.Semaphore(0)
+
+    class _SdkClient:
+        def __init__(self, app_id, **_kwargs):
+            self._app_id, self._conn, self._auto_reconnect = app_id, None, False
+            self._closed = asyncio.Event()
+
+        def start(self):
+            ws_module.loop.run_until_complete(self._connect())
+            ws_module.loop.run_forever()
+
+        async def _connect(self):
+            loops[self._app_id] = [asyncio.get_running_loop()]
+            handshaking.add(self._app_id)
+            while len(handshaking) < 2:  # the other account starts meanwhile
+                await asyncio.sleep(0.01)
+            self._conn = self
+            ws_module.loop.create_task(self._receive_message_loop())
+
+        async def recv(self):
+            loops[self._app_id].append(asyncio.get_running_loop())
+            received.release()
+            await self._closed.wait()
+            raise ConnectionError("closed")
+
+        async def _disconnect(self):
+            self._conn = None
+            self._closed.set()
+
+    ws_module.Client = _SdkClient
+    ws_module.loop = None
+    lark = types.ModuleType("lark_oapi")
+    lark.LogLevel = types.SimpleNamespace(WARNING="warning")
+    modules = {"lark_oapi": lark, "lark_oapi.ws.client": ws_module}
+
+    def import_module(name, package=None):
+        if name not in modules:
+            raise ImportError(name)
+        return modules[name]
+
+    monkeypatch.setattr("flocks.channel.builtin.feishu.monitor.importlib.import_module", import_module)
+    connected: list[str] = []
+    clients = [
+        _build_ws_client(
+            app_id=app_id, app_secret="s", event_handler=lambda _data: None, domain="https://open.feishu.cn",
+            on_connected=lambda app_id=app_id: connected.append(app_id),
+        )
+        for app_id in ("a", "b")
+    ]
+    for client in clients:
+        client.start()
+    both_received = [received.acquire(timeout=2) for _ in clients]
+    for client in clients:
+        client.stop()
+
+    assert both_received == [True, True]
+
+    assert sorted(connected) == ["a", "b"]
+    for app_id in ("a", "b"):
+        handshake, *receiving = loops[app_id]
+        assert receiving == [handshake]
+    assert loops["a"][0] is not loops["b"][0]
+    assert [client.start_error for client in clients] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_channel_status_counts_failures_of_one_of_several_accounts(monkeypatch) -> None:
+    channel = FeishuChannel()
+    channel.reset_status("feishu")
+    abort_event = asyncio.Event()
+    attempts = {"main": 0, "backup": 0}
+    seen: list[tuple] = []
+    recovered = asyncio.Event()
+
+    def snapshot() -> tuple:
+        status = channel.status
+        return status.connected, status.error_count, status.reconnect_count, status.last_error
+
+    async def fake_start_single_websocket(config, on_message, abort_event=None, on_connected=None):
+        account_id = config["_account_id"]
+        attempts[account_id] += 1
+        seen.append((account_id, *snapshot()))
+        if account_id == "main" and attempts["main"] <= 2:
+            raise RuntimeError("disconnected") from OSError("refused")
+        on_connected()
+        if account_id == "main":
+            recovered.set()
+        else:
+            channel.mark_connected()  # the gateway does so shortly after start()
+        await abort_event.wait()
+
+    monkeypatch.setattr(
+        "flocks.channel.builtin.feishu.monitor._start_single_websocket", fake_start_single_websocket,
+    )
+    account = {"appSecret": "s", "connectionMode": "websocket"}
+    task = asyncio.create_task(channel.start(
+        {"websocketReconnectDelaySeconds": 0, "accounts": {
+            "main": {"appId": "m", **account}, "backup": {"appId": "b", **account},
+        }},
+        AsyncMock(), abort_event,
+    ))
+    await asyncio.wait_for(recovered.wait(), timeout=1.0)
+
+    error = "main: disconnected: refused"
+    assert [entry[1:] for entry in seen if entry[0] == "main"][1:] == [(True, 1, 1, error), (True, 2, 2, error)]
+    assert snapshot() == (True, 2, 2, None)
+
+    abort_event.set()
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+def test_channel_is_not_connected_while_every_account_is_down() -> None:
+    channel = FeishuChannel()
+    channel.reset_status("feishu")
+    channel._websocket_account_count = 2
+    channel._on_account_state("a", "failed", "refused")
+    channel._on_account_state("b", "failed", "timeout")
+    channel.mark_connected()  # the gateway's assumption shortly after start()
+    assert channel.status.connected is False
+    assert channel.status.last_error == "a: refused\nb: timeout"
+
+    channel._on_account_state("b", "connected", None)
+    assert channel.status.connected is True
+    assert channel.status.last_error == "a: refused"
+    assert channel.status.error_count == 2

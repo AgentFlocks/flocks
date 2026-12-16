@@ -5,6 +5,7 @@ import pytest
 
 from flocks.provider.provider import ModelCapabilities, ModelInfo, Provider
 from flocks.provider.sdk.azure import AzureProvider
+from flocks.provider.types import FALLBACK_CONTEXT_WINDOW
 from flocks.server.routes import custom_provider
 from flocks.server.routes.custom_provider import (
     CreateModelReq,
@@ -222,10 +223,10 @@ async def test_resolve_model_limits_uses_models_dev_model_prefix(monkeypatch):
 @pytest.mark.parametrize(
     ("provider_id", "model_id", "expected_context", "expected_output", "expected_source"),
     [
-        ("custom-deepseek", "deepseek-v4", 128000, 8192, "fallback"),
+        ("custom-deepseek", "deepseek-v4", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("custom-deepseek", "deepseek-v4-flash", 1000000, 384000, "models_dev"),
         ("custom-anything", "deepseek:deepseek-v4-flash", 1000000, 384000, "models_dev"),
-        ("custom-bailian", "bailian:deepseek-v4-flash", 128000, 8192, "fallback"),
+        ("custom-bailian", "bailian:deepseek-v4-flash", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("openrouter", "deepseek/deepseek-v4-flash", 1048576, 131072, "models_dev"),
     ],
 )
@@ -288,10 +289,10 @@ async def test_resolve_model_limits_auto_detects_common_model_inputs(
 @pytest.mark.parametrize(
     ("provider_id", "model_id", "expected_context", "expected_output", "expected_source"),
     [
-        ("custom-deepseek", "deepseek-v4", 128000, 8192, "fallback"),
+        ("custom-deepseek", "deepseek-v4", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("custom-deepseek", "deepseek-v4-flash", 1000000, 384000, "models_dev"),
         ("custom-anything", "deepseek:deepseek-v4-flash", 1000000, 384000, "models_dev"),
-        ("custom-bailian", "bailian:deepseek-v4-flash", 128000, 8192, "fallback"),
+        ("custom-bailian", "bailian:deepseek-v4-flash", FALLBACK_CONTEXT_WINDOW, 8192, "fallback"),
         ("openrouter", "deepseek/deepseek-v4-flash", 1048576, 131072, "models_dev"),
     ],
 )

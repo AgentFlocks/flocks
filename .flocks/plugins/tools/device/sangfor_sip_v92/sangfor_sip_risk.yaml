@@ -11,6 +11,7 @@ description_cn: >
 category: custom
 enabled: true
 requires_confirmation: false
+side_effect: none
 provider: sangfor_sip
 
 inputSchema:

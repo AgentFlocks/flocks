@@ -21,6 +21,11 @@ A policy implements any of these (all optional):
 * ``async locked_workspaces(workspaces) -> dict[str, str]``: workspace ids to
   show locked (and leave out of the navigation), each with a reason of the
   policy's own for its part of the page;
+* ``async use_refusal(plugin_type, plugin_id, user) -> str | None``: why the
+  user may not use an installed plugin now (a scene's 立即使用);
+* ``async manage_refusal(plugin_type, plugin_id, user) -> str | None``: why
+  the user, who may see the plugin, may not install, update, remove or
+  configure it now (a colleague's plugin waiting for its share to be decided);
 * ``async hidden_plugins(user) -> set[tuple[str, str]]``: ``(type, id)`` of
   plugins the user must not see at all (a scene another user added for
   themselves only, and its parts); the hub and the scene manager answer as if
@@ -114,6 +119,24 @@ async def page_refusal(page_id: str, store: Any) -> Optional[PageRefusal]:
         refusal = await method(page_id, store)
         if refusal is not None:
             return PageRefusal(int(refusal[0]), str(refusal[1]))
+    return None
+
+
+async def use_refusal(plugin_type: str, plugin_id: str, user: Any) -> Optional[str]:
+    """Why a policy refuses *user* the use of this plugin now; None when none does."""
+    for method in _methods("use_refusal"):
+        refusal = await method(plugin_type, plugin_id, user)
+        if refusal:
+            return str(refusal)
+    return None
+
+
+async def manage_refusal(plugin_type: str, plugin_id: str, user: Any) -> Optional[str]:
+    """Why a policy refuses *user* the installing, updating, removing or configuring of this plugin now."""
+    for method in _methods("manage_refusal"):
+        refusal = await method(plugin_type, plugin_id, user)
+        if refusal:
+            return str(refusal)
     return None
 
 

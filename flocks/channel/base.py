@@ -287,11 +287,15 @@ class ChannelPlugin(ABC):
         return self._status
 
     def reset_status(self, channel_id: str, attempt: int = 0) -> None:
-        """Prepare a fresh status for a new connection attempt."""
+        """Prepare a fresh status for a new connection attempt.
+
+        A reconnect (``attempt`` > 0) keeps the errors counted since the start.
+        """
         self._status = ChannelStatus(
             channel_id=channel_id,
             connected=False,
             started_at=time.monotonic(),
+            error_count=self._status.error_count if attempt else 0,
             reconnect_count=attempt,
         )
 

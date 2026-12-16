@@ -1,5 +1,6 @@
 import client, { getApiBase } from './client';
 import { extractServerMessage } from '@/utils/error';
+import type { AccessSummary } from './pluginAccess';
 
 export type HubPluginType = 'skill' | 'agent' | 'tool' | 'device' | 'workflow' | 'webui' | 'component';
 export type HubPluginState =
@@ -35,6 +36,20 @@ export interface HubCatalogEntry {
   brokenReason?: string;
   /** Installed through a Rex conversation instead of copying files (``rea``: the REA plugin). */
   guidedInstall?: { kind: string; title?: string } | null;
+  /**
+   * With the plugin rules on: what the signed-in user may do with it, and (for
+   * managers) who may use it.  ``runtimeId`` is the plugin's own id when it
+   * differs from the hub's; ``subjectLevel`` the level of the subject an admin
+   * filtered by.
+   */
+  access?: (AccessSummary & { runtimeId?: string; subjectLevel?: string }) | null;
+}
+
+/** Who may use a plugin installed from the hub (the plugin rules; left out, the install default). */
+export interface HubInstallAccess {
+  /** Everyone, every member (the 普通成员 role), the groups below, or nobody yet. */
+  access: 'all' | 'role_member' | 'groups' | 'none';
+  groups: string[];
 }
 
 export interface HubManifest extends HubCatalogEntry {
@@ -116,6 +131,13 @@ export interface HubCatalogParams {
   q?: string;
   /** Place updateable and installed plugins before other catalog entries. */
   prioritizeInstalled?: boolean;
+  /** The plugin rules (ignored where they are off): personal plugins, levels, ownership, an admin's subject. */
+  includeLocal?: boolean;
+  access?: string;
+  ownership?: string;
+  subject?: string;
+  sort?: 'state' | 'level';
+  order?: 'asc' | 'desc';
 }
 
 export interface HubCatalogPageParams extends HubCatalogParams {
@@ -131,6 +153,12 @@ export interface HubCatalogFacets {
   state: Record<string, number>;
   trust: Record<string, number>;
   riskLevel: Record<string, number>;
+  /** The plugin rules' levels (view / use / edit …); empty when the rules are off. */
+  access?: Record<string, number>;
+  /** Admins: how many plugins name each subject (all, role:…, group:…, none). */
+  subjects?: Record<string, number>;
+  /** The plugin rules' ownership (official / personal). */
+  ownership?: Record<string, number>;
 }
 
 export interface HubCatalogPageResponse {
@@ -258,7 +286,10 @@ function streamHubOperation(
       .then(async (res) => {
         if (!res.ok || !res.body) {
           const payload: unknown = await res.json().catch(() => null);
-          const detail = payload && typeof payload === 'object' ? (payload as { detail?: unknown }).detail : undefined;
+          // The service's exception handler sends a route's `detail` under `message` ({ error, message });
+          // a structured one (`{ code, message }`) is what tells the caller which refusal it was.
+          const body = payload && typeof payload === 'object' ? payload as { detail?: unknown; message?: unknown } : undefined;
+          const detail = body?.detail ?? (body?.message && typeof body.message === 'object' ? body.message : undefined);
           reject(new HubStreamError(
             extractServerMessage({ response: { data: payload } }) ?? `HTTP ${res.status}`,
             res.status,
@@ -341,15 +372,16 @@ export const hubAPI = {
   fileContent: (type: HubPluginType, id: string, path: string) =>
     client.get<HubFileContent>(`/api/hub/plugins/${type}/${id}/files/content`, { params: { path } }),
 
-  install: (type: HubPluginType, id: string, scope = 'global') =>
-    client.post(`/api/hub/plugins/${type}/${id}/install`, { scope }),
+  install: (type: HubPluginType, id: string, scope = 'global', access?: HubInstallAccess) =>
+    client.post(`/api/hub/plugins/${type}/${id}/install`, { scope, ...(access ?? {}) }),
 
   installStream: (
     type: HubPluginType,
     id: string,
     onProgress: (progress: HubInstallProgressEvent) => void,
     scope = 'global',
-  ): Promise<void> => streamHubOperation(`/api/hub/plugins/${type}/${id}/install/stream`, { scope }, onProgress),
+    access?: HubInstallAccess,
+  ): Promise<void> => streamHubOperation(`/api/hub/plugins/${type}/${id}/install/stream`, { scope, ...(access ?? {}) }, onProgress),
 
   /** A scene suite's update with per-part progress; a protected change needs its confirmation token. */
   updateStream: (

@@ -1,8 +1,9 @@
 """
 Simple secret management using flat KV JSON file
 
-Stores all secrets in ~/.flocks/config/.secret.json as a flat {secret_id: secret_value} dict.
-For MVP/development use only. For production, consider encryption.
+Stores all secrets in ~/.flocks/config/.secret.json as a flat {secret_id: secret_value} dict,
+the file private to its owner (600). An edition that installs a secret codec
+(flocks.security.sealed) keeps the values sealed in it; readers open them.
 
 Naming conventions for secret IDs:
     - LLM provider keys:  "{provider_id}_llm_key"  e.g. "anthropic_llm_key"
@@ -26,6 +27,7 @@ from typing import Callable, Dict, Iterator, Optional
 from filelock import FileLock
 
 from flocks.config.config import Config
+from flocks.security.sealed import KEPT_AS_WRITTEN, is_sealed, open_values, seal_for_storage, seal_values
 from flocks.utils.log import Log
 
 log = Log.create(service="security.secrets")
@@ -69,6 +71,23 @@ def initialize_secret_file(secret_file: Path, text: str) -> bool:
 
 # A key that is not in the file, as opposed to one holding any value.
 _ABSENT = object()
+
+
+def _sealable(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and not is_sealed(value)
+
+
+def _same_secret(stored: object, written: object) -> bool:
+    """Whether *stored* still holds what *written* held: the same value, or the
+    same secret sealed since (seal_plaintext) or kept as it is again."""
+    if stored == written:
+        return True
+    if not (is_sealed(stored) or is_sealed(written)) or stored is _ABSENT or written is _ABSENT:
+        return False
+    opened = open_values([stored, written])
+    left = opened.get(stored, stored) if is_sealed(stored) else stored
+    right = opened.get(written, written) if is_sealed(written) else written
+    return left is not None and left == right
 
 
 class SecretChanges:
@@ -138,10 +157,11 @@ def get_mcp_secret_id(server_name: str) -> str:
 
 class SecretManager:
     """
-    Flat KV secret manager using plain JSON file
+    Flat KV secret manager using a JSON file
 
     Stores secrets in ~/.flocks/config/.secret.json with 600 permissions.
-    Format: {"secret_id": "secret_value", ...}
+    Format: {"secret_id": "secret_value", ...}; a value may be sealed
+    (flocks.security.sealed), and get() returns it opened.
 
     Naming conventions:
         LLM provider keys:  "{provider_id}_llm_key"  e.g. "anthropic_llm_key"
@@ -247,6 +267,10 @@ class SecretManager:
 
         data = self._load()
         value = data.get(secret_id)
+        if is_sealed(value):
+            # The other sealed values are opened with it: one ask of the codec,
+            # not one per secret a config load resolves.
+            value = open_values([value], also=data.values())[value]
         if value:
             log.debug("secrets.get", {"secret_id": secret_id})
         return value
@@ -263,10 +287,31 @@ class SecretManager:
         with self._lock():
             data = self._load()
             before = data.get(secret_id, _ABSENT)
-            data[secret_id] = value
+            stored = value if secret_id in KEPT_AS_WRITTEN else seal_for_storage(value)
+            data[secret_id] = stored
             self._save(data)
-            self._record(secret_id, before, value)
+            self._record(secret_id, before, stored)
         log.info("secrets.set", {"secret_id": secret_id})
+
+    def seal_plaintext(self) -> int:
+        """Seal the values still kept as they are, when the codec seals now.
+
+        Returns how many were sealed. Each keeps its meaning: what reads it
+        opens it. A codec that declines leaves the file as it was.
+        """
+        if not any(_sealable(v) and k not in KEPT_AS_WRITTEN for k, v in self._load().items()):
+            return 0
+        with self._lock():
+            data = self._load()
+            ids = [secret_id for secret_id, value in data.items() if _sealable(value) and secret_id not in KEPT_AS_WRITTEN]
+            sealed = seal_values([data[secret_id] for secret_id in ids]) if ids else None
+            if not sealed:
+                return 0
+            for secret_id, value in zip(ids, sealed):
+                data[secret_id] = value
+            self._save(data)
+        log.info("secrets.sealed", {"count": len(ids)})
+        return len(ids)
 
     def _restore(
         self,
@@ -285,7 +330,7 @@ class SecretManager:
             data = self._load()
             for secret_id, (before, after) in changes.items():
                 current = data.get(secret_id, _ABSENT)
-                if current != after:
+                if not _same_secret(current, after):
                     kept.append(secret_id)
                     continue
                 if before is _ABSENT:

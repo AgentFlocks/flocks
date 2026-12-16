@@ -195,6 +195,7 @@ handler:
 
 - `provider` 必须与 `_provider.yaml.service_id` 一致
 - 高风险写操作必须设置 `requires_confirmation: true`
+- 所有 action 都只读、不改设备也不写文件的工具，设置 `side_effect: none`；设备巡检智能体只会拿到标了这一项、又不需要确认的设备工具
 - 对外 action 用统一业务语义，不要命名成 `webcli_get_alerts`、`api_get_alerts`
 
 ## 最小 handler 结构

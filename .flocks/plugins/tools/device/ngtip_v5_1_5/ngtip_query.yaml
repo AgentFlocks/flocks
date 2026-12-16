@@ -17,6 +17,7 @@ description_cn: >
 category: custom
 enabled: true
 requires_confirmation: false
+side_effect: none
 provider: ngtip_api
 inputSchema:
   type: object

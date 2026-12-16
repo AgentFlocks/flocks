@@ -2,6 +2,14 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Shield } from 'lucide-react';
 
+// The plugin rules are off unless a spec turns them on.
+const accessStatus = vi.hoisted(() => ({ enabled: false, pending: 0 }));
+vi.mock('@/api/pluginAccess', () => ({
+  pluginAccessAPI: {
+    status: () => Promise.resolve({ data: { enabled: accessStatus.enabled, isAdmin: true, pending: accessStatus.pending } }),
+  },
+}));
+
 const gateCheck = vi.fn<() => Promise<boolean>>();
 
 vi.mock('@ext/registry', () => ({
@@ -38,11 +46,15 @@ vi.mock('react-i18next', () => ({
 vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({ user: { id: 'u1', username: 'admin', role: 'admin', status: 'active' } }),
 }));
+vi.mock('@/contexts/authState', () => ({
+  useOptionalAuth: () => ({ user: { id: 'u1', username: 'admin', role: 'admin', status: 'active' } }),
+}));
 vi.mock('@/contexts/ProductNameContext', () => ({
   useProductName: () => ({ productName: 'Flocks', configuredDisplayName: null }),
 }));
 
 import { resetSettingsGatesForTests, useSettingsSectionGroups } from './settingsSections';
+import { resetPluginAccessStatusForTests } from '@/hooks/usePluginAccessStatus';
 
 function sectionIds(groups: ReturnType<typeof useSettingsSectionGroups>['groups']): string[] {
   return groups.flatMap((group) => group.items.map((item) => item.id));
@@ -112,5 +124,37 @@ describe('useSettingsSectionGroups gates', () => {
     // the first answer was about the state before the event; a second round runs
     await waitFor(() => expect(gateCheck).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(sectionIds(result.current.groups)).not.toContain('ext-gated'));
+  });
+});
+
+describe('useSettingsSectionGroups plugin access', () => {
+  beforeEach(() => {
+    resetSettingsGatesForTests();
+    resetPluginAccessStatusForTests();
+  });
+
+  it('lists the plugin access section only once the rules are on', async () => {
+    accessStatus.enabled = true;
+    accessStatus.pending = 0;
+    const { result } = renderHook(() => useSettingsSectionGroups());
+    await waitFor(() => expect(sectionIds(result.current.groups)).toContain('plugin-access'));
+    // Right after the account section, before the registered ones.
+    expect(sectionIds(result.current.groups).indexOf('plugin-access')).toBe(sectionIds(result.current.groups).indexOf('account') + 1);
+    // 权限审批 with nothing waiting: no count beside it.
+    expect(result.current.groups.flatMap((group) => group.items).find((item) => item.id === 'plugin-access')?.count).toBeUndefined();
+  });
+
+  it('counts what waits for the user beside 权限审批, as the prototype does', async () => {
+    accessStatus.enabled = true;
+    accessStatus.pending = 3;
+    const { result } = renderHook(() => useSettingsSectionGroups());
+    await waitFor(() => expect(result.current.groups.flatMap((group) => group.items).find((item) => item.id === 'plugin-access')?.count).toBe(3));
+  });
+
+  it('leaves it out while the rules are off', async () => {
+    accessStatus.enabled = false;
+    const { result } = renderHook(() => useSettingsSectionGroups());
+    await act(async () => { await Promise.resolve(); });
+    expect(sectionIds(result.current.groups)).not.toContain('plugin-access');
   });
 });

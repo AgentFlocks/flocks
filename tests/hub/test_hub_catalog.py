@@ -87,7 +87,7 @@ def test_workflow_catalog_exposes_chinese_names():
 def test_soc_workspace_component_exposes_chinese_name():
     entries = {entry.id: entry for entry in list_catalog(plugin_type="component")}
 
-    assert entries["soc-workspace"].nameCn == "告警运营套件"
+    assert entries["soc-workspace"].nameCn == "NDR告警运营套件"
 
 
 async def test_chaitin_safeline_repair_release_replaces_broken_handler(
@@ -300,6 +300,13 @@ def test_catalog_query_matches_description_cn():
     entries = list_catalog(plugin_type="agent", q="目录发现")
     ids = {entry.id for entry in entries}
     assert "web-hunter" in ids
+
+
+def test_catalog_query_matches_chinese_name_and_author():
+    # The hub search: 名称 is also the Chinese name the page shows; 作者 the manifest's author.
+    assert "stream_alert_triage" in {entry.id for entry in list_catalog(plugin_type="workflow", q="HTTP研判工作流")}
+    by_author = {entry.id: entry.author for entry in list_catalog(plugin_type="skill", q="MUKUL975")}
+    assert by_author.get("analyzing-uefi-bootkit-persistence") == "mukul975"
 
 
 def test_project_builtin_plugins_are_listed_as_installed():

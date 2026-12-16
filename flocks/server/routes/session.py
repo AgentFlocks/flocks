@@ -708,6 +708,11 @@ async def _require_agent_usable_for_chat(agent_name: Optional[str]) -> None:
             detail=f'Agent "{agent_name}" is disabled',
         )
 
+    # Choosing an agent to talk to is using it: the plugin rules apply (404 / 403 for a member).
+    from flocks.plugin_access.guards import require_runtime
+
+    await require_runtime("agent", agent.name)
+
 
 async def _prepare_session_agent_before_bootstrap(
     session: SessionModel,
@@ -3193,7 +3198,13 @@ class PromptRequest(BaseModel):
     mockReply: Optional[str] = Field(None, description="Inject a mock assistant message after noReply user message")
     tools: Optional[Dict[str, bool]] = Field(None, description="Tool settings (deprecated)")
     system: Optional[str] = Field(None, description="System prompt override")
-    variant: Optional[str] = Field(None, description="Model variant")
+    variant: Optional[str] = Field(
+        None,
+        description=(
+            "Reasoning effort for this turn (minimal, low, medium, high, xhigh, max); "
+            "any other value keeps the model's configured level"
+        ),
+    )
     execution_mode: SessionExecutionMode = Field(
         SessionExecutionMode.BUILD,
         alias="executionMode",
@@ -4044,7 +4055,7 @@ async def _todos_at_replay_point(session_id: str, message_id: str) -> Optional[L
     from flocks.session.features.todo import TodoInfo
     from flocks.session.message import Message
 
-    messages = await Message.list(session_id)
+    messages = await Message.list(session_id, include_archived=True)
     message_ids = [message.id for message in messages]
     if message_id not in message_ids:
         return None
@@ -4086,9 +4097,12 @@ def _edited_part_metadata(part: Any, display_text: Optional[str]) -> Optional[Di
 async def _stop_replay_execution(session_id: str) -> None:
     """Stop and join the previous execution tree before rewinding history."""
     from flocks.session.agent_inbox import AgentInbox
+    from flocks.task.background import unfinished_background_runs_for_parent
 
     # Capture descendants and tasks before cancellation can unregister them.
     session_ids, tasks = AgentInbox.snapshot_tree(session_id)
+    # A cancelled background run still writes its receipt to this session.
+    tasks |= unfinished_background_runs_for_parent(session_id)
     await _abort_session_processing(session_id)
     if not await AgentInbox.wait_for_tree(session_ids, tasks):
         raise HTTPException(
@@ -4500,8 +4514,9 @@ async def send_session_message(sessionID: str, request: PromptRequest, http_requ
         )
     current_user = require_user(http_request)
     _require_session_write_access(session, current_user)
+    await _authorize_client_file_paths(request.parts, current_user)
     lifecycle_generation = Session.lifecycle_generation(sessionID)
-    
+
     session, _ = await _prepare_session_agent_before_bootstrap(
         session,
         request.agent,
@@ -4891,6 +4906,52 @@ async def _validate_chat_upload_parts(session_id: str, owner_id: Optional[str], 
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _client_file_part_host_path(part: Any) -> Optional[str]:
+    """The host file a client file part names by path (``file:`` or ``/api/file/download``)."""
+    if not isinstance(part, dict) or part.get("type") != "file":
+        return None
+    if str(part.get("uploadID") or "").strip():
+        return None
+    url = part.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return None
+    from flocks.session.utils.file_extractor import file_download_url_to_path, file_url_to_path
+
+    url = url.strip()
+    if url[:5].lower() == "file:":
+        return file_url_to_path(url)
+    return file_download_url_to_path(url)
+
+
+async def _authorize_client_file_paths(parts: Optional[List[Dict[str, Any]]], current_user: Any) -> None:
+    """A signed-in browser user attaches files by uploading them, not by host path.
+
+    A part naming a host file (``file:`` or ``/api/file/download?path=``) is
+    read for the model when the prompt runs -- from the prompt queue possibly
+    much later -- so a path checked when it is sent may name another file by
+    the time it is read (a link swapped in), and without a check it reaches
+    any file the server can read. The WebUI never sends such a part: documents
+    go through ``uploadID`` (checked against the user's own uploads) and images
+    as ``data:`` URLs. The API-token service identity, used by the TUI, CLI
+    and ACP clients on this machine, keeps attaching local files by path.
+    """
+    if current_user is None or getattr(current_user, "id", None) == API_TOKEN_SERVICE_USER_ID:
+        return
+    for part in parts or []:
+        try:
+            path = _client_file_part_host_path(part)
+        except ValueError:  # an unparsable URL (e.g. an unterminated IPv6 literal)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Attachment URL is not valid",
+            ) from None
+        if path is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Attach files by uploading them: a path on the server is not accepted from a signed-in user",
+            )
+
+
 async def _process_session_message(
     sessionID: str,
     session,
@@ -5071,6 +5132,11 @@ async def _process_session_message_impl(
     display_metadata = display_metadata or None
 
     _is_no_reply = bool(request.noReply)
+    # The reasoning effort picked for this turn; the runner reads it back from
+    # the message (a name that is no level is not kept).
+    from flocks.provider.options import normalize_reasoning_effort
+
+    turn_reasoning_effort = normalize_reasoning_effort(getattr(request, "variant", None))
     user_message = await _persist_active_session_write(
         sessionID,
         lambda: Message.create(
@@ -5081,6 +5147,7 @@ async def _process_session_message_impl(
             time={"created": now_ms},
             agent=agent_name,
             model={"providerID": provider_id, "modelID": model_id},
+            variant=turn_reasoning_effort,
             executionMode=request.execution_mode,
             system=request.system,
             part_id=user_part_id,
@@ -5972,6 +6039,7 @@ async def _dispatch_sse_input(sessionID: str, session, event, working_directory:
         agent_override: Optional[str] = None,
         ignored: Optional[bool] = None,
     ) -> str:
+        from flocks.provider.options import normalize_reasoning_effort
         from flocks.session import turn_receipt
 
         now_ms = int(_time.time() * 1000)
@@ -5990,6 +6058,7 @@ async def _dispatch_sse_input(sessionID: str, session, event, working_directory:
                 agent=message_agent,
                 executionMode=event.execution_mode,
                 **({"model": model_info} if model_info else {}),
+                variant=normalize_reasoning_effort(event.variant),
                 ignored=ignored,
                 part_id=user_part_id,
             ),
@@ -6267,6 +6336,7 @@ async def enqueue_prompt(
         )
     current_user = require_user(http_request)
     _require_session_write_access(session, current_user)
+    await _authorize_client_file_paths(request.parts, current_user)
     await _require_agent_usable_for_chat(request.agent)
     try:
         item = await _enqueue_prompt_request(
@@ -6420,6 +6490,7 @@ async def send_session_message_async(
     if http_request is not None:
         current_user = require_user(http_request)
         _require_session_write_access(session, current_user)
+        await _authorize_client_file_paths(request.parts, current_user)
         uploader_user_id = current_user.id
     lifecycle_generation = Session.lifecycle_generation(sessionID)
     
@@ -6552,7 +6623,10 @@ class CommandRequest(BaseModel):
     messageID: Optional[str] = Field(None, description="Message ID")
     agent: Optional[str] = Field(None, description="Agent name")
     model: Optional[str] = Field(None, description="Model string (provider/model)")
-    variant: Optional[str] = Field(None, description="Model variant")
+    variant: Optional[str] = Field(
+        None,
+        description="Reasoning effort for the turn the command starts (see PromptRequest.variant)",
+    )
     parts: Optional[List[Dict[str, Any]]] = Field(None, description="Additional parts")
     turn_id: Optional[str] = Field(
         None,
@@ -6603,6 +6677,8 @@ async def send_session_command(sessionID: str, request: CommandRequest, http_req
     if http_request is not None:
         current_user = require_user(http_request)
         _require_session_write_access(session, current_user)
+        # A command's extra parts go into the same prompt as a message's.
+        await _authorize_client_file_paths(request.parts, current_user)
     if request.command in {"btw", "insert", "steer", "fork"}:
         if http_request is None:
             raise HTTPException(status_code=401, detail="Authentication required")
@@ -6629,7 +6705,7 @@ async def send_session_command(sessionID: str, request: CommandRequest, http_req
             return {"status": "accepted", "sessionID": child.id, "action": "btw"}
         if not text:
             raise HTTPException(status_code=400, detail=f"/{request.command} requires a message")
-        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model)
+        prompt = PromptRequest(parts=[{"type": "text", "text": text}], model=prompt_model, variant=request.variant)
         if request.command == "insert":
             prompt.parts[0]["metadata"] = {"insertPending": True}
             # The direct message path persists now; the existing loop detects it

@@ -13,7 +13,7 @@ import { notifySceneSuitesChanged, useSceneSuiteUpdates } from '@/hooks/useScene
 import { useWebUIContractPages } from '@/hooks/useWebUIContractPages';
 import { usePluginViewMode } from '@/hooks/usePluginViewMode';
 import { isOpenSceneWorkspace } from '@/utils/navPartitions';
-import { sceneSuiteErrorMessage } from '@/utils/sceneSuites';
+import { sceneSuiteErrorCode, sceneSuiteErrorMessage } from '@/utils/sceneSuites';
 import { standaloneSceneHref } from '@/utils/standaloneScene';
 import {
   DEFAULT_FILTERS,
@@ -56,6 +56,9 @@ import UninstallDialog, { type UninstallMode } from './components/UninstallDialo
 import { openSceneForUse } from './useScene';
 
 const EMPTY_GROUPS: SceneGroups = { groups: [], members: {} };
+
+/** Refused because another install, update or uninstall of the scene is running: this one did not start. */
+const isBusy = (err: unknown) => sceneSuiteErrorCode(err) === 'scene_busy';
 
 /**
  * 场景管理: every scene the user may see, built-in ones first in their package
@@ -229,8 +232,10 @@ export default function SceneSuitesPage() {
       toast.success(t('toast.installed'));
     } catch (err) {
       const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
-      patchOperation(progress.key, (current) => failOperation(current, message));
-      toast.error(t('toast.installFailed', { name }), message);
+      const busy = isBusy(err);
+      patchOperation(progress.key, (current) => failOperation(current, message, false, busy));
+      if (busy) toast.warning(t('toast.busy', { name }), message);
+      else toast.error(t('toast.installFailed', { name }), message);
     } finally {
       await finished();
     }
@@ -260,8 +265,10 @@ export default function SceneSuitesPage() {
         ? (err.detail as { message?: string }).message
         : undefined;
       const message = detail || sceneSuiteErrorMessage(err, t('toast.actionFailed'));
-      patchOperation(progress.key, (current) => failOperation(current, message));
-      toast.error(t('toast.updateFailed', { name }), message);
+      const busy = isBusy(err);
+      patchOperation(progress.key, (current) => failOperation(current, message, false, busy));
+      if (busy) toast.warning(t('toast.busy', { name }), message);
+      else toast.error(t('toast.updateFailed', { name }), message);
     } finally {
       await finished();
     }
@@ -299,9 +306,11 @@ export default function SceneSuitesPage() {
       toast.success(t('toast.uninstalledDeleted', { name }));
     } catch (err) {
       const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
+      const busy = !uninstalled && isBusy(err);
       // Uninstalled already: the scene stays listed as not installed, and 删除 (or 重试) deletes it.
-      patchOperation(progress.key, (current) => failOperation(current, uninstalled ? t('progress.deleteAfterUninstall', { message }) : message));
-      toast.error(uninstalled ? t('toast.deleteFailedUninstalled', { name }) : t('toast.uninstallFailed', { name }), message);
+      patchOperation(progress.key, (current) => failOperation(current, uninstalled ? t('progress.deleteAfterUninstall', { message }) : message, false, busy));
+      if (busy) toast.warning(t('toast.busy', { name }), message);
+      else toast.error(uninstalled ? t('toast.deleteFailedUninstalled', { name }) : t('toast.uninstallFailed', { name }), message);
     } finally {
       await finished();
     }
@@ -327,8 +336,10 @@ export default function SceneSuitesPage() {
       toast.success(t('toast.deleted', { name }));
     } catch (err) {
       const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
-      patchOperation(progress.key, (current) => failOperation(current, message));
-      toast.error(t('toast.deleteFailed', { name }), message);
+      const busy = isBusy(err);
+      patchOperation(progress.key, (current) => failOperation(current, message, false, busy));
+      if (busy) toast.warning(t('toast.busy', { name }), message);
+      else toast.error(t('toast.deleteFailed', { name }), message);
     } finally {
       await finished();
     }
@@ -365,8 +376,10 @@ export default function SceneSuitesPage() {
       toast.success(t('toast.uninstalled', { name }));
     } catch (err) {
       const message = sceneSuiteErrorMessage(err, t('toast.actionFailed'));
-      patchOperation(progress.key, (current) => failOperation(current, message));
-      toast.error(t('toast.uninstallFailed', { name }), message);
+      const busy = isBusy(err);
+      patchOperation(progress.key, (current) => failOperation(current, message, false, busy));
+      if (busy) toast.warning(t('toast.busy', { name }), message);
+      else toast.error(t('toast.uninstallFailed', { name }), message);
     } finally {
       await finished();
     }

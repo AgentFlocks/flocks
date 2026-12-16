@@ -159,6 +159,15 @@ class TestChannelPluginStatus:
         assert ch.status.reconnect_count == 3
         assert ch.status.started_at is not None
 
+    def test_reconnect_keeps_counted_errors(self):
+        ch = _StubChannel()
+        for attempt in range(3):
+            ch.reset_status("feishu", attempt)
+            ch.mark_disconnected(error="refused")
+        assert (ch.status.error_count, ch.status.reconnect_count) == (3, 2)
+        ch.reset_status("feishu")  # started anew, e.g. after a config change
+        assert (ch.status.error_count, ch.status.reconnect_count) == (0, 0)
+
     def test_mark_connected(self):
         ch = _StubChannel()
         ch.reset_status("feishu")

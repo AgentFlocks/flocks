@@ -561,6 +561,24 @@ elif env_file:
         print(env_file)
 PY
 }
+# The same for one that keeps its data elsewhere: its manager declares it for the whole machine
+# (deploy.py managed_installs). Prints its program directory when its service has the port this
+# install is going to use; nothing when it is gone, or when FLOCKS_ALLOW_BESIDE_MANAGED=1 says both
+# are wanted. Always exits 0.
+managed_install_on_port() {
+  "$BUNDLED_PY" - "$SRC_ROOT/flocks/flocks/updater/deploy.py" "$1" <<'PY'
+import importlib.util, sys
+try:
+    spec = importlib.util.spec_from_file_location("_flocks_deploy", sys.argv[1])
+    deploy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(deploy)
+    found = None if deploy.beside_managed_allowed() else deploy.managed_install_on_port(int(sys.argv[2]))
+except Exception:
+    found = None
+if found is not None:
+    print(found.install_root)
+PY
+}
 # This package runs on SQLite only. An install on another database (set up by another package
 # or an extension) keeps its data there, and its settings would make the new
 # program refuse to start; it is refused here, before anything changes. Decided by the new
@@ -652,6 +670,10 @@ if choice.backend != db_backend.SQLITE:
     print(f"用的数据库是 {choice.backend}（由 {choice.source} 决定）")
 PY
 }
+managed_here="$(managed_install_on_port "$PORT")"
+if [[ -n "$managed_here" ]]; then
+  fail "这台机器上已经有一份受管安装（企业版，在 ${managed_here}），它用的就是端口 ${PORT}；再装开源版，两份会抢这个端口。企业版打不开时运行 flocks doctor，或者重新运行一次企业版安装包（同一个版本也行）。确实要两份一起用：用 FLOCKS_OFFLINE_PORT 给这一份换个端口。本次未做任何改动"
+fi
 for root in "$DATA_ROOT" ${MIGRATE_FROM:+"$MIGRATE_FROM"}; do
   if [[ "$root" == "$DATA_ROOT" ]]; then
     declared_in="$(managed_declaration "$root" "$ENV_FILE")"

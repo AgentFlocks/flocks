@@ -311,3 +311,127 @@ def test_a_failed_batch_whose_problem_remains_fails_the_run(plan) -> None:
     assert state["checks"] == 2
     assert "没有完成：目录占用中" in output
     assert code == runner.EXIT_PROBLEMS
+
+
+# ------------------------------------------------------------------ another install's doctor
+@pytest.fixture
+def enterprise(monkeypatch, layout, make_ctx):
+    """A managed install on this machine; the doctor's own checks must not run for it."""
+    from flocks.doctor import environment
+
+    monkeypatch.delenv("FLOCKS_ALLOW_BESIDE_MANAGED", raising=False)
+    deploy = environment._deploy_module()
+    monkeypatch.setattr(environment, "_deploy_module", lambda: deploy)
+    state = {"context": make_ctx(), "installs": [], "ran": []}
+
+    def declare(*, machine: bool = False, port: int = 5173):
+        state["installs"][:] = [deploy.ManagedInstall(
+            source="/etc/flocks/managed-install.json", machine=machine, install_root="/opt/managed",
+            command=("/opt/managed/core", "flocks", "--"), port=port,
+        )]
+
+    monkeypatch.setattr(deploy, "managed_installs", lambda: list(state["installs"]))
+    monkeypatch.setattr(runner, "build_context", lambda **_kwargs: state["context"])
+    monkeypatch.setattr(runner, "run_checks", lambda _context: state["ran"].append("own checks") or [])
+    monkeypatch.setattr(runner, "_run_in_place", lambda command, environ: state["ran"].append(command) or 7)
+    state["declare"] = declare
+    return state
+
+
+def test_a_doctor_over_a_managed_data_directory_is_that_installs(enterprise, make_ctx) -> None:
+    enterprise["context"] = make_ctx(deploy_mode="managed")
+    enterprise["declare"](port=6000)
+
+    code, text = _run(["--ai", "--problem", "页面 打不开", "--verbose"], _Terminal())
+
+    assert code == 7
+    assert enterprise["ran"] == [
+        ["/opt/managed/core", "flocks", "--", "doctor", "--verbose", "--ai", "--problem", "页面 打不开"]]
+    assert "/opt/managed" in text
+
+
+def test_a_doctor_on_the_managed_port_is_that_installs(enterprise, monkeypatch) -> None:
+    enterprise["declare"]()
+    assert _run(["--check"], _Pipe())[0] == 7
+    assert enterprise["ran"] == [["/opt/managed/core", "flocks", "--", "doctor", "--check"]]
+
+    # Somebody who keeps both, a batch of this copy's own script, another port: this copy's.
+    for arguments, allow, port in ((["--check"], True, 5173), (["--only", "command"], False, 5173), (["--check"], False, 6000)):
+        enterprise["ran"].clear()
+        enterprise["declare"](port=port)
+        with monkeypatch.context() as patch:
+            if allow:
+                patch.setenv("FLOCKS_ALLOW_BESIDE_MANAGED", "1")
+            _run(arguments, _Pipe())
+        assert enterprise["ran"] == ["own checks"], (arguments, allow, port)
+
+
+def test_a_copy_set_to_another_port_is_its_own(enterprise, monkeypatch) -> None:
+    """Never started, so nothing recorded: the port its settings name counts, as for ``flocks start``."""
+    monkeypatch.setenv("FLOCKS_PORT", "6273")
+    for declared, asked in ((5173, "own checks"), (6273, ["/opt/managed/core", "flocks", "--", "doctor", "--check"])):
+        enterprise["ran"].clear()
+        enterprise["declare"](port=declared)
+        _run(["--check"], _Pipe())
+        assert enterprise["ran"] == [asked]
+
+
+def test_a_problem_reaches_a_batch_file_whole(enterprise, monkeypatch) -> None:
+    """cmd.exe would run what follows an ``&``, and fill in what is between two ``%``."""
+    told = 'http://h/?a=1&calc "x" %PATH% !v! a|b>c<d^e\n第二行'
+    enterprise["declare"]()
+    _run(["--ai", "--problem", told], _Pipe())
+    assert enterprise["ran"][0][-1] == told, "a program gets it as it was typed"
+
+    install = runner.managed_install_to_ask(enterprise["context"])
+    monkeypatch.setattr(runner, "managed_install_to_ask", lambda _context: install._replace(command=(r"C:\F\bin\flocks.CMD",)))
+    enterprise["ran"].clear()
+    _run(["--ai", "--problem", told], _Pipe())
+    given = enterprise["ran"][0][-1]
+    assert not set(given) & set('&"%!|<>^\r\n')
+    assert given == "http://h/?a=1＆calc ＂x＂ ％PATH％ ！v！ a｜b＞c＜d＾e 第二行"
+
+
+def test_the_json_of_a_managed_install_is_only_its_own(enterprise) -> None:
+    enterprise["declare"]()
+    code, text = _run(["--json"], _Pipe())
+    assert (code, text) == (7, "")
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid"), reason="sudo")
+def test_the_machines_install_is_checked_as_root(enterprise, monkeypatch) -> None:
+    enterprise["declare"](machine=True)
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 501)
+    monkeypatch.setattr(runner.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    code, text = _run([], _Terminal())
+    assert enterprise["ran"] == [["/usr/bin/sudo", "--", "/opt/managed/core", "flocks", "--", "doctor"]]
+    assert "root" in text
+
+    # Nobody there to type a password: say what to run.
+    enterprise["ran"].clear()
+    code, text = _run([], _Pipe())
+    assert code == 1 and enterprise["ran"] == []
+    assert "/opt/managed/core flocks -- doctor" in text
+
+    code, text = _run(["--json"], _Pipe())
+    answer = json.loads(text)
+    assert code == 1 and enterprise["ran"] == [], "what reads the JSON still gets some"
+    assert answer["findings"] == [] and "/opt/managed/core flocks -- doctor --json" in answer["error"]
+
+    # `sudo flocks doctor` of a packaged install arrives as its service account, which cannot use sudo.
+    with monkeypatch.context() as patch:
+        patch.setenv("FLOCKS_RUN_BY_ROOT", "1")
+        code, text = _run([], _Terminal())
+    assert code == 1 and enterprise["ran"] == [] and "/opt/managed/core flocks -- doctor" in text
+
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 0)
+    _run([], _Pipe())
+    assert enterprise["ran"] == [["/opt/managed/core", "flocks", "--", "doctor"]]
+
+
+def test_a_managed_install_that_declares_no_command_says_how_to_get_it_back(enterprise, make_ctx) -> None:
+    enterprise["context"] = make_ctx(deploy_mode="managed")
+    code, text = _run([], _Terminal())
+    assert code == 0 and enterprise["ran"] == []
+    assert "重新运行一次企业版安装包" in text and "deployment.json" in text

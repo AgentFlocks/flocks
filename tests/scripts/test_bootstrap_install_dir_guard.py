@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -255,3 +256,29 @@ def test_installer_refuses_sudo_on_a_checkout_of_the_caller(tmp_path: Path, sudo
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "PASSED" in result.stdout
+
+
+@pytest.mark.parametrize("had_one", [True, False])
+def test_an_installer_that_refuses_is_asked_while_the_install_directory_is_as_it_was(bootstrap, tmp_path, had_one) -> None:
+    """Beside a managed install scripts/install.sh refuses: with --force the old copy was moved aside by then."""
+    run, install_dir, zh = bootstrap
+    stage = tmp_path / "stage" / "flocks-main"
+    shutil.copy(REPO_ROOT / "scripts" / "install.sh", stage / "scripts" / "install.sh")
+    archive = next((tmp_path / "stage").glob("flocks-main.*"))
+    archive.unlink()
+    command = ["zip", "-qr", str(archive), stage.name] if zh else ["tar", "-czf", str(archive), stage.name]
+    subprocess.run(command, cwd=stage.parent, check=True)
+    config = tmp_path / "home" / ".flocks" / "config"
+    config.mkdir(parents=True)
+    (config / "deployment.json").write_text('{"mode": "managed"}', encoding="utf-8")
+    if had_one:
+        (install_dir / ".venv").mkdir(parents=True)
+        (install_dir / "local-change.txt").write_text("keep me", encoding="utf-8")
+
+    result = run("--force")
+
+    assert result.returncode == 1 and "STUB_INSTALLER" not in result.stdout
+    assert ("本次没有改动" if zh else "Nothing was changed") in result.stderr
+    left = sorted(path.name for path in install_dir.parent.iterdir())
+    assert left == (["flocks"] if had_one else [])
+    assert not had_one or (install_dir / "local-change.txt").read_text(encoding="utf-8") == "keep me"

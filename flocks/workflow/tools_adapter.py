@@ -59,6 +59,7 @@ class FlocksToolAdapter:
         extra["sandbox"] = dict(sandbox)
         scoped = copy.copy(self)
         if self._ctx is None:
+            extra["workflow_no_session"] = True
             scoped._ctx = ToolContext(session_id="workflow", message_id="workflow", extra=extra)
         else:
             scoped._ctx = copy.copy(self._ctx)
@@ -75,7 +76,12 @@ class FlocksToolAdapter:
         """
         call_id = f"wf-{uuid.uuid4().hex}"
         if self._ctx is None:
-            return ToolContext(session_id="workflow", message_id="workflow", call_id=call_id)
+            # Run with no session at all (Kafka's no-session mode): the
+            # management tools must not take it for a local CLI call.
+            return ToolContext(
+                session_id="workflow", message_id="workflow", call_id=call_id,
+                extra={"workflow_no_session": True},
+            )
         existing = self._ctx.extra.get("execution_context")
         inherited = current_execution_context()
         extra = dict(self._ctx.extra)
@@ -103,7 +109,7 @@ class FlocksToolAdapter:
         attached to a stable loop and avoids cross-loop Future errors under
         sibling-node concurrency.
         """
-        coro = ToolRegistry.execute(name, ctx=ctx, **kwargs)
+        coro = _with_plugin_access_scope(ToolRegistry.execute(name, ctx=ctx, **kwargs), ctx)
         if self.cancel_checker is not None:
             return _run_sync_cancellable_on_shared_loop(coro, self.cancel_checker)
         return _run_sync_on_shared_loop(coro)
@@ -215,6 +221,20 @@ class FlocksToolAdapter:
             args_schema=args_schema,
             signature=signature,
         )
+
+
+async def _with_plugin_access_scope(coro: Any, ctx: ToolContext) -> Any:
+    """Run a node's tool call with the workflow and user its run belongs to.
+
+    The plugin rules' tool gate (flocks.plugin_access.hook) decides with
+    them: the call runs on the shared workflow loop, outside the context of
+    the code that started the run.
+    """
+    from flocks.plugin_access.hook import scoped
+
+    extra = getattr(ctx, "extra", None)
+    with scoped(extra.get("plugin_access") if isinstance(extra, Mapping) else None):
+        return await coro
 
 
 class _ToolStub:

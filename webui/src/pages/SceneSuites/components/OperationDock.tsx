@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Circle, Download, Loader2, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Circle, Clock, Download, Loader2, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { HubInstallProgressEvent, HubInstallProgressItem } from '@/api/hub';
@@ -22,6 +22,8 @@ export interface OperationProgress {
   steps: OperationStep[];
   items: HubInstallProgressItem[];
   message?: string | null;
+  /** Refused because another install, update or uninstall of the scene is running: nothing was done. */
+  busy?: boolean;
   visible: boolean;
   startedAt: number;
 }
@@ -82,18 +84,23 @@ export function completeOperation(progress: OperationProgress, message?: string 
   };
 }
 
-export function failOperation(progress: OperationProgress, message: string, cancelled = false): OperationProgress {
+/**
+ * The operation ended without finishing. *busy*: the scene was busy with another operation, so this
+ * one did not start: told as a notice to try again later, not as a failure (no step failed).
+ */
+export function failOperation(progress: OperationProgress, message: string, cancelled = false, busy = false): OperationProgress {
   const now = Date.now();
   let failed = false;
   return {
     ...progress,
     status: cancelled ? 'cancelled' : 'failed',
     message,
+    busy,
     visible: true,
     steps: progress.steps.map((step) => {
       if (!failed && step.status === 'running') {
         failed = true;
-        return { ...step, status: 'failed', at: now };
+        return busy ? { ...step, status: 'pending', at: undefined } : { ...step, status: 'failed', at: now };
       }
       return step;
     }),
@@ -167,6 +174,7 @@ function OperationCard({ progress, onClose, onRetry }: {
   const done = progress.steps.filter((step) => step.status === 'success').length;
   const total = progress.steps.length;
   const tone = progress.status === 'success' ? 'text-green-700 bg-green-50 border-green-200'
+    : progress.busy ? 'text-amber-700 bg-amber-50 border-amber-200'
     : progress.status === 'failed' ? 'text-red-700 bg-red-50 border-red-200'
       : progress.status === 'cancelled' ? 'text-gray-600 bg-gray-50 border-gray-200'
         : 'text-amber-700 bg-amber-50 border-amber-200';
@@ -174,8 +182,10 @@ function OperationCard({ progress, onClose, onRetry }: {
     ? t(`progress.${runningKey(progress.kind)}`)
     : progress.status === 'success'
       ? t(`progress.${progress.kind}Success`)
-      : t(`progress.${progress.status}`);
-  const barTone = progress.status === 'failed' ? 'bg-red-500' : progress.status === 'success' ? 'bg-green-600' : 'bg-red-500';
+      : progress.busy ? t('progress.busy') : t(`progress.${progress.status}`);
+  // Red is for what failed: an operation under way shows the blue of its running step.
+  const barTone = progress.busy ? 'bg-gray-300'
+    : progress.status === 'failed' ? 'bg-red-500' : progress.status === 'success' ? 'bg-green-600' : 'bg-sky-500';
   return (
     <section aria-label={`${progress.name} ${t(`progress.${progress.kind}`)}`} className="border-t border-gray-100 first:border-t-0">
       <div className="flex items-start justify-between gap-2 px-4 pt-3">
@@ -193,7 +203,8 @@ function OperationCard({ progress, onClose, onRetry }: {
         <span className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${tone}`}>
           {progress.status === 'running' ? <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
             : progress.status === 'success' ? <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-              : progress.status === 'failed' ? <XCircle className="h-3 w-3" aria-hidden="true" /> : null}
+              : progress.busy ? <Clock className="h-3 w-3" aria-hidden="true" />
+                : progress.status === 'failed' ? <XCircle className="h-3 w-3" aria-hidden="true" /> : null}
           {statusText}
         </span>
       </div>
@@ -245,8 +256,10 @@ function OperationCard({ progress, onClose, onRetry }: {
       )}
       <div className="px-4 pb-3">
         {progress.message && progress.status !== 'success' && (
-          <p className="mt-2 flex items-start gap-1.5 rounded-md bg-red-50 px-2 py-1.5 text-xs text-red-700">
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <p className={`mt-2 flex items-start gap-1.5 rounded-md px-2 py-1.5 text-xs ${progress.busy ? 'bg-amber-50 text-amber-800' : 'bg-red-50 text-red-700'}`}>
+            {progress.busy
+              ? <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              : <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
             {progress.message}
           </p>
         )}

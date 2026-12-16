@@ -82,6 +82,26 @@ describe('clipboard helpers', () => {
     await expect(copyText('nope')).rejects.toThrow('blocked');
   });
 
+  it('puts its textarea in the open dialog the copy starts from', () => {
+    // Behind a modal <dialog> the rest of the page is inert: a textarea there cannot be selected.
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('open', '');
+    const button = document.createElement('button');
+    dialog.appendChild(button);
+    document.body.appendChild(dialog);
+    button.focus();
+    let host: Element | null = null;
+    setExecCommand(vi.fn(() => {
+      host = document.querySelector('textarea')?.parentElement ?? null;
+      return true;
+    }));
+
+    expect(fallbackCopyText('in a dialog')).toBe(true);
+    expect(host).toBe(dialog);
+    expect(document.querySelector('textarea')).toBeNull();
+    dialog.remove();
+  });
+
   it('returns false when execCommand is unavailable', () => {
     setExecCommand(undefined);
     expect(fallbackCopyText('text')).toBe(false);

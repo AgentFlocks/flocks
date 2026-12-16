@@ -817,6 +817,94 @@ describe('SessionChat provider retry notice', () => {
   });
 });
 
+describe('SessionChat history rewind of a resend', () => {
+  it('reads the history again once the new run starts or the replay fails, not on the old run going idle', async () => {
+    const historyRewound = vi.fn();
+    const refetch = vi.fn();
+    useSessionMessagesMock.mockReturnValue({
+      messages: [makeMessage({ id: 'msg-user', role: 'user' })],
+      loading: false,
+      error: null,
+      refetch,
+      historyRewound,
+      addMessage: vi.fn(),
+      updateMessage: vi.fn(),
+      updateMessagePart: vi.fn(),
+      removeMessage: vi.fn(),
+      clearMessages: vi.fn(),
+      replaceMessageText: vi.fn(),
+      truncateAfterMessage: vi.fn(),
+    });
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', live: true }));
+    await act(async () => { await Promise.resolve(); });
+    const emit = (type: string, properties: Record<string, unknown>) => act(() => {
+      useSSEOptionsRef.current.onEvent({ type, properties: { sessionID: 'sess-1', ...properties } });
+    });
+
+    emit('session.status', { status: { type: 'idle' } });
+    emit('message.updated', { info: { id: 'msg-user', sessionID: 'sess-1', role: 'user' } });
+    expect(historyRewound).not.toHaveBeenCalled();
+
+    emit('session.status', { status: { type: 'busy' } });
+    expect(historyRewound.mock.calls).toEqual([[true]]);
+    emit('session.error', { error: { name: 'SessionError', message: 'stopped' } });
+    expect(historyRewound.mock.calls).toEqual([[true], []]);
+
+    refetch.mockClear();
+    act(() => { useSSEOptionsRef.current.onReconnect(); });
+    expect(historyRewound).toHaveBeenCalledTimes(3);
+    expect(refetch).toHaveBeenCalled();
+  });
+
+  it.each(['accepted', 'refused'])('holds refetches from before the request (%s)', async (outcome) => {
+    const user = userEvent.setup();
+    const beginHistoryRewind = vi.fn();
+    const historyRewound = vi.fn();
+    const truncateAfterMessage = vi.fn();
+    const replaceMessageText = vi.fn();
+    useSessionMessagesMock.mockReturnValue({
+      messages: [makeMessage({
+        id: 'user-1', role: 'user', parts: [{ id: 'part-1', type: 'text', text: 'old text' } as Message['parts'][number]],
+      })],
+      loading: false,
+      error: null,
+      refetch: vi.fn(),
+      beginHistoryRewind,
+      historyRewound,
+      addMessage: vi.fn(),
+      updateMessage: vi.fn(),
+      updateMessagePart: vi.fn(),
+      removeMessage: vi.fn(),
+      clearMessages: vi.fn(),
+      replaceMessageText,
+      truncateAfterMessage,
+    });
+    const onError = vi.fn();
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1', display: { compact: false, showActions: true }, onError,
+    }));
+    const request = deferred<object>();
+    sessionApiResendMessageMock.mockReturnValue(request.promise);
+    await user.click(await screen.findByLabelText('chat.edit'));
+    fireEvent.change(screen.getByDisplayValue('old text'), { target: { value: 'new text' } });
+    await user.click(screen.getByLabelText('chat.sendEdited'));
+    expect(beginHistoryRewind).toHaveBeenCalledTimes(1);
+    expect(truncateAfterMessage).not.toHaveBeenCalled();
+
+    if (outcome === 'accepted') {
+      await act(async () => { request.resolve({}); });
+      expect(truncateAfterMessage).toHaveBeenCalledWith('user-1');
+      expect(historyRewound).not.toHaveBeenCalled();
+      return;
+    }
+    await act(async () => { request.reject(new Error('409')); });
+    expect(onError).toHaveBeenCalledWith('409');
+    expect(historyRewound).toHaveBeenCalledTimes(1);
+    expect(truncateAfterMessage).not.toHaveBeenCalled();
+    expect(replaceMessageText).toHaveBeenLastCalledWith('user-1', 'part-1', 'old text');
+  });
+});
+
 describe('SessionChat subagent permission requests', () => {
   const userMessage = makeMessage({
     id: 'msg-user',
@@ -5624,6 +5712,220 @@ describe('SessionChat slash command routing', () => {
       '/api/session/sess-1/command',
       expect.anything(),
     );
+  });
+});
+
+describe('SessionChat reasoning effort', () => {
+  it('sends the composer\'s reasoning effort with a prompt, a queued prompt and a command', async () => {
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      reasoningEffort: 'xhigh',
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => { expect(await sendPrompt('plan the audit')).toBe(true); });
+    expect(clientPostMock).toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.objectContaining({
+      parts: [{ type: 'text', text: 'plan the audit' }],
+      variant: 'xhigh',
+    }));
+
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+      });
+    });
+    await act(async () => { expect(await sendPrompt('and then this')).toBe(true); });
+    expect(sessionApiEnqueuePromptMock).toHaveBeenCalledWith('sess-1', expect.objectContaining({
+      parts: [{ type: 'text', text: 'and then this' }],
+      variant: 'xhigh',
+    }));
+  });
+
+  it('sends the reasoning effort with a slash command', async () => {
+    const user = userEvent.setup();
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', reasoningEffort: 'low' }));
+    await user.type(screen.getByPlaceholderText('请输入消息'), '/tools{enter}');
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      expect.objectContaining({ command: 'tools', variant: 'low' }),
+    ));
+  });
+
+  it.each(['insert', 'steer'])('sends the reasoning effort with /%s', async (command) => {
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', reasoningEffort: 'low' }));
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: `/${command} also check B` } });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      { command, arguments: 'also check B', variant: 'low' },
+      { timeout: 0 },
+    ));
+  });
+
+  it('waits for a reasoning effort that is still loading before it sends the prompt', async () => {
+    const level = deferred<string | null>();
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      resolveReasoningEffort: () => level.promise,
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    let sent!: Promise<boolean>;
+    await act(async () => { sent = sendPrompt('plan the audit'); await Promise.resolve(); });
+    expect(clientPostMock).not.toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.anything());
+
+    await act(async () => { level.resolve('high'); expect(await sent).toBe(true); });
+    expect(clientPostMock).toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.objectContaining({
+      parts: [{ type: 'text', text: 'plan the audit' }],
+      variant: 'high',
+    }));
+  });
+
+  it('offers no stop while a prompt waits for its reasoning effort, so a stop cannot leave it sending', async () => {
+    const level = deferred<string | null>();
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      resolveReasoningEffort: () => level.promise,
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    let sent!: Promise<boolean>;
+    await act(async () => { sent = sendPrompt('plan the audit'); await Promise.resolve(); });
+    expect(screen.queryByTitle('chat.stopTitle')).not.toBeInTheDocument();
+
+    await act(async () => { level.resolve('high'); expect(await sent).toBe(true); });
+    expect(clientPostMock).toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.objectContaining({ variant: 'high' }));
+    expect(screen.getByTitle('chat.stopTitle')).toBeInTheDocument();
+  });
+
+  it('offers no stop while a slash command waits for its reasoning effort', async () => {
+    const level = deferred<string | null>();
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', resolveReasoningEffort: () => level.promise }));
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: '/tools' } });
+    await act(async () => { fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' }); await Promise.resolve(); });
+    expect(screen.queryByTitle('chat.stopTitle')).not.toBeInTheDocument();
+    expect(clientPostMock).not.toHaveBeenCalledWith('/api/session/sess-1/command', expect.anything());
+
+    await act(async () => { level.resolve('low'); await level.promise; });
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      expect.objectContaining({ command: 'tools', variant: 'low' }),
+    ));
+  });
+
+  it('sends, instead of queueing, a prompt whose reasoning effort arrives after the previous turn ended', async () => {
+    const level = deferred<string | null>();
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      resolveReasoningEffort: () => level.promise,
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+      });
+    });
+    let sent!: Promise<boolean>;
+    await act(async () => { sent = sendPrompt('and then this'); await Promise.resolve(); });
+    // The turn ends (and its queue drains) before the level arrives.
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'idle' } },
+      });
+    });
+    await act(async () => { level.resolve('high'); expect(await sent).toBe(true); });
+
+    expect(sessionApiEnqueuePromptMock).not.toHaveBeenCalled();
+    expect(clientPostMock).toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.objectContaining({
+      parts: [{ type: 'text', text: 'and then this' }],
+      variant: 'high',
+    }));
+  });
+
+  it('keeps the order of a prompt that was to be queued and one sent after the turn ended, both waiting for the level', async () => {
+    const level = deferred<string | null>();
+    render(React.createElement(SessionChat, { sessionId: 'sess-1', resolveReasoningEffort: () => level.promise }));
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+      });
+    });
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: 'first A' } });
+    await act(async () => { fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' }); await Promise.resolve(); });
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'idle' } },
+      });
+    });
+    fireEvent.change(box, { target: { value: 'then B' } });
+    await act(async () => { fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' }); await Promise.resolve(); });
+    expect(clientPostMock).not.toHaveBeenCalledWith('/api/session/sess-1/prompt_async', expect.anything());
+
+    await act(async () => { level.resolve('high'); await level.promise; });
+    await waitFor(() => expect(
+      clientPostMock.mock.calls.filter(([url]) => url === '/api/session/sess-1/prompt_async'),
+    ).toHaveLength(2));
+    const sent = clientPostMock.mock.calls
+      .filter(([url]) => url === '/api/session/sess-1/prompt_async')
+      .map(([, payload]) => [(payload as { parts: Array<{ text: string }> }).parts[0].text, (payload as { variant?: string }).variant]);
+    expect(sent).toEqual([['first A', 'high'], ['then B', 'high']]);
+    expect(sessionApiEnqueuePromptMock).not.toHaveBeenCalled();
+  });
+
+  it('sends what resolveReasoningEffort gives with queued prompts and commands', async () => {
+    const resolveReasoningEffort = vi.fn(async () => 'max');
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      reasoningEffort: 'low',
+      resolveReasoningEffort,
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => {
+      useSSEOptionsRef.current.onEvent({
+        type: 'session.status', properties: { sessionID: 'sess-1', status: { type: 'busy' } },
+      });
+    });
+    await act(async () => { expect(await sendPrompt('and then this')).toBe(true); });
+    expect(sessionApiEnqueuePromptMock).toHaveBeenCalledWith('sess-1', expect.objectContaining({ variant: 'max' }));
+
+    const box = screen.getByRole('textbox');
+    fireEvent.change(box, { target: { value: '/steer also check B' } });
+    fireEvent.keyDown(box, { key: 'Enter', code: 'Enter' });
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      { command: 'steer', arguments: 'also check B', variant: 'max' },
+      { timeout: 0 },
+    ));
+  });
+
+  it('sends the command with the reasoning effort resolveReasoningEffort gives', async () => {
+    const user = userEvent.setup();
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      resolveReasoningEffort: async () => 'medium',
+    }));
+    await user.type(screen.getByPlaceholderText('请输入消息'), '/tools{enter}');
+    await waitFor(() => expect(clientPostMock).toHaveBeenCalledWith(
+      '/api/session/sess-1/command',
+      expect.objectContaining({ command: 'tools', variant: 'medium' }),
+    ));
+  });
+
+  it('sends no reasoning effort when the composer has none', async () => {
+    let sendPrompt!: SendWelcomePrompt;
+    render(React.createElement(SessionChat, {
+      sessionId: 'sess-1',
+      welcomeContent: (_setInput, send) => { sendPrompt = send; return null; },
+    }));
+    await act(async () => { expect(await sendPrompt('hello')).toBe(true); });
+    const payload = clientPostMock.mock.calls.find(([url]) => url === '/api/session/sess-1/prompt_async')?.[1];
+    expect(payload).toBeDefined();
+    expect(payload).not.toHaveProperty('variant');
   });
 });
 

@@ -1220,6 +1220,11 @@ class SessionCompaction:
                     return "skipped"
                 summary_msgs_with_parts = delta_msgs
                 summary_input_mode = "delta_after_latest_summary"
+            elif latest_summary_idx < 0 and previous_summary and msgs_with_parts:
+                # The history holds no summary: the cached one was removed with
+                # the messages it covers (a resend), maybe by another worker.
+                previous_summary, prior_compaction_count = None, 0
+                previous_summary_source = "none"
 
         if not summary_msgs_with_parts:
             log.info("compaction.process.skipped_no_summary_input", {
@@ -1951,6 +1956,9 @@ class SessionCompaction:
                         "agent": getattr(turn_user, "agent", None) or "rex",
                         "model": getattr(turn_user, "model", None),
                         "executionMode": getattr(turn_user, "executionMode", None),
+                        # The reasoning effort chosen for the turn, which
+                        # plan_exit's switch to Build copies from here.
+                        "variant": getattr(turn_user, "variant", None),
                     }
                     turn_fields = {k: v for k, v in turn_fields.items() if v}
                 # turn_fields' agent also preserves an isolated session's agent,

@@ -15,7 +15,8 @@ UNIT="flocks.service"
 unset FLOCKS_DB_BACKEND FLOCKS_DB_DSN FLOCKS_DB_DSN_FILE
 
 # the service user cannot necessarily read root's current directory, so start from the repo dir
-AS_SERVICE_USER=(runuser -u "$SERVICE_USER" -- bash -c 'set -a; . "$0" || exit 97; set +a; cd "${FLOCKS_REPO_ROOT:-/}" 2>/dev/null || cd /; exec "$@"' "$ENV_FILE" "$FLOCKS_CLI")
+IN_SERVICE=(runuser -u "$SERVICE_USER" -- bash -c 'set -a; . "$0" || exit 97; FLOCKS_RUN_BY_ROOT=1; set +a; cd "${FLOCKS_REPO_ROOT:-/}" 2>/dev/null || cd /; exec "$@"' "$ENV_FILE")
+AS_SERVICE_USER=("${IN_SERVICE[@]}" "$FLOCKS_CLI")
 
 # The command the unit runs as loaded, drop-ins applied: `systemctl show` prints it as
 # "ExecStart={ path=<program> ; argv[]=<program> <args> ; ... }", nothing when the unit does not exist.
@@ -32,7 +33,18 @@ unit_holds_service() {
 }
 
 # Stop the service wherever it runs, then let systemd start it. Arguments: the CLI's own options.
+# A port of a managed install is refused before the stop: the start after it would be, and nothing run.
 restart_under_unit() {
+  local refused=0
+  "${IN_SERVICE[@]}" "${FLOCKS_CLI%/*}/python" -c '
+import sys
+from flocks.cli.service_manager import ServiceError, refuse_port_of_managed_install
+try:
+    refuse_port_of_managed_install()
+except ServiceError as error:
+    print(f"[flocks] error: {error}", file=sys.stderr)
+    sys.exit(90)' || refused=$?
+  [[ "$refused" -ne 90 ]] || exit 1
   "${AS_SERVICE_USER[@]}" "$@" stop
   echo "[flocks] systemctl restart $UNIT" >&2
   systemctl restart "$UNIT" || {

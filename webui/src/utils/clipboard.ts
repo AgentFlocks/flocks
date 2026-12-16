@@ -47,7 +47,11 @@ export function fallbackCopyText(text: string): boolean {
   textarea.style.pointerEvents = 'none';
   textarea.style.whiteSpace = 'pre';
 
-  document.body.appendChild(textarea);
+  // Behind an open modal <dialog> the rest of the page is inert: a textarea in <body> can then be
+  // neither focused nor selected, and execCommand('copy') copies nothing yet reports success.
+  // So it goes in the dialog the copy starts from.
+  const host = document.activeElement?.closest('dialog[open]') ?? document.body;
+  host.appendChild(textarea);
   textarea.focus();
   textarea.select();
   textarea.setSelectionRange(0, textarea.value.length);
@@ -55,7 +59,7 @@ export function fallbackCopyText(text: string): boolean {
   try {
     return document.execCommand('copy');
   } finally {
-    document.body.removeChild(textarea);
+    host.removeChild(textarea);
     restoreSelection(snapshot);
   }
 }

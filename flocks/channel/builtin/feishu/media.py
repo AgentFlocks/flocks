@@ -117,8 +117,9 @@ async def _fetch_url_bytes(url: str, max_bytes: int = _DEFAULT_MAX_MEDIA_BYTES) 
 
     Raises ``ValueError`` if the response exceeds *max_bytes*.
     """
-    import httpx as _httpx
-    async with _httpx.AsyncClient(timeout=60) as client:
+    from flocks.channel.media_fetch import media_http_client
+
+    async with media_http_client(timeout=60) as client:
         async with client.stream("GET", url, follow_redirects=True) as resp:
             resp.raise_for_status()
             chunks: list[bytes] = []
